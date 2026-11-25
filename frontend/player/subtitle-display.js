@@ -124,11 +124,17 @@ export function renderSubtitles() {
     return aRank - bRank;
   });
   const selectedTrack = activeTrack();
-  const activeCues = new Map(visibleTracks.map((track) => [track.id, getActiveCue(track)]));
+  const activeByTrack = new Map();
+  const activeCues = new Map(visibleTracks.map((track) => {
+    const cue = getActiveCue(track);
+    activeByTrack.set(track, cue);
+    return [track.id, cue];
+  }));
+  const activeFor = track => activeByTrack.has(track) ? activeByTrack.get(track) : getActiveCue(track);
   const primaryTrack = visibleTracks.find((track) => activeCues.get(track.id)) || selectedTrack;
-  const primaryCue = primaryTrack ? activeCues.get(primaryTrack.id) || getActiveCue(primaryTrack) : null;
-  const rendered = orderedTracks.map((track) => ({ track, cue: comparisonCueForTrack(track, primaryTrack, primaryCue) }));
-  const selectedCue = selectedTrack ? activeCues.get(selectedTrack.id) || getActiveCue(selectedTrack) : null;
+  const primaryCue = primaryTrack ? activeCues.get(primaryTrack.id) || activeFor(primaryTrack) : null;
+  const rendered = orderedTracks.map((track) => ({ track, cue: comparisonCueForTrack(track, primaryTrack, primaryCue, activeByTrack.get(track)) }));
+  const selectedCue = selectedTrack ? activeCues.get(selectedTrack.id) || activeFor(selectedTrack) : null;
   if (lastCueSource !== state.currentSource || lastCueTrack !== selectedTrack?.id) {
     lastCueSource = state.currentSource;
     lastCueTrack = selectedTrack?.id || null;

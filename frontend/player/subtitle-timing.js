@@ -56,10 +56,13 @@ export function getActiveCue(track, currentMs = state.currentMs) {
   return indexedActiveSubtitleCue(track, currentMs);
 }
 
-export function comparisonCueForTrack(track, primaryTrack, primaryCue) {
-  const active = getActiveCue(track);
+export function comparisonCueForTrack(track, primaryTrack, primaryCue, knownActive = undefined) {
+  const active = knownActive === undefined ? getActiveCue(track) : knownActive;
   if (active || !primaryTrack || !primaryCue || track.id === primaryTrack.id) return active;
   const primaryStart = cuePlaybackBounds(primaryCue, primaryTrack).startMs;
+  const indexed = indexedActiveSubtitleCue.nearestStart(track, primaryStart, 2500);
+  if (indexed !== undefined) return indexed;
+  // Keep the exact historical scan for out-of-order or invalid intervals.
   let nearest = null;
   let nearestDistance = Infinity;
   for (const cue of track.cues || []) {
