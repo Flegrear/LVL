@@ -2142,7 +2142,7 @@ function closeRemuxMseSession() {
   previous?.close();
 }
 
-export function fallbackActiveRemuxMseToNative({ wasPlaying = !video.paused } = {}) {
+export function fallbackActiveRemuxMseToNative({ wasPlaying = playerIsPlaying() } = {}) {
   const mse = remuxMseSession;
   // This is an error from the CURRENT MSE media element, not a cached seek
   // miss, an old source, or a user-directed pause. Never reopen unrelated media.
@@ -2188,7 +2188,8 @@ function seekInsideRemuxMse(target) {
   const currentWarm = remuxMseWarmSeek;
   const supersedingOwnWarm = currentWarm && currentWarm.session === session
     && currentWarm.src === video.src && state.pendingSeek === currentWarm.pending
-    && currentWarm.pending?.priming;
+    && currentWarm.source === state.currentSource && currentWarm.context === state.transcodeContext
+    && currentWarm.loadId === playbackLoadRequestId && currentWarm.pending?.priming;
   if (!session || video.dataset.mode !== "transcode" || !session.contains(local)
     || (state.pendingSeek?.priming && !supersedingOwnWarm) || !Number.isFinite(local)) return false;
   const wasPlaying = supersedingOwnWarm ? currentWarm.pending.wasPlaying : playerIsPlaying();
@@ -2217,6 +2218,14 @@ function seekInsideRemuxMse(target) {
   const finish = mediaTime => {
     if (!current() || video.seeking || !Number.isFinite(mediaTime)
       || mediaTime + 0.12 < local) return false;
+    // A copied AVC decoder may report a queued frame from the old higher
+    // position after a backward seek. A lower bound alone cannot prove recovery.
+    if (context?.copyVideo && !context.forceH264
+      && String(state.currentMediaProbe?.video?.codec || "").toLowerCase() === "h264") {
+      const clock = Number(video.currentTime);
+      if (!Number.isFinite(clock) || mediaTime > Math.max(local, clock) + 0.25) return false;
+    }
+    const resumeAfterSeek = pending.wasPlaying && video.paused;
     subtitlePresentedFrame = { src, base, seconds: base + mediaTime };
     cancelRemuxMseWarmSeek();
     state.currentMs = (base + mediaTime) * 1000;
@@ -2226,6 +2235,10 @@ function seekInsideRemuxMse(target) {
     updateCompatControls();
     schedulePresentedSubtitleFrame();
     if (audioSync.key) scheduleAudioSync(400);
+    // Resume may have been requested while this paused seek was priming.
+    if (resumeAfterSeek && !state.pendingSeek && remuxMseSession === session
+      && state.currentSource === source && state.transcodeContext === context
+      && playbackLoadRequestId === loadId && video.src === src) resumePlayback();
     return true;
   };
   const nextFrame = () => {
@@ -2243,15 +2256,13 @@ function seekInsideRemuxMse(target) {
   updateCompatControls();
   nextFrame();
   try { video.currentTime = local; }
-  catch { cancelRemuxMseWarmSeek(); return false; }
+  catch { scheduleTranscodeSeek(target, { forceNative: true }); return true; }
   warm.timer = window.setTimeout(() => {
     if (!current()) return;
-    cancelRemuxMseWarmSeek();
     scheduleTranscodeSeek(target, { forceNative: true });
   }, 10_000);
   if (pending.wasPlaying) void video.play().catch(() => {
     if (!current()) return;
-    cancelRemuxMseWarmSeek();
     scheduleTranscodeSeek(target, { forceNative: true });
   });
   return true;
@@ -2806,6 +2817,9 @@ function scheduleTranscodeSeek(target, { forceNative = false } = {}) {
   if (typeof invalidateStreamStatus === "function") invalidateStreamStatus();
   const warmCopySeek = bufferedRemuxSeekTarget(target);
   const wasPlaying = state.pendingSeek ? state.pendingSeek.wasPlaying : !video.paused;
+  // Capture the latest play/pause intent before retiring the warm gate. A cold
+  // seek or watchdog must not leave the old callback, timer or mute installed.
+  cancelRemuxMseWarmSeek();
   const source = state.currentSource;
   const context = state.transcodeContext;
   const mse = remuxMseSession;
@@ -3091,7 +3105,12 @@ export function seekPlayerTo(seconds) {
   }
   if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2
     && openProgressiveSeekAt(target, { wasPlaying: playerIsPlaying() })) return true;
-  if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2
+  const warm = remuxMseWarmSeek;
+  const pendingWarm = Boolean(warm && state.pendingSeek === warm.pending
+    && remuxMseSession === warm.session && video.src === warm.src
+    && state.currentSource === warm.source && state.transcodeContext === warm.context
+    && playbackLoadRequestId === warm.loadId);
+  if (video.dataset.mode === "transcode" && (pendingWarm || Math.abs(target - absolutePlaybackSeconds()) > 0.2)
     && typeof seekInsideRemuxMse === "function" && seekInsideRemuxMse(target)) {
     loadMoreEmbeddedSubtitles({ seeked: true });
     return true;
@@ -3105,7 +3124,7 @@ export function seekPlayerTo(seconds) {
   // not as one ever-growing seekable file. Native seeking inside a generated
   // fragment is browser-dependent and was the source of the broken +/-10s
   // behavior. Re-open the transcode at the absolute movie timestamp instead.
-  if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2) {
+  if (video.dataset.mode === "transcode" && (pendingWarm || Math.abs(target - absolutePlaybackSeconds()) > 0.2)) {
     scheduleTranscodeSeek(target);
     // A transcode seek replaces the URL rather than dispatching native
     // seeking/timeupdate on the old video. Request the new subtitle window
