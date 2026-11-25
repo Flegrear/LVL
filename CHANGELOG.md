@@ -1,5 +1,11 @@
 # LVL Changelog
 
+## 0.4.0 — Candidate
+
+- Preserve the selected original video quality across playback route changes.
+- Reuse subtitle timing and layout calculations during playback.
+- Update playback session ownership and seek recovery.
+
 ## 0.3.4 — 2026-11-18
 
 - Simplify the Android update status to Updating during active installs, while preserving confirmation, progress and recovery controls.

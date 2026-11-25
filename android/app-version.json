@@ -1,12 +1,11 @@
 {
-  "version": "0.2.5",
-  "versionCode": 213,
-  "desktopSourceVersion": "0.3.4",
+  "version": "0.3.0",
+  "versionCode": 301,
+  "desktopSourceVersion": "0.4.0",
   "runtimeGeneration": "android-v1",
   "releaseNotes": [
-    "Show a concise Updating state during Android app updates while keeping download progress and installation confirmation.",
-    "Restore reliable Resume taps on title pages without activating content underneath.",
-    "Make Comics page counts transparent and readable without a dark background.",
-    "Navigate Comics using outer screen quarters and toggle controls from the center, respecting reading direction."
+    "Preserve the selected original video quality across playback route changes.",
+    "Reuse subtitle timing and layout calculations during playback.",
+    "Update playback session ownership and seek recovery."
   ]
 }
