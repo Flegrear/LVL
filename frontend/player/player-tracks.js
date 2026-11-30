@@ -6,7 +6,9 @@ import { renderSubtitleWorkspace, state, video } from "../../app.js";
 import { $ } from "../app/dom.js";
 import { audioOutputMode, preferredAudioLanguage } from "./player-menus.js";
 import { libraryChapterName } from "../library/library-page.js";
-import { browserCanPlay } from "./browser-media.js";
+import { sourceVideoQuality, originalCopyQuery } from "./video-quality-intent.js";
+import { strictVideoEvidence } from "../../shared/media/source-video-evidence.js";
+import { automaticVideoHdrRisk, browserCanPlay } from "./browser-media.js";
 import { serverCanConvertVideo } from "./video-conversion-capability.js";
 import {
   FILE_AUDIO_PREFERENCES_KEY, FILE_AUDIO_PREFERENCES_SCHEMA, fileAudioChoice,
@@ -316,50 +318,65 @@ export function preferredAudioTrackIndex(media, source = state.currentSource) {
   return index >= 0 ? index : 0;
 }
 
+// Pure route admission for a proposed reopen. Callers must reject a refusal
+// before retiring the installed decoder, including error-triggered fallback.
+// Strict Original's separate source/track identity gate remains authoritative.
+export function transcodeVideoRoute({ qualityIntent = "auto", media = null, context = null,
+  canConvert = false, canPlayType = () => "", fallbackH264 = false } = {}) {
+  const accept = (videoMode, reason, flags = {}) => ({ allowed: true, reason, videoMode, ...flags });
+  const refuse = reason => ({ allowed: false, reason, videoMode: null });
+  const convertAvailable = canConvert === true;
+  if (qualityIntent === "original")
+    return fallbackH264 ? refuse("original-route-unavailable") : accept("copy", "strict-original-query");
+  if (qualityIntent === "h264")
+    return convertAvailable ? accept("h264", "explicit-h264") : refuse("h264-encoder-unavailable");
+  if (qualityIntent !== "auto" || !context) return refuse("invalid-video-route");
+  const hdr = automaticVideoHdrRisk(media);
+  const { codec, depth, mp4Copy } = strictVideoEvidence(media);
+  const encode = reason => hdr ? refuse("hdr-original-route-unavailable")
+    : convertAvailable ? accept("h264", reason) : refuse("h264-encoder-unavailable");
+  if (context.forceH264 || fallbackH264) return encode("compatibility-fallback");
+  if (!context.copyVideo) {
+    // Preserve the bounded unprobed startup: backend Auto may retain AVC
+    // once its own probe resolves. A known conversion route is explicit.
+    if (!codec && !hdr && convertAvailable) return accept(null, "unprobed-auto");
+    return encode("selected-conversion");
+  }
+  if (!codec) {
+    // The existing encoderless late-copy startup is not codec evidence.
+    return hdr ? refuse("hdr-original-route-unavailable") : accept("copy", "unprobed-copy");
+  }
+  if (!hdr && convertAvailable && !["h264", "hevc"].includes(codec))
+    return encode("auto-h264-codec");
+  if (!mp4Copy) return encode("copy-unverified");
+  const mime = codec === "hevc" ? (depth > 8 ? 'video/mp4; codecs="hvc1.2.4.L153.B0"' : 'video/mp4; codecs="hvc1.1.6.L120.B0"')
+    : codec === "av1" ? (depth > 8 ? 'video/mp4; codecs="av01.0.12M.10"' : 'video/mp4; codecs="av01.0.12M.08"')
+    : 'video/mp4; codecs="avc1.640028"';
+  if (!browserCanPlay(mime, canPlayType)) return encode("unsupported-decoder");
+  return accept("copy", "supported-copy", codec === "hevc" ? { hevc: true } : codec === "av1" ? { av1: true } : {});
+}
+
 export function transcodeQuery(startSeconds, audioIndex = state.selectedAudioTrack || 0) {
   const params = new URLSearchParams({ start: Math.max(0, Number(startSeconds) || 0).toFixed(3), audio: String(audioIndex) });
   params.set("audioMode", normalizeAudioMode(audioOutputMode));
-  const codec = String(state.currentMediaProbe?.video?.codec || "").toLowerCase();
-  const bitDepth = Number(state.currentMediaProbe?.compatibility?.video?.bitDepth)
-    || Number(state.currentMediaProbe?.video?.bitDepth) || (/p10|10le|10be/i.test(String(state.currentMediaProbe?.video?.pixelFormat || "")) ? 10 : 8);
-  let forceH264 = Boolean(state.transcodeContext?.forceH264);
-  if (state.transcodeContext?.copyVideo) {
-    params.set("video", "copy");
+  const qualityIntent = sourceVideoQuality(state.currentSource);
+  const canPlayType = mime => video.canPlayType(mime);
+  if (qualityIntent === "original")
+    return originalCopyQuery(params, state.currentMediaProbe, mime => browserCanPlay(mime, canPlayType));
+  const route = transcodeVideoRoute({ qualityIntent, media: state.currentMediaProbe,
+    context: state.transcodeContext, canConvert: serverCanConvertVideo(), canPlayType });
+  // Keep the historical URLSearchParams contract. Refused Auto routes must
+  // never default to server Auto (which can encode); the caller rejects
+  // admission locally. Explicit H264 still has the backend encoder guard.
+  if (!route.allowed) {
+    params.set("video", qualityIntent === "h264" ? "h264" : "copy");
+    return params;
   }
-  if (codec === "hevc" && state.transcodeContext?.copyVideo) {
-    const supported = browserCanPlay(bitDepth > 8 ? 'video/mp4; codecs="hvc1.2.4.L153.B0"' : 'video/mp4; codecs="hvc1.1.6.L120.B0"',
-      (mime) => video.canPlayType(mime));
-    if (supported) { params.set("video", "copy"); params.set("hevc", "1"); }
-    else if (serverCanConvertVideo() && !state.currentMediaProbe?.compatibility?.video?.hdr
-      && !state.currentMediaProbe?.compatibility?.video?.hdrKind
-      && !state.currentMediaProbe?.video?.dolbyVision) {
-      // A missing client HEVC opt-in makes server.js encode H264 even if this
-      // request says video=copy. Keep the client seek clock in the SAME mode
-      // as the real encoder; otherwise it waits for nonexistent GOP preroll
-      // after accurate input seeking and can end in native MediaError4.
-      forceH264 = true;
-    }
-  }
-  if (codec === "av1" && state.transcodeContext?.copyVideo) {
-    const supported = browserCanPlay(bitDepth > 8 ? 'video/mp4; codecs="av01.0.12M.10"' : 'video/mp4; codecs="av01.0.12M.08"',
-      (mime) => video.canPlayType(mime));
-    if (supported) { params.set("video", "copy"); params.set("av1", "1"); }
-    else if (serverCanConvertVideo() && !state.currentMediaProbe?.compatibility?.video?.hdr
-      && !state.currentMediaProbe?.compatibility?.video?.hdrKind
-      && !state.currentMediaProbe?.video?.dolbyVision) {
-      // Keep the seek clock aligned if the server must actually re-encode AV1.
-      forceH264 = true;
-    }
-  }
-  // A codec that was advertised as playable may still fail on this PC.
-  // An error-triggered compatibility retry must not select that codec again.
-  if (forceH264) {
-    params.delete("hevc");
-    params.delete("av1");
-    params.set("video", "h264");
-    // Query construction is side-effect-free: the caller commits a discovered
-    // fallback only after the current decoder/source accepts this URL.
-  }
+  if (route.videoMode) params.set("video", route.videoMode);
+  if (route.hevc) params.set("hevc", "1");
+  if (route.av1) params.set("av1", "1");
+  // Query construction is side-effect-free: only the accepted current URL
+  // can commit a discovered fallback to the decoder's context.
   return params;
 }
 
@@ -387,12 +404,22 @@ export function applyLanguagePreferencesToTracks() {
   syncSelectedTrackForSource();
 }
 
-export function preferredSourceTracks() {
-  const pair = preferredLanguagePair();
-  const scoped = currentSourceTracks();
+function preferredTracksFromScope(pair, scoped) {
   const preferred = pair.map((language) => scoped.find((track) => String(track.language || "").toUpperCase() === language)).filter(Boolean);
   const preferredIds = new Set(preferred.map((track) => track.id));
   return [...preferred, ...scoped.filter((track) => !preferredIds.has(track.id))];
+}
+
+export function preferredSourceTracks() {
+  return preferredTracksFromScope(preferredLanguagePair(), currentSourceTracks());
+}
+
+// One synchronous source-owned snapshot for overlay calculation only. The
+// ordinary public track/menu lookups still acquire their own fresh scope.
+export function subtitleRenderTrackSelection() {
+  const pair = preferredLanguagePair();
+  const scoped = currentSourceTracks();
+  return { preferred: preferredTracksFromScope(pair, scoped), selectedTrack: activeTrackFromScope(scoped) };
 }
 
 export function cleanMediaTitle(value) {
@@ -403,9 +430,12 @@ export function cleanMediaTitle(value) {
     .trim();
 }
 
-export function activeTrack() {
-  const scoped = currentSourceTracks();
+function activeTrackFromScope(scoped) {
   return scoped.find((track) => track.id === state.selectedTrackId) || scoped[0];
+}
+
+export function activeTrack() {
+  return activeTrackFromScope(currentSourceTracks());
 }
 
 export function currentSourceTracks() {

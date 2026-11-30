@@ -120,13 +120,14 @@
 .reader[data-fit="width"] .reader__stage, .reader[data-fit="original"] .reader__stage { align-items:flex-start; }
 .reader[data-fit="width"] .reader__spread, .reader[data-fit="original"] .reader__spread { height:auto; max-height:none; }
 .reader[data-fit="width"] .reader__spread { width:100%; }
-.reader[data-fit="width"] .reader__spread .reader__page { width:100%; max-height:none; }
+.reader[data-fit="width"] .reader__spread .reader__page { width:100%; height:auto; max-height:none; }
 .reader[data-fit="width"][data-layout="double"] .reader__spread .reader__page { width:50%; }
 .reader[data-fit="width"][data-layout="double"] .reader__spread .reader__page:only-child { width:100%; }
 .reader[data-fit="original"] .reader__spread { max-width:none; }
 .reader[data-fit="original"] .reader__spread .reader__page { max-width:none; max-height:none; }
 /* Cascade: one continuous strip, pages touching, as wide as the reading column (at most 900 px:
    webtoon images are 690-800 px wide, and filling a desktop window made each one 2-3 screens tall). */
+.reader[data-layout="vertical"] img.reader__page { display:block; width:min(100%, 900px); height:auto; max-height:none; object-fit:contain; margin:0 auto; }
 .reader[data-layout="vertical"] .reader__page { display:block; width:min(100%, 900px); min-height:200px; margin:0 auto; }
 .reader[data-layout="vertical"] .reader__page[src] { min-height:0; }
 .reader[data-layout="vertical"][data-fit="original"] .reader__page { width:auto; max-width:none; }
@@ -156,13 +157,13 @@
 .reader__chapter-boundary,
 .reader__chapter-start { box-sizing:border-box; width:min(100%,900px); margin:0 auto; color:var(--reader-fg); background:var(--reader-bg); text-align:center; }
 .reader__chapter-boundary[hidden] { display:none; }
-.reader__chapter-boundary { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:9px; min-height:clamp(174px,30dvh,265px); padding:36px 20px; border-top:1px solid var(--reader-line); }
-.reader__chapter-start { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:9px; min-height:clamp(126px,22dvh,200px); padding:28px 20px; border-bottom:1px solid var(--reader-line); }
+.reader__chapter-boundary { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-height:74px; padding:12px 16px; border-top:1px solid var(--reader-line); }
+.reader__chapter-start { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-height:52px; padding:10px 16px; border-bottom:1px solid var(--reader-line); }
 .reader__chapter-boundary__end { color:var(--reader-muted); font-size:12px; }
 .reader__chapter-boundary__eyebrow,
 .reader__chapter-start > span { color:var(--reader-muted); font-size:12px; font-weight:600; letter-spacing:.11em; text-transform:uppercase; }
 .reader__chapter-boundary > strong,
-.reader__chapter-start > strong { max-width:100%; font-size:clamp(19px,5vw,27px); font-weight:700; line-height:1.25; overflow-wrap:anywhere; }
+.reader__chapter-start > strong { max-width:100%; font:600 13px/1.35 var(--ui-font-sans); overflow-wrap:anywhere; }
 .reader__chapter-boundary__hint { color:var(--reader-muted); font-size:12px; line-height:1.45; }
 .reader__chapter-boundary[data-state="loading"] .reader__chapter-boundary__hint { color:var(--reader-fg); }
 .reader__chapter-boundary[data-state="error"] .reader__chapter-boundary__hint { color:var(--reader-fg); max-width:290px; }
@@ -173,13 +174,11 @@
    height while cached images decode, preventing a seam jump on Android. */
 .reader[data-layout="vertical"] .reader__bridge-fragment { display:block; width:min(100%,900px); margin:0 auto; contain:layout style; }
 .reader[data-layout="vertical"] .reader__bridge-image { display:block; width:100%; height:auto; min-height:0; margin:0 auto; aspect-ratio:auto; }
-.reader__bridge-seam { display:flex; align-items:center; justify-content:center; min-height:64px; padding:14px 20px; text-align:center; border-top:1px solid var(--reader-line); color:var(--reader-muted); font:600 12px/1.4 var(--ui-font-sans); }
+.reader__bridge-seam { display:flex; align-items:center; justify-content:center; min-height:46px; padding:9px 16px; text-align:center; border-top:1px solid var(--reader-line); color:var(--reader-muted); font:600 13px/1.35 var(--ui-font-sans); }
 .reader[data-layout="vertical"] .reader__bridge-fragment[data-reader-bridge="after"] .reader__bridge-seam { border-top:0; border-bottom:1px solid var(--reader-line); }
 /* An accepted continuous handover keeps the old last pages and the new head
    in one strip; avoid recreating a tall standalone chapter-start screen. */
-.reader[data-layout="vertical"] .reader__bridge-fragment[data-reader-bridge="before"] + .reader__chapter-start {
-  min-height:72px; padding:12px 20px; border-bottom:0;
-}
+.reader[data-layout="vertical"] .reader__bridge-fragment[data-reader-bridge="before"] + .reader__chapter-start { display:none; }
 .reader__endcard { position:absolute; inset:auto 50% 24px auto; transform:translateX(50%); display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:12px 16px; border-radius:var(--ui-radius-md); background:rgba(0,0,0,.88); color:#fff; }
 .reader[data-layout="vertical"] .reader__endcard, .reader[data-fit="width"] .reader__endcard { position:sticky; bottom:24px; transform:none; inset:auto; margin:24px auto; width:max-content; }
 .reader__endcard p { margin:0 8px 0 0; }

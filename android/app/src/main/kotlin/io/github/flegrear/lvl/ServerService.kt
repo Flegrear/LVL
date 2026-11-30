@@ -18,6 +18,7 @@ import java.io.File
 import java.security.SecureRandom
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -28,20 +29,28 @@ import kotlin.concurrent.thread
 class ServerService : Service(), AppUpdater.Server {
     /** Identity-bound handle for one Node process; UI references this exact child type. */
     class Child(val process: Process, val identity: ServerIdentity, val accessToken: String)
+    enum class StorageFailure { FULL, CLEAR_FAILED }
 
     companion object {
         const val PORT = 4273
         private const val CHANNEL = "server"
         private const val ACTION_STOP = "io.github.flegrear.lvl.STOP"
+        private const val ACTION_RETRY = "io.github.flegrear.lvl.RETRY"
+        private const val ACTION_CLEAR_VIDEOS_RETRY = "io.github.flegrear.lvl.CLEAR_VIDEOS_RETRY"
+        private const val EXTRA_CLEAR_REQUEST = "clearRequest"
         private const val MAX_LINES = 300
 
         @Volatile var state: String = "Starting…"
             private set
         @Volatile var running: Boolean = false
             private set
+        @Volatile var storageFailure: StorageFailure? = null
+            private set
         private val lines = ArrayDeque<String>()
         private val readinessLock = Object()
         private var readinessSerial = 0L
+        private val clearRetrySerial = AtomicLong()
+        @Volatile private var clearRetryAcknowledgement: Pair<Long, Boolean> = 0L to false
         @Volatile private var activeChild: Child? = null
         // Android can retire one Service object after another instance has
         // already begun starting. Old onDestroy callbacks must not overwrite
@@ -55,7 +64,7 @@ class ServerService : Service(), AppUpdater.Server {
         fun currentChild(): Child? = activeChild?.takeIf { isCurrentChild(it) }
 
         fun isCurrentChild(child: Child?): Boolean =
-            child != null && activeChild === child && child.process.isAlive
+            child != null && activeChild === child && child.process.isAlive && storageFailure == null
 
         private fun startup(event: String) {
             Log.i("LVL-Startup", "event=$event t_ms=${SystemClock.elapsedRealtime()}")
@@ -87,6 +96,24 @@ class ServerService : Service(), AppUpdater.Server {
         fun start(context: Context) {
             context.startForegroundService(Intent(context, ServerService::class.java))
         }
+
+        fun clearRetryAccepted(ticket: Long): Boolean? {
+            val (acknowledged, accepted) = clearRetryAcknowledgement
+            return when {
+                acknowledged < ticket -> null
+                acknowledged == ticket -> accepted
+                else -> false
+            }
+        }
+
+        fun retry(context: Context, clearCachedVideos: Boolean = false): Long? {
+            val action = if (clearCachedVideos) ACTION_CLEAR_VIDEOS_RETRY else ACTION_RETRY
+            val ticket = if (clearCachedVideos) clearRetrySerial.incrementAndGet() else null
+            val intent = Intent(context, ServerService::class.java).setAction(action)
+            ticket?.let { intent.putExtra(EXTRA_CLEAR_REQUEST, it) }
+            context.startForegroundService(intent)
+            return ticket
+        }
     }
 
     private var process: Process? = null
@@ -95,6 +122,12 @@ class ServerService : Service(), AppUpdater.Server {
     private var serverThread: Thread? = null
     private var recovered = false
     private var replacing = false
+    private var retrying = false
+    // Coalesce manual Retry requests while the previous Node worker still owns
+    // startup/rollback. Only that exact worker may consume this after slot release.
+    private var pendingRetry = false
+    private var pendingClearCache = false
+    private var clearingCache = false
     @Volatile private var destroyed = false
     private val extensionHost by lazy { ExtensionHost(this) }
     val updater by lazy { AppUpdater(this, this) }
@@ -116,13 +149,25 @@ class ServerService : Service(), AppUpdater.Server {
             return START_NOT_STICKY
         }
         statusService = this
-        launchServer()
+        when (intent?.action) {
+            ACTION_RETRY -> retryServer()
+            ACTION_CLEAR_VIDEOS_RETRY -> {
+                val ticket = intent?.getLongExtra(EXTRA_CLEAR_REQUEST, 0L) ?: 0L
+                if (ticket > clearRetryAcknowledgement.first && ticket <= clearRetrySerial.get()) {
+                    clearRetryAcknowledgement = ticket to retryServer(clearCache = true)
+                    signalReadiness()
+                }
+            }
+            else -> launchServer()
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
         synchronized(lifecycle) {
             destroyed = true
+            pendingRetry = false
+            pendingClearCache = false
             if (activeChild?.process === process) activeChild = null
         }
         // Service.onDestroy runs on Android's main thread. The existing bounded
@@ -150,12 +195,86 @@ class ServerService : Service(), AppUpdater.Server {
 
     private fun launchServer() {
         synchronized(lifecycle) {
-            if (destroyed) return
+            if (destroyed || statusService !== this) return
             if (replacing || process?.isAlive == true || starting) return
             starting = true
-            state = "Starting the server…"
-            serverThread = thread(name = "lvl-server") { runServer() }
+            val clearCache = pendingClearCache
+            pendingClearCache = false
+            clearingCache = clearCache
+            state = if (clearCache) "Clearing cached videos…" else "Starting the server…"
+            serverThread = thread(name = "lvl-server") { runServer(clearCache) }
         }
+    }
+
+    private fun retryServer(clearCache: Boolean = false): Boolean {
+        val (target, child) = synchronized(lifecycle) {
+            if (destroyed || replacing || retrying || statusService !== this) return false
+            if (clearCache) {
+                if (clearingCache) return true
+                // Only the private, ticketed native recovery action can request
+                // this cache deletion. Revoke the old child's readiness now.
+                if (storageFailure == null) storageFailure = StorageFailure.FULL
+                running = false
+                state = "Clearing cached videos…"
+                pendingClearCache = true
+            }
+            val target = process?.takeIf { it.isAlive }
+            if (target == null) {
+                // starting stays set through the exact worker's Node-slot release.
+                // More taps during retirement request the same single successor.
+                if (starting) pendingRetry = true
+                else {
+                    pendingRetry = false
+                    launchServer()
+                }
+                return true
+            }
+            retrying = true
+            target to activeChild?.takeIf { it.process === target }
+        }
+        thread(name = "lvl-server-retry") {
+            try {
+                if (!clearCache && child != null && runCatching { child.identity.probe(PORT) }.getOrDefault(false)
+                    && isCurrentChild(child)) return@thread
+                synchronized(lifecycle) {
+                    if (destroyed || replacing || statusService !== this) return@thread
+                    if (process !== target) {
+                        // A newer live generation already fulfills this Retry.
+                        // Its older probe worker must not leave a spare restart.
+                        if (process?.isAlive != true) {
+                            if (starting) pendingRetry = true else launchServer()
+                        }
+                        return@thread
+                    }
+                    replacing = true
+                    state = "Restarting the local server…"
+                }
+                startup("server_retry_restart")
+                val stopped = runCatching { stopServer() }
+                    .onFailure { Log.e("LVL-Server", "Retry could not stop the local server", it) }
+                    .getOrDefault(false)
+                synchronized(lifecycle) {
+                    replacing = false
+                    if (!destroyed && statusService === this) {
+                        if (stopped || (process?.isAlive != true && !starting)) launchServer()
+                        else if (process?.isAlive != true && starting) {
+                            // The old worker has not yet released its slot. Its
+                            // finalizer will consume this once, after rollback.
+                            pendingRetry = true
+                            state = "Waiting for the previous server to finish…"
+                        } else {
+                            running = false
+                            pendingClearCache = false
+                            state = "The server couldn't restart"
+                        }
+                    }
+                }
+                signalReadiness()
+            } finally {
+                synchronized(lifecycle) { retrying = false }
+            }
+        }
+        return true
     }
 
     // LVL's server stops when its input ends (it runs as with the Windows launcher), and is
@@ -207,7 +326,10 @@ class ServerService : Service(), AppUpdater.Server {
         synchronized(lifecycle) {
             check(!destroyed) { "The service has stopped" }
             check(!replacing) { "An update is already restarting the server" }
+            check(!pendingClearCache && storageFailure == null) { "Storage recovery is pending" }
             replacing = true
+            // The updater owns this stop/swap/start sequence, including rollback.
+            pendingRetry = false
             state = "Updating LVL…"
         }
         try {
@@ -254,10 +376,29 @@ class ServerService : Service(), AppUpdater.Server {
                 if (stable) {
                     synchronized(lifecycle) {
                         // A stopped/replaced generation cannot retire a newer backup.
-                        if (isCurrentChild(child) && !replacing && !destroyed) {
-                            AppFiles.confirmUpdate(this)
-                            updater.onServerStarted()
-                            state = "Server running"
+                        if (isCurrentChild(child) && !replacing && !destroyed && statusService === this) {
+                            val confirmation = runCatching {
+                                AppFiles.confirmUpdate(this)
+                                check(!AppFiles.updatePending(this)) {
+                                    "The previous server backup still awaits confirmation"
+                                }
+                            }
+                            if (confirmation.isFailure) {
+                                Log.e("LVL-Server", "Authenticated server update confirmation failed",
+                                    confirmation.exceptionOrNull())
+                                // The child is healthy, but its previous version
+                                // is still needed if later recovery becomes necessary.
+                                state = "The server is running; update confirmation failed"
+                            } else {
+                                val notification = runCatching { updater.onServerStarted() }
+                                if (notification.isFailure) {
+                                    Log.e("LVL-Server", "Couldn't notify the updater after confirmation",
+                                        notification.exceptionOrNull())
+                                    state = "The server is running; update notification failed"
+                                } else {
+                                    state = "Server running"
+                                }
+                            }
                         }
                     }
                     signalReadiness()
@@ -286,7 +427,18 @@ class ServerService : Service(), AppUpdater.Server {
         }
     }
 
-    private fun runServer() {
+    private fun markStorageFailure(failure: StorageFailure) {
+        synchronized(lifecycle) {
+            if (destroyed || statusService !== this) return
+            storageFailure = failure
+            running = false
+            if (!replacing) state = if (failure == StorageFailure.FULL)
+                "The server has insufficient device storage" else "The server couldn't clear cached videos"
+        }
+        signalReadiness()
+    }
+
+    private fun runServer(clearCache: Boolean) {
         var relaunch = false
         var listening = false
         var ownedProcess: Process? = null
@@ -297,8 +449,30 @@ class ServerService : Service(), AppUpdater.Server {
         try {
             // This class-wide reservation covers recovery, spawn, rollback and
             // terminal publication, including overlapping Service instances.
-            nodeOwnership.acquire(isStopped = { destroyed }, nowMs = { SystemClock.elapsedRealtime() })
+            nodeOwnership.acquire(isStopped = { destroyed || statusService !== this },
+                nowMs = { SystemClock.elapsedRealtime() })
             ownsNodeGeneration = true
+            if (clearCache) {
+                try {
+                    StorageRecovery.clearCachedVideos(filesDir, PORT) {
+                        !destroyed && statusService === this && nodeOwnership.canRollBack()
+                    }
+                } catch (error: Exception) {
+                    Log.e("LVL-Server", "Couldn't clear cached videos", error)
+                    markStorageFailure(StorageFailure.CLEAR_FAILED)
+                    return
+                } finally {
+                    synchronized(lifecycle) { clearingCache = false }
+                }
+            }
+            if (StorageRecovery.isLow(filesDir)) {
+                markStorageFailure(StorageFailure.FULL)
+                return
+            }
+            synchronized(lifecycle) {
+                if (destroyed || statusService !== this || pendingClearCache) return
+                storageFailure = null
+            }
             // Once per app start: finish or undo a swap the app was closed in the middle of.
             if (!recovered) {
                 AppFiles.recoverInterrupted(this)
@@ -353,7 +527,12 @@ class ServerService : Service(), AppUpdater.Server {
             // Spawn and publish are protected by the same lifecycle lock used
             // by onDestroy. No child may appear after teardown captured state.
             val (started, child) = synchronized(lifecycle) {
-                check(!destroyed) { "The service stopped during server startup" }
+                check(!destroyed && statusService === this) {
+                    "The service stopped or was replaced during server startup"
+                }
+                // A clear request may have arrived while app files were preparing.
+                // Let the finalizer release this reservation before the successor clears.
+                if (pendingClearCache) return
                 val spawned = builder.start()
                 nodeOwnership.register(spawned)
                 // Record the exact child immediately: an exception constructing
@@ -363,6 +542,9 @@ class ServerService : Service(), AppUpdater.Server {
                 process = spawned
                 activeChild = handle
                 running = true
+                // This authenticated child generation satisfies any manual
+                // Retry queued while the worker was still preparing startup.
+                pendingRetry = false
                 spawned to handle
             }
             ownedChild = child
@@ -372,7 +554,20 @@ class ServerService : Service(), AppUpdater.Server {
             // The banner is informational. Authentication controls both update
             // confirmation and readiness even when the banner is late or absent.
             confirmWhenStable(child)
-            logFile.bufferedWriter().use { log ->
+            var log: java.io.BufferedWriter? = null
+            fun disableLog(error: Exception) {
+                Log.w("LVL-Server", "File logging unavailable; keeping the server output drained", error)
+                val failedLog = log
+                log = null
+                runCatching { failedLog?.close() }
+                if (StorageRecovery.isFull(error) || StorageRecovery.isLow(filesDir)) {
+                    markStorageFailure(StorageFailure.FULL)
+                    // Request normal shutdown; still drain stdout until the exact child exits.
+                    runCatching { started.outputStream.close() }
+                }
+            }
+            try { log = logFile.bufferedWriter() } catch (error: Exception) { disableLog(error) }
+            try {
                 var bufferedLines = 0
                 var lastFlushAt = SystemClock.elapsedRealtime()
                 started.inputStream.bufferedReader().forEachLine { line ->
@@ -380,16 +575,24 @@ class ServerService : Service(), AppUpdater.Server {
                         lines.addLast(line)
                         while (lines.size > MAX_LINES) lines.removeFirst()
                     }
-                    log.appendLine(line)
-                    bufferedLines += 1
-                    val now = SystemClock.elapsedRealtime()
-                    // BufferedWriter.flush forwards characters to the file,
-                    // not an fd.sync. Batching reduces write/flush overhead
-                    // when a burst of Node output arrives.
-                    if (bufferedLines >= 32 || now - lastFlushAt >= 2_000L) {
-                        log.flush()
-                        bufferedLines = 0
-                        lastFlushAt = now
+                    if (storageFailure == null && StorageRecovery.reportsFull(line) && StorageRecovery.isLow(filesDir)) {
+                        markStorageFailure(StorageFailure.FULL)
+                        runCatching { started.outputStream.close() }
+                    }
+                    try {
+                        log?.appendLine(line)
+                        bufferedLines += 1
+                        val now = SystemClock.elapsedRealtime()
+                        // BufferedWriter.flush forwards characters to the file,
+                        // not an fd.sync. Batching reduces write/flush overhead
+                        // when a burst of Node output arrives.
+                        if (bufferedLines >= 32 || now - lastFlushAt >= 2_000L) {
+                            log?.flush()
+                            bufferedLines = 0
+                            lastFlushAt = now
+                        }
+                    } catch (error: Exception) {
+                        disableLog(error)
                     }
                     Log.i("LVL-Server", line)
                     if (!listening && line.startsWith("LVL running at")) {
@@ -400,15 +603,20 @@ class ServerService : Service(), AppUpdater.Server {
                         // stability watcher already owns that decision.
                     }
                 }
+            } finally {
+                try { log?.close() } catch (error: Exception) { disableLog(error) }
             }
             val code = started.waitFor()
+            if (StorageRecovery.isLow(filesDir)) markStorageFailure(StorageFailure.FULL)
             // An early banner followed by a crash is also a failed update.
             if (ownsNodeGeneration && !destroyed) {
-                if (AppFiles.updatePending(this)) relaunch = restoreFailedUpdate()
+                if (storageFailure == null && AppFiles.updatePending(this)) relaunch = restoreFailedUpdate()
             }
-            if (!relaunch) terminalState = "The server stopped (exit $code)"
+            if (!relaunch && storageFailure == null) terminalState = "The server stopped (exit $code)"
         } catch (error: Throwable) {
             Log.e("LVL-Server", "start failed", error)
+            if (ownsNodeGeneration && (StorageRecovery.isFull(error) || StorageRecovery.isLow(filesDir)))
+                markStorageFailure(StorageFailure.FULL)
             val child = ownedProcess
             if (child?.isAlive == true) {
                 state = "Stopping the failed server…"
@@ -429,20 +637,30 @@ class ServerService : Service(), AppUpdater.Server {
             // ProcessBuilder failures and malformed staged assets also need rollback,
             // but only after the failed child has actually exited.
             if (ownsNodeGeneration && !destroyed) {
-                if (AppFiles.updatePending(this)) relaunch = restoreFailedUpdate()
+                if (storageFailure == null && AppFiles.updatePending(this)) relaunch = restoreFailedUpdate()
             }
-            if (ownsNodeGeneration && !relaunch) terminalState = "The server couldn't start: ${error.message}"
+            if (!relaunch) {
+                terminalState = if (storageFailure != null) {
+                    if (storageFailure == StorageFailure.FULL) "The server has insufficient device storage"
+                    else "The server couldn't clear cached videos"
+                } else if (ownsNodeGeneration) {
+                    "The server couldn't start: ${error.message}"
+                } else {
+                    "The server couldn't start: Node ownership handoff failed (${error.message})"
+                }
+            }
         } finally {
             synchronized(lifecycle) {
                 if (activeChild === ownedChild) activeChild = null
                 if (serverThread === Thread.currentThread()) {
                     // An older worker may never erase a newer worker's process handle.
                     if (process === ownedProcess && ownedProcess?.isAlive != true) process = null
-                    if (ownsNodeGeneration && !destroyed) running = process?.isAlive == true
-                    starting = process?.isAlive == true
+                    // Keep starting=true until after the Node reservation is
+                    // released, so a concurrent Retry cannot skip its owner.
                     // Publish a terminal failure only once rollback is ruled out.
                     // During an intentional update stop, restart() owns the state.
                     if (!destroyed && statusService === this) {
+                        running = isCurrentChild(activeChild)
                         if (!relaunch && !replacing && terminalState != null) state = terminalState
                     }
                 }
@@ -450,9 +668,21 @@ class ServerService : Service(), AppUpdater.Server {
             // Keep the gate until after exact-child cleanup, rollback decisions,
             // and terminal state publication have completed.
             if (ownsNodeGeneration) nodeOwnership.release(ownedProcess)
+            synchronized(lifecycle) {
+                if (serverThread === Thread.currentThread()) {
+                    starting = process?.isAlive == true
+                    clearingCache = false
+                    // One successor consumes both a successful auto-rollback and
+                    // any coalesced manual Retry. Updater/teardown/newer Service
+                    // ownership always wins over this retired worker.
+                    val launch = ownsNodeGeneration && !destroyed && statusService === this &&
+                        !replacing && process?.isAlive != true && (relaunch || pendingRetry)
+                    pendingRetry = false
+                    if (launch) launchServer()
+                }
+            }
             signalReadiness()
         }
-        if (relaunch && !destroyed) launchServer()
     }
 
     private fun notification(): Notification {

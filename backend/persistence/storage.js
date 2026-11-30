@@ -20,6 +20,23 @@ const LEFTOVER_IDLE_MS = 30 * 60 * 1000;
 // stores can grow concurrently. Keep a small unallocated budget margin rather
 // than claiming bytes another in-flight writer may already be committing.
 const PLAYER_CACHE_INFLIGHT_MARGIN_BYTES = 32 * 1024 ** 2;
+export const PLAYER_DISK_RESERVE_BYTES = 256 * 1024 ** 2;
+const PLAYER_USAGE_REFRESH_MS = 1500;
+
+// Reclaimable capacity is free space plus only THIS instance's managed bytes.
+// The quota is at most 90% of that capacity and must leave at least 256 MiB
+// unallocated for the database, logs and other filesystem writes.
+export function playerBudgetMaxBytes(driveFreeBytes, usedBytes) {
+  if (![driveFreeBytes, usedBytes].every(value => Number.isSafeInteger(value) && value >= 0)
+      || !Number.isSafeInteger(driveFreeBytes + usedBytes)) return 0;
+  const capacity = driveFreeBytes + usedBytes;
+  return Math.max(0, Math.min(STORAGE_RANGES.playerBytes.max,
+    Math.floor(capacity * 0.9), capacity - PLAYER_DISK_RESERVE_BYTES));
+}
+
+export function playerBudgetRange(max) {
+  return { min: Math.min(STORAGE_RANGES.playerBytes.min, max), max };
+}
 
 // Pure admission arithmetic, independently testable without knowing the
 // machine's actual free drive space. usedBytes belongs to the player quota;
@@ -30,7 +47,7 @@ export function availablePlayerCacheBytes({
   if (![playerBytes, usedBytes, driveFreeBytes, reservedSourceBytes]
     .every(value => Number.isSafeInteger(value) && value >= 0)) return 0;
   const budgetFree = Math.max(0, playerBytes - usedBytes - reservedSourceBytes - PLAYER_CACHE_INFLIGHT_MARGIN_BYTES);
-  const diskFree = Math.max(0, driveFreeBytes - reservedSourceBytes - 256 * 1024 ** 2);
+  const diskFree = Math.max(0, driveFreeBytes - reservedSourceBytes - PLAYER_DISK_RESERVE_BYTES);
   return Math.max(0, Math.min(budgetFree, diskFree));
 }
 
@@ -65,7 +82,9 @@ export async function folderUsage(folder) {
       bytes += diskBytes(stat);
       files += 1;
       newest = Math.max(newest, stat.mtimeMs);
-    } catch {}
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
   }
   return { bytes, files, newest };
 }
@@ -104,6 +123,8 @@ export function recommendedLimits({ playerFreeBytes = null, playerUsedBytes = 0,
   let player = clampLimit("playerBytes", playerDefaultBytes, STORAGE_DEFAULTS.playerBytes);
   if (Number.isFinite(playerFreeBytes)) player = Math.min(player, step((playerFreeBytes + playerUsedBytes) * 0.25, GB));
   player = Math.max(STORAGE_RANGES.playerBytes.min, player);
+  if (Number.isFinite(playerFreeBytes))
+    player = Math.min(player, playerBudgetMaxBytes(playerFreeBytes, playerUsedBytes));
   let clip = Math.max(STORAGE_DEFAULTS.clipBytes, Math.ceil((cardClipBytes * 2) / (0.5 * GB)) * 0.5 * GB);
   if (Number.isFinite(dataFreeBytes)) clip = Math.min(clip, step((dataFreeBytes + clipBytes) * 0.1, 0.25 * GB));
   clip = Math.min(STORAGE_RANGES.clipBytes.max, Math.max(STORAGE_RANGES.clipBytes.min, clip));
@@ -131,9 +152,15 @@ export function recommendedLimits({ playerFreeBytes = null, playerUsedBytes = 0,
 // Without that authority orphan deletion fails closed.
 export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, dataRoot = "", sessions, removeSession, clipStore, ankiStore, legacyMediaUsage,
   defaults: defaultChanges = {}, remuxCacheAvailable = true, keepsSessionFiles = false,
-  retireOrphanDirectoryIfIdle = null }) {
+  retireOrphanDirectoryIfIdle = null, clearDownloadedSession = null, readDiskSpace = diskSpace }) {
   const defaults = Object.freeze({ ...STORAGE_DEFAULTS, ...defaultChanges });
-  function limits() {
+  let latestPlayerMax = null;
+  let usageSnapshot = null;
+  let usageScan = null;
+  let completedDuringScan = 0;
+  let pendingTorrentBytes = 0;
+  let torrentAdmissionTail = Promise.resolve();
+  function configuredLimits() {
     let saved = {};
     try { saved = JSON.parse(appDatabase.getMeta("storage_limits") || "{}") || {}; } catch {}
     return {
@@ -142,16 +169,25 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
       remuxCacheEnabled: remuxCacheAvailable && (typeof saved.remuxCacheEnabled === "boolean" ? saved.remuxCacheEnabled : defaults.remuxCacheEnabled),
     };
   }
+  function limits() {
+    const configured = configuredLimits();
+    return { ...configured, playerBytes: Math.min(configured.playerBytes,
+      latestPlayerMax ?? STORAGE_RANGES.playerBytes.max) };
+  }
+  function currentPlayerBudgetMaxBytes() {
+    return latestPlayerMax ?? STORAGE_RANGES.playerBytes.max;
+  }
 
   function setLimits(changes = {}) {
-    const current = limits();
+    const current = configuredLimits();
     const next = {
-      playerBytes: changes.playerBytes === undefined ? current.playerBytes : clampLimit("playerBytes", changes.playerBytes, current.playerBytes),
+      playerBytes: changes.playerBytes === undefined ? current.playerBytes :
+        Math.min(clampLimit("playerBytes", changes.playerBytes, current.playerBytes), latestPlayerMax ?? STORAGE_RANGES.playerBytes.max),
       clipBytes: changes.clipBytes === undefined ? current.clipBytes : clampLimit("clipBytes", changes.clipBytes, current.clipBytes),
       remuxCacheEnabled: remuxCacheAvailable && (typeof changes.remuxCacheEnabled === "boolean" ? changes.remuxCacheEnabled : current.remuxCacheEnabled),
     };
     appDatabase.setMeta("storage_limits", JSON.stringify(next));
-    return next;
+    return limits();
   }
 
   async function playerUsage() {
@@ -159,7 +195,8 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
     const rows = [];
     let usedBytes = 0;
     let names = [];
-    try { names = await fs.readdir(sessionsRoot); } catch {}
+    try { names = await fs.readdir(sessionsRoot); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
     for (const name of names) {
       const usage = await folderUsage(path.join(sessionsRoot, name));
       usedBytes += usage.bytes;
@@ -168,6 +205,95 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
         incarnation: session?.incarnation || null, name: session?.name || "", lastUsedAt: session?.lastUsedAt || usage.newest });
     }
     return { usedBytes, sessions: rows };
+  }
+
+  async function sampledPlayerUsage({ fresh = false } = {}) {
+    if (!fresh && usageSnapshot && Date.now() - usageSnapshot.at < PLAYER_USAGE_REFRESH_MS)
+      return usageSnapshot.usedBytes;
+    if (!usageScan) {
+      completedDuringScan = 0;
+      usageScan = playerUsage().then(usage => {
+        // Pending writes may already have allocated blocks. Counting them again
+        // until their callbacks complete is conservative; never omit them.
+        usageSnapshot = { usedBytes: usage.usedBytes + completedDuringScan,
+          measuredBytes: usage.usedBytes, at: Date.now() };
+        return usageSnapshot.usedBytes;
+      }).finally(() => { usageScan = null; });
+    }
+    return usageScan;
+  }
+
+  function applyPlayerCapacity(drive, usedBytes) {
+    latestPlayerMax = playerBudgetMaxBytes(drive?.freeBytes, usedBytes);
+    return {
+      limits: limits(),
+      ranges: { ...STORAGE_RANGES, playerBytes: playerBudgetRange(latestPlayerMax) },
+      disk: { playerFreeBytes: drive?.freeBytes ?? null, playerBudgetMaxBytes: latestPlayerMax },
+    };
+  }
+
+  async function liveLimits({ fresh = false } = {}) {
+    // The conservative write ledger is not a measure of physical usage.
+    // Only the measured scan belongs in the user-visible capacity formula.
+    const usedBytes = fresh
+      ? await playerUsage().then(usage => usage.usedBytes, () => null)
+      : await sampledPlayerUsage().then(() => usageSnapshot?.measuredBytes ?? null, () => null);
+    const drive = await readDiskSpace(sharedRoot);
+    return applyPlayerCapacity(drive, usedBytes);
+  }
+
+  // Original torrent pieces can be requested independently by readers, even
+  // if no ordinary file selection exists. Gate actual store puts as well as
+  // selection. Serialize check/reservation across all source stores. Disk
+  // free space is sampled per put; directory scans are bounded to avoid
+  // walking a large torrent pack for every piece.
+  function reserveTorrentWrite(bytes, requestingId = null) {
+    const admit = torrentAdmissionTail.then(async () => {
+      if (!Number.isSafeInteger(bytes) || bytes <= 0) return null;
+      let sampled = await sampledPlayerUsage().catch(() => null);
+      let drive = await readDiskSpace(sharedRoot);
+      // Earlier writes may finish while statfs runs. Their charge moves
+      // from pending to the snapshot and must not disappear in this check.
+      let usedBytes = sampled === null ? null : Math.max(sampled, usageSnapshot?.usedBytes ?? sampled);
+      // Do not publish the conservative charged-byte estimate as a measured
+      // settings maximum. Keep the UI/selection snapshot separate.
+      let effectivePlayerBytes = Math.min(configuredLimits().playerBytes,
+        playerBudgetMaxBytes(drive?.freeBytes, usedBytes));
+      const deficit = () => Math.max(0,
+        bytes - (effectivePlayerBytes - usedBytes - pendingTorrentBytes),
+        bytes - (drive.freeBytes - PLAYER_DISK_RESERVE_BYTES - pendingTorrentBytes));
+      if (!Number.isSafeInteger(usedBytes) || !Number.isSafeInteger(drive?.freeBytes)) return null;
+      if (deficit() > 0) {
+        // A hard put guard prevents usage ever exceeding quota; periodic
+        // enforcement alone therefore cannot reclaim retained downloads.
+        // Never await the disposal of a live store while holding this write
+        // admission queue: its pending puts may be waiting behind this one.
+        if (!keepsSessionFiles || typeof requestingId !== "string" || !requestingId) return null;
+        const canRecheck = await reclaimIdleOrphansForWrite(bytes, requestingId, drive.freeBytes);
+        if (!canRecheck) return null;
+        if (usageScan) await usageScan.catch(() => {});
+        usageSnapshot = null;
+        sampled = await sampledPlayerUsage({ fresh: true }).catch(() => null);
+        drive = await readDiskSpace(sharedRoot);
+        usedBytes = sampled === null ? null : Math.max(sampled, usageSnapshot?.usedBytes ?? sampled);
+        effectivePlayerBytes = Math.min(configuredLimits().playerBytes,
+          playerBudgetMaxBytes(drive?.freeBytes, usedBytes));
+        if (!Number.isSafeInteger(usedBytes) || !Number.isSafeInteger(drive?.freeBytes) || deficit() > 0) return null;
+      }
+      pendingTorrentBytes += bytes;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        pendingTorrentBytes -= bytes;
+        // Even a failed write may have allocated some blocks. A fresh scan
+        // will recover any overestimate, including overwrites of old pieces.
+        if (usageSnapshot) usageSnapshot.usedBytes += bytes;
+        if (usageScan) completedDuringScan += bytes;
+      };
+    });
+    torrentAdmissionTail = admit.catch(() => {});
+    return admit;
   }
 
   /**
@@ -182,18 +308,20 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
    * needed for the original torrent to finish downloading.
    */
   async function playerCacheAllowance({ additionalBytes = 0, reservedSourceBytes = 0 } = {}) {
-    const max = limits();
+    let max = limits();
     const requested = Number(additionalBytes);
     const reserved = Number(reservedSourceBytes);
     if (!Number.isSafeInteger(requested) || requested < 0 || !Number.isSafeInteger(reserved) || reserved < 0)
       return { allowed: false, availableBytes: 0, usedBytes: 0, limitBytes: max.playerBytes };
-    const [usage, drive] = await Promise.all([playerUsage(), diskSpace(sharedRoot)]);
+    const usage = await playerUsage();
+    const drive = await readDiskSpace(sharedRoot);
+    max = applyPlayerCapacity(drive, usage.usedBytes).limits;
     // Fresh scans from playerUsage() + diskSpace() remain mandatory. The
     // shared accounting protects both configured quota and actual free disk
     // without charging already-physical source bytes twice.
     const availableBytes = max.remuxCacheEnabled ? availablePlayerCacheBytes({
       playerBytes: max.playerBytes, usedBytes: usage.usedBytes,
-      driveFreeBytes: drive?.freeBytes ?? 0, reservedSourceBytes: reserved,
+      driveFreeBytes: drive?.freeBytes ?? 0, reservedSourceBytes: Math.max(reserved, pendingTorrentBytes),
     }) : 0;
     return {
       allowed: max.remuxCacheEnabled && requested <= availableBytes && availableBytes > 0,
@@ -244,15 +372,42 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
   // slot. The backend checks the live session *inside* that reservation, after
   // any pending allocation completes. A sessions() snapshot alone cannot
   // authorize deletion after awaited filesystem reads.
-  async function retireOrphanDirectory(id) {
+  async function retireOrphanDirectory(id, options = {}) {
     if (typeof retireOrphanDirectoryIfIdle !== "function") return false;
     try {
       return await retireOrphanDirectoryIfIdle(id, () => fs.rm(
         path.join(sessionsRoot, id), { recursive: true, force: true, maxRetries: 2 },
-      ));
+      ), options);
     } catch {
       return false;
     }
+  }
+
+  // Pressure cleanup is limited to fully retired directories. Each candidate
+  // goes through the same allocation fence as scheduled/manual eviction, but
+  // skips a held fence to avoid a circular wait with a pending source POST.
+  async function reclaimIdleOrphansForWrite(writeBytes, requestingId, freeBytes) {
+    if (!Number.isSafeInteger(writeBytes) || writeBytes <= 0 || !Number.isSafeInteger(freeBytes)) return false;
+    const usage = await playerUsage();
+    // Do not evict an otherwise useful cached video solely because the
+    // previous sampled ledger conservatively charged an overwrite or a put
+    // completed during its scan. The final fresh admission check still
+    // accounts for concurrent pending writes and re-samples physical space.
+    const effective = Math.min(configuredLimits().playerBytes, playerBudgetMaxBytes(freeBytes, usage.usedBytes));
+    const requiredBytes = Math.max(0, writeBytes - (effective - usage.usedBytes - pendingTorrentBytes),
+      writeBytes - (freeBytes - PLAYER_DISK_RESERVE_BYTES - pendingTorrentBytes));
+    if (requiredBytes === 0) return true;
+    const candidates = usage.sessions.filter(row => !row.live && row.bytes > 0 && row.id !== requestingId)
+      .sort((a, b) => Number(a.lastUsedAt || 0) - Number(b.lastUsedAt || 0));
+    let freed = 0;
+    for (const row of candidates) {
+      if (freed >= requiredBytes) break;
+      if (sessions().some(session => session.id === row.id)) continue;
+      if (!await retireOrphanDirectory(row.id, { nonBlocking: true })) continue;
+      const remaining = (await folderUsage(path.join(sessionsRoot, row.id))).bytes;
+      freed += Math.max(0, row.bytes - remaining);
+    }
+    return freed > 0;
   }
 
   // This server's own folders with no live session: left by a crash or a forced stop.
@@ -274,8 +429,11 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
    * used first. The video that's playing (busy, or used in the last minute) is never removed.
    */
   async function enforcePlayer({ now = Date.now(), limitBytes = null } = {}) {
-    const limit = Number(limitBytes) > 0 ? Number(limitBytes) : limits().playerBytes;
     const usage = await playerUsage();
+    const drive = await readDiskSpace(sharedRoot);
+    const effective = applyPlayerCapacity(drive, usage.usedBytes).limits.playerBytes;
+    const limit = limitBytes !== null && Number.isFinite(Number(limitBytes)) && Number(limitBytes) >= 0
+      ? Math.min(Number(limitBytes), effective) : effective;
     const evicted = [];
     if (usage.usedBytes <= limit) return { evicted, usedBytes: usage.usedBytes, limitBytes: limit };
     let usedBytes = usage.usedBytes;
@@ -303,12 +461,21 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
       usedBytes = Math.max(0, usedBytes - Math.max(0, row.bytes - remaining));
       if (remaining === 0) evicted.push(row.id);
     }
+    usageSnapshot = null;
     return { evicted, usedBytes: (await playerUsage()).usedBytes, limitBytes: limit };
   }
 
-  async function clearPlayer({ now = Date.now() } = {}) {
+  async function clearPlayer({ now = Date.now(), explicit = false, ownerLease = null } = {}) {
     const usage = await playerUsage();
     for (const row of usage.sessions) {
+      if (explicit && typeof clearDownloadedSession === "function") {
+        const current = sessions().find(session => session.id === row.id);
+        if (row.live) {
+          if (current?.incarnation !== row.incarnation || !row.incarnation) continue;
+          await clearDownloadedSession(row.id, row.incarnation, ownerLease);
+        } else if (!current) await retireOrphanDirectory(row.id);
+        continue;
+      }
       if (row.busy || (row.live && now - Number(row.lastUsedAt || 0) <= 60_000)) continue;
       const current = sessions().find((session) => session.id === row.id);
       if (current?.busy || (!row.live && current)
@@ -319,7 +486,9 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
       if (!row.live) await retireOrphanDirectory(row.id);
     }
     // Report bytes actually gone, not an assumed sum when deletion fails.
-    return { freedBytes: Math.max(0, usage.usedBytes - (await playerUsage()).usedBytes) };
+    usageSnapshot = null;
+    const remainingBytes = (await playerUsage()).usedBytes;
+    return { freedBytes: Math.max(0, usage.usedBytes - remainingBytes), remainingBytes };
   }
 
   function enforceClips(referencedIds) {
@@ -329,16 +498,18 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
   const clipEvictionSupported = typeof clipStore?.collectGarbage === "function";
 
   async function report() {
-    const [player, leftover, playerDisk, dataDisk] = await Promise.all([playerUsage(), leftovers(), diskSpace(sharedRoot), dataRoot ? diskSpace(dataRoot) : null]);
+    const [player, leftover] = await Promise.all([playerUsage(), leftovers()]);
+    const [playerDisk, dataDisk] = await Promise.all([readDiskSpace(sharedRoot), dataRoot ? readDiskSpace(dataRoot) : null]);
     const legacy = legacyMediaUsage?.();
     const clips = clipStore?.stats() || legacy?.clips || {};
     const decks = ankiStore?.listDecks() || [];
     const clipBytes = (clips.card?.bytes || 0) + (clips.dictation?.bytes || 0);
+    const capacity = applyPlayerCapacity(playerDisk, player.usedBytes);
     return {
-      limits: limits(),
+      limits: capacity.limits,
       defaults,
       remuxCacheAvailable,
-      ranges: STORAGE_RANGES,
+      ranges: capacity.ranges,
       recommended: recommendedLimits({
         playerDefaultBytes: defaults.playerBytes,
         playerFreeBytes: playerDisk?.freeBytes ?? null,
@@ -348,7 +519,7 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
         clipCount: (clips.card?.count || 0) + (clips.dictation?.count || 0),
         clipBytes,
       }),
-      disk: { playerFreeBytes: playerDisk?.freeBytes ?? null, dataFreeBytes: dataDisk?.freeBytes ?? null },
+      disk: { ...capacity.disk, dataFreeBytes: dataDisk?.freeBytes ?? null },
       player: {
         usedBytes: player.usedBytes,
         videos: player.sessions.filter((row) => row.bytes > 0).length,
@@ -368,5 +539,5 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
     };
   }
 
-  return { limits, setLimits, playerUsage, playerCacheAllowance, leftovers, clearLeftovers, clearOrphans, enforcePlayer, clearPlayer, enforceClips, report };
+  return { limits, liveLimits, currentPlayerBudgetMaxBytes, setLimits, playerUsage, reserveTorrentWrite, playerCacheAllowance, leftovers, clearLeftovers, clearOrphans, enforcePlayer, clearPlayer, enforceClips, report };
 }

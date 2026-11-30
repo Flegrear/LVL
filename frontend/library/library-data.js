@@ -259,11 +259,14 @@ export function migrateLegacyLibraryIdentities() {
     // rewrite it as though it were a verified chapter list.
     for (const episode of Array.isArray(entry.episodes) ? entry.episodes : []) {
       if (!episode || typeof episode !== "object" || episode.provisionalChapterId
-        || episode.id || episode.sourceId || verifiedVideoWorkKey(entry)
-          && /^S\d{2}E\d{2,4}$/i.test(String(episode.code || ""))) continue;
+        || episode.id || episode.sourceId) continue;
       const index = episode.fileIndex;
+      // A valid file index already prevents migration. Avoid re-parsing the
+      // work identity and chapter code for every ordinary stored video file.
       if (index !== null && index !== undefined && String(index).trim() !== ""
         && Number.isSafeInteger(Number(index))) continue;
+      if (verifiedVideoWorkKey(entry)
+        && /^S\d{2}E\d{2,4}$/i.test(String(episode.code || ""))) continue;
       episode.provisionalChapterId = crypto.randomUUID();
       changed = true;
     }
@@ -414,6 +417,36 @@ export function catalogMediaKind(meta) {
   const animeIds = new Set((state.homeCatalog.anime || []).map((item) => item.id).filter(Boolean));
   return libraryCategory({ catalogId: meta?.id, type: meta?.type, kind: meta?.kind, genres: meta?.genres },
     { animeIds, details: meta }) === "anime" ? "anime" : "";
+}
+
+// Playback consumers need only the exact current work, with live source
+// references. Never retain a cross-call index: sync, tracking, source refresh
+// and manual edits can mutate or replace Library records in place.
+export function libraryPlaybackSeriesForEntry(owner) {
+  // Before hydration, and for malformed legacy source IDs, preserve the
+  // full builder's session-local unresolved identity allocation order.
+  if (typeof persistentAppStateReady === "undefined" || !persistentAppStateReady
+    || (typeof POPUP_HANDOFF !== "undefined" && POPUP_HANDOFF)
+    || !((typeof owner?.id === "string" && owner.id.length > 0)
+      || (typeof owner?.id === "number" && Number.isSafeInteger(owner.id)))) {
+    return buildLibrarySeries().find((item) => item.sources.includes(owner)) || null;
+  }
+  migrateLegacyLibraryIdentities();
+  if (!owner || typeof owner !== "object" || Array.isArray(owner)
+    || owner.libraryHidden === true || !Array.isArray(state.library)) return null;
+  const key = libraryWorkKey(owner);
+  const sources = [];
+  let mediaKind = "", type = "series", found = false;
+  for (const entry of state.library) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)
+      || entry.libraryHidden === true || libraryWorkKey(entry) !== key) continue;
+    if (!sources.length) mediaKind = entry.mediaKind || "";
+    if (entry.mediaKind === "anime") mediaKind = "anime";
+    if (entry.catalogType === "movie") type = "movie";
+    sources.push(entry);
+    if (entry === owner) found = true;
+  }
+  return found ? { key, routeKey: key, sources, mediaKind, type } : null;
 }
 
 export function buildLibrarySeries() {
@@ -617,16 +650,36 @@ export function currentChapterSources() {
   const currentEntry = libraryEntryById(source.libraryId);
   const currentEpisode = currentEntry?.episodes?.find((episode) => Number(episode.fileIndex) === Number(source.fileIndex));
   if (!currentEntry || !currentEpisode) return [];
-  const seriesKey = currentEntry.seriesKey || librarySeriesKey(currentEntry.title);
-  const series = buildLibrarySeries().find((item) => item.sources.includes(currentEntry));
+  const series = libraryPlaybackSeriesForEntry(currentEntry);
   if (!series) return [];
-  if (series.type === "movie") {
-    return [...series.seasons.values()].flatMap((items) => items).concat(series.extras || []).sort(compareLibrarySourceRefsByPeers);
+  // The compatibility path above returns the original full group. Use
+  // its original chapter resolution while session-local keys are possible.
+  if (series.seasons instanceof Map) {
+    const refs = [...series.seasons.values()].flatMap((items) => items).concat(series.extras || []);
+    if (series.type === "movie") return refs.sort(compareLibrarySourceRefsByPeers);
+    const wantedKey = libraryChapterKey(currentEpisode, currentEntry);
+    const chapter = groupLibraryChapters(refs).find((item) => item.key === wantedKey);
+    return (chapter?.sources || []).slice().sort(compareLibrarySourceRefsByPeers);
   }
-  const wantedKey = libraryChapterKey(currentEpisode, currentEntry);
-  const refs = [...series.seasons.values()].flatMap((items) => items).concat(series.extras || []);
-  const chapter = groupLibraryChapters(refs).find((item) => item.key === wantedKey);
-  return (chapter?.sources || []).slice().sort(compareLibrarySourceRefsByPeers);
+  const movie = series.type === "movie";
+  const wantedKey = movie ? null : libraryChapterKey(currentEpisode, currentEntry);
+  if (!movie && !wantedKey) return [];
+  // Preserve the original season insertion order and extras-last order even
+  // when peer/score ties span seasons or duplicate legacy file identities.
+  // Only allocate refs for the requested chapter (all refs for a movie).
+  const seasons = new Map(), extras = [];
+  for (const entry of series.sources) {
+    for (const episode of Array.isArray(entry.episodes) ? entry.episodes : []) {
+      if (!episode || typeof episode !== "object" || Array.isArray(episode)) continue;
+      const match = !episode.extra && String(episode.code || "").match(/^S(\d{2})E(\d{2,4})$/i);
+      const season = match ? Number(match[1]) : 1;
+      if (!episode.extra && !seasons.has(season)) seasons.set(season, []);
+      if (!movie && libraryChapterKey(episode, entry) !== wantedKey) continue;
+      (episode.extra ? extras : seasons.get(season)).push({ entry, episode });
+    }
+  }
+  // The original comparator reads live sourceMeta on each menu opening.
+  return [...seasons.values()].flatMap((items) => items).concat(extras).sort(compareLibrarySourceRefsByPeers);
 }
 
 export async function resolveCatalogMetaForLibrarySeries(series) {

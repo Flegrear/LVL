@@ -41,7 +41,7 @@ export async function handleStorageApi(req, res, url) {
     // The Android player checks the limit before each video. The complete
     // storage report scans download directories and is expensive on a phone.
     if (req.method === "GET") {
-      json(res, 200, { limits: storage.limits() });
+      json(res, 200, await storage.liveLimits());
       return true;
     }
     if (req.method !== "POST") return methodNotAllowed(res, ["GET", "POST"]);
@@ -55,7 +55,7 @@ export async function handleStorageApi(req, res, url) {
       return true;
     }
     const gb = (value) => (value === undefined || value === null || value === "" ? undefined : Number(value) * 1024 ** 3);
-    for (const [field, range] of [["playerGB", STORAGE_RANGES.playerBytes], ["clipGB", STORAGE_RANGES.clipBytes]]) {
+    for (const [field, range] of [["playerGB", { ...STORAGE_RANGES.playerBytes, min: 0 }], ["clipGB", STORAGE_RANGES.clipBytes]]) {
       if (body[field] === undefined || body[field] === null || body[field] === "") continue;
       const value = gb(body[field]);
       if (typeof body[field] === "boolean" || !Number.isFinite(value) || value < range.min || value > range.max) {
@@ -94,6 +94,9 @@ export async function handleStorageApi(req, res, url) {
         return true;
       }
     }
+    // Recheck live capacity inside the mutation queue before persisting the
+    // effective player budget. A stale settings screen cannot exceed it.
+    await storage.liveLimits({ fresh: true });
     storage.setLimits({
       playerBytes: gb(body.playerGB), clipBytes: gb(body.clipGB),
       remuxCacheEnabled: body.remuxCacheEnabled,
@@ -115,8 +118,18 @@ export async function handleStorageApi(req, res, url) {
   }
   if (pathname === "/api/storage/clear-player" || pathname === "/api/storage/clear-leftovers") {
     if (req.method !== "POST") return methodNotAllowed(res, ["POST"]);
+    const body = pathname.endsWith("leftovers") ? null : await readJsonBody(req);
+    const explicit = body?.confirmClearDownloads === true;
+    const ownerLease = body?.ownerLease;
+    if (explicit && ownerLease != null && (
+      !/^[a-zA-Z0-9-]{1,64}$/.test(ownerLease.id || "") ||
+      !/^[a-f0-9-]{36}$/i.test(ownerLease.incarnation || "") ||
+      !/^[a-f0-9-]{36}$/i.test(ownerLease.leaseToken || ""))) {
+      json(res, 400, { error: "Invalid download owner" });
+      return true;
+    }
     return runStorageOperation(async () => {
-    const result = pathname.endsWith("leftovers") ? await storage.clearLeftovers() : await storage.clearPlayer();
+    const result = pathname.endsWith("leftovers") ? await storage.clearLeftovers() : await storage.clearPlayer({ explicit, ownerLease: explicit ? ownerLease : null });
     json(res, 200, { ...result, report: await storage.report() });
     return true;
     });

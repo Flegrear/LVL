@@ -6,12 +6,13 @@ import { $, setToolStatus } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
 import { importCatalogStream } from "../player/torrent-playback.js";
 import { buildLibrarySeries, librarySeriesForCatalog, librarySeriesKey, normalizeLibrarySourceMeta } from "../library/library-data.js";
-import { openHomeTitle, savedTitleBadge } from "../title/title-page.js";
+import { openHomeTitle, openTitlePage, savedTitleBadge } from "../title/title-page.js";
 import { homeTitleIndex } from "../home/home-page.js";
 import { t } from "../ui/ui-i18n.js";
-import { comicsApi } from "../comics/comics-api.js";
+import { comicsApi, favoriteSearchFailureNotice, favoriteSearchNextPage, mergeFavoriteSourceMatches, validFavoriteSourceMatch } from "../comics/comics-api.js";
 import { comicsEnabled } from "../comics/comics-enabled.js";
 import { cachedEntries, comicKey, formatLabel } from "../comics/comics-render.js";
+import { registerComicSourcePreview } from "../comics/comics-title-subject.js";
 
 export function catalogSeriesKey(meta) {
   return librarySeriesKey(meta?.name || meta?.id || "untitled");
@@ -97,14 +98,22 @@ function renderCatalogResults(results) {
   refreshImages(container);
 }
 
-// The existing medium tabs determine which catalog the magnifier searches.
-// Comics carry their own work IDs, opened by the Comics delegated route.
+// The active section determines which existing search pipeline the magnifier
+// uses. /comics is a distinct Android view; legacy Home Comics and the shared
+// Library Comics filter must retain the same exact work-ID search contract.
 function currentCatalogSearchKind() {
   if (typeof comicsEnabled !== "function" || !comicsEnabled()) return "video";
   const home = $("#view-home");
   const library = $("#view-library");
-  if ((home?.classList?.contains("is-active") && home.dataset?.featureCategory === "comics")
-    || (library?.classList?.contains("is-active") && library.dataset?.featureFilter === "comics")) return "comics";
+  const title = $("#view-title");
+  const titleQuery = title?.classList?.contains("is-active") && window.location.pathname === "/title"
+    ? new URLSearchParams(window.location.search) : null;
+  if ($("#view-comics")?.classList?.contains("is-active")
+    || $("#view-comic")?.classList?.contains("is-active")
+    || (home?.classList?.contains("is-active") && home.dataset?.featureCategory === "comics")
+    || (library?.classList?.contains("is-active") && library.dataset?.featureFilter === "comics")
+    || (titleQuery && (titleQuery.get("f")?.toLowerCase() === "comics"
+      || ["comics", "manga"].includes(titleQuery.get("section")?.toLowerCase())))) return "comics";
   return "video";
 }
 
@@ -117,6 +126,9 @@ function setCatalogSearchLabels(kind) {
   const comics = kind === "comics";
   const placeholder = comics ? "Search comics" : "Search titles";
   const label = comics ? "Search comics" : "Search movies and series";
+  // The phone shell reads this media owner before restoring a draft. It never
+  // needs a second form or its own request pipeline.
+  if (input) input.dataset.catalogSearchKind = kind;
   input?.setAttribute("data-i18n-placeholder", placeholder);
   input?.setAttribute("data-i18n-aria-label", label);
   input?.setAttribute("aria-label", searchText(label));
@@ -134,16 +146,8 @@ function comicLocalMatches(query) {
     .slice(0, 12);
 }
 
-function renderComicSearchResults(results) {
-  const container = $("#catalog-results");
-  if (!results.length) {
-    container.innerHTML = emptyMarkup({
-      compact: true, icon: "search", title: searchText("No results"),
-      text: searchText("Try another title, or its original name."),
-    });
-    return;
-  }
-  container.innerHTML = results.map((comic) => {
+function comicSearchResultMarkup(results) {
+  return results.map((comic) => {
     const id = comicKey(comic);
     if (!id || !/^(?:anilist-[1-9]\d{0,9}|local-[0-9a-f]{12})$/.test(id)) return "";
     const title = String(comic.title || "");
@@ -157,7 +161,80 @@ function renderComicSearchResults(results) {
       <svg class="ui-icon catalog-search-result__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
     </button>`;
   }).join("");
+}
+
+function renderComicSearchResults(results) {
+  const container = $("#catalog-results");
+  if (!results.length) {
+    container.innerHTML = emptyMarkup({
+      compact: true, icon: "search", title: searchText("No results"),
+      text: searchText("Try another title, or its original name."),
+    });
+    return;
+  }
+  container.innerHTML = comicSearchResultMarkup(results);
   refreshImages(container);
+}
+
+const isAndroidComicsMagnifier = () => document.documentElement.classList.contains("lvl-android")
+  && window.location.pathname.replace(/\/$/, "") === "/comics"
+  && Boolean($("#view-comics")?.classList.contains("is-active"));
+const signedFavoriteCover = (cover) => /^\/api\/comics\/ext\/image\?[^#\s]+$/.test(String(cover || "")) ? String(cover) : "";
+let catalogFavoriteSearch = null;
+let catalogFavoriteClickInstalled = false;
+
+function renderAndroidFavoriteCatalogResults() {
+  const current = catalogFavoriteSearch;
+  if (!current || !isAndroidComicsMagnifier() || catalogSearchKindActive !== "comics") return;
+  const container = $("#catalog-results");
+  if (!container) return;
+  const metadata = comicSearchResultMarkup(state.catalogResults);
+  const metaNotice = current.metaError || (current.metaLoading ? searchText("Loading…")
+    : !metadata ? searchText("No results") : "");
+  const favoriteRows = current.items.map((item, index) => {
+    if (!validFavoriteSourceMatch(item)) return "";
+    const title = String(item.title);
+    const name = String(item.sourceName || item.sourceId);
+    const cover = signedFavoriteCover(item.cover);
+    const savedId = item.workId ? String(item.workId) : "";
+    return '<button class="catalog-search-result catalog-search-favorite-result" type="button"'
+      + (savedId ? ' data-comics-open="' + escapeHtml(savedId) + '"' : ' data-comics-favorite-index="' + index + '"')
+      + ' aria-label="' + escapeHtml(searchText("Open {title} in Comics", { title }) + " · " + name) + '">'
+      + '<span class="catalog-search-result__art">' + (cover
+        ? '<img src="' + escapeHtml(cover) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">'
+        : '<span aria-hidden="true">' + escapeHtml(title.slice(0, 1)) + '</span>') + '</span>'
+      + '<span class="catalog-search-result__info"><strong>' + escapeHtml(title) + '</strong><span>'
+      + escapeHtml(name) + '</span></span>'
+      + '<svg class="ui-icon catalog-search-result__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>';
+  }).join("");
+  const favoriteNotice = current.sourceError || (current.sourceLoading ? searchText("Loading…")
+    : current.sourceLoaded && !favoriteRows ? searchText("No results") : "");
+  const focusTarget = container.contains(document.activeElement)
+    ? document.activeElement.closest("[data-comics-open], [data-comics-favorite-index], [data-comics-favorite-more]") : null;
+  const focusKey = focusTarget?.dataset.comicsOpen
+    ? ["comicsOpen", focusTarget.dataset.comicsOpen]
+    : focusTarget?.dataset.comicsFavoriteIndex !== undefined
+      ? ["comicsFavoriteIndex", focusTarget.dataset.comicsFavoriteIndex]
+      : focusTarget?.hasAttribute("data-comics-favorite-more") ? ["comicsFavoriteMore", ""] : null;
+  container.innerHTML = '<section class="catalog-search-comics-section" aria-label="AniList and saved comics">'
+    + '<h3>AniList · ' + escapeHtml(searchText("Collection")) + '</h3>' + (metadata || '<p role="status">'
+      + escapeHtml(metaNotice) + '</p>') + (metadata && current.metaError ? '<p role="status">'
+      + escapeHtml(current.metaError) + '</p>' : "") + '</section>'
+    + '<section class="catalog-search-comics-section" aria-label="Favorite source matches">'
+    + '<h3>Favorite sources</h3>' + favoriteRows + (favoriteNotice ? '<p role="status">'
+      + escapeHtml(favoriteNotice) + '</p>' : "")
+    + (current.nextPage ? '<button type="button" class="ui-btn ui-btn--secondary catalog-search-favorite-more"'
+      + ' data-comics-favorite-more' + (current.sourceLoading ? ' disabled' : '') + '>More sources</button>' : "")
+    + '</section>';
+  refreshImages(container);
+  if (focusKey) {
+    const replacement = [...container.querySelectorAll("[data-comics-open], [data-comics-favorite-index], [data-comics-favorite-more]")]
+      .find((element) => element.dataset[focusKey[0]] === focusKey[1]);
+    replacement?.focus({ preventScroll: true });
+  }
+  catalogSearchResultsQuery = current.query;
+  setToolStatus("#catalog-status", current.metaLoading || current.sourceLoading ? searchText("Loading…")
+    : String(state.catalogResults.length + current.items.length) + " " + searchText("titles"));
 }
 
 export function openCatalogResult(id) {
@@ -204,13 +281,82 @@ function catalogLocalMatches(query) {
     .slice(0, 12);
 }
 
-function cancelCatalogSearch() {
+function cancelCatalogSearch({ keepFavorites = false } = {}) {
   window.clearTimeout(catalogSearchTimer);
   catalogSearchTimer = null;
   catalogSearchRequest?.abort();
   catalogSearchRequest = null;
+  catalogFavoriteSearch?.moreController?.abort();
+  if (!keepFavorites) catalogFavoriteSearch = null;
   catalogSearchInFlightQuery = "";
   catalogSearchVersion += 1;
+}
+
+function catalogFavoriteCurrent(current, version, request = null) {
+  return catalogFavoriteSearch === current && catalogSearchVersion === version
+    && (!request || !request.signal.aborted) && catalogSearchIsOpen()
+    && isAndroidComicsMagnifier() && catalogSearchKindActive === "comics"
+    && $("#catalog-search-input")?.value.trim() === current.query;
+}
+
+async function loadMoreCatalogFavorites(current) {
+  const nextPage = current?.nextPage;
+  if (!current || !nextPage || current.sourceLoading || !catalogFavoriteCurrent(current, current.version)) return;
+  const controller = new AbortController();
+  current.moreController = controller;
+  current.sourceLoading = true;
+  current.sourceError = "";
+  renderAndroidFavoriteCatalogResults();
+  try {
+    const data = await comicsApi.searchFavoriteSources({ q: current.query, page: nextPage },
+      { signal: controller.signal });
+    if (!catalogFavoriteCurrent(current, current.version, controller)) return;
+    current.items = mergeFavoriteSourceMatches(current.items, Array.isArray(data?.items) ? data.items : []);
+    current.page = nextPage;
+    current.nextPage = favoriteSearchNextPage(data?.nextPage, nextPage);
+    current.sourceFailures = (current.sourceFailures || 0) + (Number(data?.failed) || 0);
+    current.sourceError = favoriteSearchFailureNotice({ failed: current.sourceFailures });
+  } catch (error) {
+    if (catalogFavoriteCurrent(current, current.version, controller))
+      current.sourceError = String(error?.message || "Favorite sources could not be searched.");
+  } finally {
+    if (current.moreController === controller) current.moreController = null;
+    if (catalogFavoriteCurrent(current, current.version)) {
+      current.sourceLoading = false;
+      renderAndroidFavoriteCatalogResults();
+    }
+  }
+}
+
+function installCatalogFavoriteOpen() {
+  const container = $("#catalog-results");
+  if (!container || catalogFavoriteClickInstalled) return;
+  catalogFavoriteClickInstalled = true;
+  container.addEventListener("click", (event) => {
+    if (!isAndroidComicsMagnifier() || catalogSearchKindActive !== "comics") return;
+    const more = event.target.closest("[data-comics-favorite-more]");
+    if (more) {
+      event.preventDefault();
+      if (catalogFavoriteSearch) void loadMoreCatalogFavorites(catalogFavoriteSearch);
+      return;
+    }
+    const button = event.target.closest("[data-comics-favorite-index]");
+    if (!button || !container.contains(button)) return;
+    event.preventDefault();
+    const current = catalogFavoriteSearch;
+    if (!current || !catalogFavoriteCurrent(current, current.version)) return;
+    const index = Number(button.dataset.comicsFavoriteIndex);
+    const item = Number.isSafeInteger(index) ? current.items[index] : null;
+    if (!validFavoriteSourceMatch(item) || item.workId) return;
+    const id = registerComicSourcePreview({ previewWorkId: item.previewWorkId,
+      sourceId: item.sourceId, sourceName: item.sourceName, path: item.path,
+      title: item.title, cover: item.cover, favorite: true });
+    if (!id) {
+      setToolStatus("#catalog-status", "This source preview is unavailable.", true);
+      return;
+    }
+    openTitlePage({ feature: "comics", item: id });
+  });
 }
 
 export function catalogSearchIsOpen() {
@@ -231,6 +377,8 @@ export function closeCatalogSearch({ restoreFocus = false } = {}) {
   cancelCatalogSearch();
   state.catalogResults = [];
   catalogSearchResultsQuery = "";
+  // Keep the last input owner until the next open selects a new one: phone
+  // drafts from Comics must not accidentally become a Video query.
   catalogSearchKindActive = "video";
   if (restoreFocus) $(({
     "topbar-catalog-search-host": "#home-search-title",
@@ -244,6 +392,7 @@ export function openCatalogSearch(source = "topbar") {
   const host = $(({ library: "#library-catalog-search-host", section: "#section-catalog-search-host" })[source] || "#topbar-catalog-search-host");
   if (!host || !shell) return;
   const kind = currentCatalogSearchKind();
+  installCatalogFavoriteOpen();
   if (!shell.hidden && shell.parentElement === host && catalogSearchKindActive === kind) {
     $("#catalog-search-input")?.focus();
     return;
@@ -269,12 +418,68 @@ export function openCatalogSearch(source = "topbar") {
 
 async function performCatalogSearch(query) {
   if (!catalogSearchIsOpen()) return;
-  cancelCatalogSearch();
+  const combined = catalogSearchKindActive === "comics" && isAndroidComicsMagnifier()
+    && query.length >= 2;
+  cancelCatalogSearch({ keepFavorites: combined });
   const requestVersion = catalogSearchVersion;
   const requestKind = catalogSearchKindActive;
   const controller = new AbortController();
   catalogSearchRequest = controller;
   catalogSearchInFlightQuery = query;
+  if (combined) {
+    const current = catalogFavoriteSearch?.query === query ? catalogFavoriteSearch
+      : { query, items: [], page: 0, nextPage: null, moreController: null };
+    catalogFavoriteSearch = current;
+    current.version = requestVersion;
+    current.metaLoading = true;
+    current.metaError = "";
+    current.sourceLoading = query.length <= 80;
+    current.sourceLoaded = query.length > 80;
+    current.sourceFailures = 0;
+    current.sourceError = query.length > 80 ? "Use at most 80 characters to search favorite sources." : "";
+    renderAndroidFavoriteCatalogResults();
+    const valid = () => catalogFavoriteCurrent(current, requestVersion, controller);
+    const metadataTask = comicsApi.search({ q: query }, { signal: controller.signal })
+      .then((data) => {
+        if (!valid()) return;
+        // Preserve real saved/offline metadata alongside AniList results rather
+        // than replacing the initial cached matches once the HTTP call returns.
+        const seen = new Set();
+        state.catalogResults = [...comicLocalMatches(query), ...(Array.isArray(data?.items) ? data.items : [])]
+          .filter((item) => {
+            const id = comicKey(item);
+            if (!id || seen.has(id)) return false;
+            seen.add(id);
+            return true;
+          });
+        rememberCatalogSearch("comics", query, state.catalogResults);
+      }).catch((error) => {
+        if (valid()) current.metaError = String(error?.message || searchText("Couldn't load comics"));
+      }).finally(() => {
+        if (valid()) { current.metaLoading = false; renderAndroidFavoriteCatalogResults(); }
+      });
+    const sourceTask = query.length <= 80
+      ? comicsApi.searchFavoriteSources({ q: query, page: 1 }, { signal: controller.signal })
+        .then((data) => {
+          if (!valid()) return;
+          current.items = mergeFavoriteSourceMatches([], Array.isArray(data?.items) ? data.items : []);
+          current.page = 1;
+          current.nextPage = favoriteSearchNextPage(data?.nextPage, 1);
+          current.sourceFailures = Number(data?.failed) || 0;
+          current.sourceError = favoriteSearchFailureNotice({ failed: current.sourceFailures });
+          current.sourceLoaded = true;
+        }).catch((error) => {
+          if (valid()) current.sourceError = String(error?.message || "Favorite sources could not be searched.");
+        }).finally(() => {
+          if (valid()) { current.sourceLoading = false; current.sourceLoaded = true; renderAndroidFavoriteCatalogResults(); }
+        }) : Promise.resolve();
+    await Promise.allSettled([metadataTask, sourceTask]);
+    if (catalogSearchRequest === controller) {
+      catalogSearchRequest = null;
+      catalogSearchInFlightQuery = "";
+    }
+    return;
+  }
   if (!state.catalogResults.length) setToolStatus("#catalog-status", requestKind === "comics" ? searchText("Loading…") : "Searching…");
   try {
     const data = requestKind === "comics"
@@ -317,7 +522,8 @@ export function searchCatalogTitles(event) {
   // still in the DOM in that interval; Enter must never open their first row.
   const currentResults = catalogSearchKindActive === kind && catalogSearchResultsQuery === query;
   const first = currentResults ? $("#catalog-results .catalog-search-result") : null;
-  if (first && catalogSearchKindActive === "comics" && first.dataset.comicsOpen) first.click();
+  if (first && catalogSearchKindActive === "comics"
+    && (first.dataset.comicsOpen || first.dataset.comicsFavoriteIndex !== undefined)) first.click();
   else if (first && catalogSearchKindActive === "video") openCatalogResult(first.dataset.titleId);
   else if (query.length >= 2) {
     if (catalogSearchRequest && catalogSearchInFlightQuery === query && catalogSearchKindActive === kind) return;
@@ -341,6 +547,12 @@ export function queueCatalogSearch() {
   const query = $("#catalog-search-input").value.trim();
   state.catalogResults = [];
   catalogSearchResultsQuery = "";
+  if (kind === "comics" && isAndroidComicsMagnifier() && query.length >= 2)
+    catalogFavoriteSearch = { query, items: [], page: 0, nextPage: null,
+      metaLoading: true, metaError: "", sourceLoading: query.length <= 80,
+      sourceLoaded: query.length > 80, sourceError: query.length > 80
+        ? "Use at most 80 characters to search favorite sources." : "",
+      moreController: null, version: catalogSearchVersion };
   $("#catalog-results").innerHTML = "";
   const panel = $("#catalog-search-panel");
   panel.hidden = !query;
@@ -366,9 +578,11 @@ export function queueCatalogSearch() {
   if (local.length) {
     state.catalogResults = local;
     catalogSearchResultsQuery = query;
-    if (kind === "comics") renderComicSearchResults(local);
+    if (catalogFavoriteSearch) renderAndroidFavoriteCatalogResults();
+    else if (kind === "comics") renderComicSearchResults(local);
     else renderCatalogResults(local);
-  } else setToolStatus("#catalog-status", kind === "comics"
+  } else if (catalogFavoriteSearch) renderAndroidFavoriteCatalogResults();
+  else setToolStatus("#catalog-status", kind === "comics"
     ? searchText("Loading…") : (query.length < 2 ? "Keep typing…" : "Searching…"));
   if (query.length < 2) return;
   // Shorter than the old 350 ms delay, while avoiding a request for every keystroke.

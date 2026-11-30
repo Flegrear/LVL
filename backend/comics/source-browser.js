@@ -91,6 +91,7 @@ export function withBrowserFallback(remote, browser, { checkHost, isBotCheck } =
       refuse(url, options.signal);
     },
     usesBrowser: () => false,
+    supportsVerification: false,
     async openCheck(url, options = {}) { refuse(url, options.signal); },
     // A read-only status report does not authorize any browser navigation.
     verifyState: () => browser?.verifyState?.() || { open: false, passed: false },

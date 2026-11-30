@@ -201,9 +201,15 @@ export function sourceChapters(chapterLists, { limit = 3000 } = {}) {
       const volume = normalizeUnitNumber(item.volume);
       const key = unitKey({ volume, chapter });
       const title = sourceChapterTitle(item.title);
+      const value = item.publishedAt ?? item.date;
+      const date = typeof value === "number" || /^\d{9,10}$|^\d{12,13}$|^\d{4}-\d{2}-\d{2}(?:[T ].*)?$/.test(String(value ?? ""))
+        ? value : null;
       const known = byUnit.get(key);
-      if (!known) byUnit.set(key, { chapter, volume, title });
-      else if (!known.title && title) known.title = title;
+      if (!known) byUnit.set(key, { chapter, volume, title, ...(date !== null ? { date } : {}) });
+      else {
+        if (!known.title && title) known.title = title;
+        if (known.date == null && date !== null) known.date = date;
+      }
     }
   }
   // For the transient display list alone, an unlabelled title can decorate
@@ -214,6 +220,7 @@ export function sourceChapters(chapterLists, { limit = 3000 } = {}) {
     const labelled = [...byUnit.values()].filter((other) => other.chapter === entry.chapter && other.volume !== null);
     if (labelled.length !== 1) continue;
     if (!labelled[0].title && entry.title) labelled[0].title = entry.title;
+    if (labelled[0].date == null && entry.date != null) labelled[0].date = entry.date;
     byUnit.delete(key);
   }
   return [...byUnit.values()].sort((a, b) => Number(a.chapter) - Number(b.chapter)

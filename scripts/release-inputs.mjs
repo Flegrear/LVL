@@ -73,6 +73,10 @@ export const reviewedAndroidReleaseFiles = Object.freeze([
   'android/app/src/main/kotlin/io/github/flegrear/lvl/ServerIdentity.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/StartupReadiness.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/TrustedWebBridge.kt',
+  'android/app/src/main/kotlin/io/github/flegrear/lvl/LatestHealthUiWork.kt',
+  'android/app/src/main/kotlin/io/github/flegrear/lvl/StorageRecovery.kt',
+  'android/app/src/main/kotlin/io/github/flegrear/lvl/WatchRecoveryPayload.kt',
+  'android/app/src/main/kotlin/io/github/flegrear/lvl/WatchRecoveryState.kt',
 ]);
 
 const runnerBuildEntries = new Set([

@@ -71,7 +71,7 @@ export function formatLabel(comic) {
   return ({ KR: "Manhwa", CN: "Manhua", TW: "Manhua" })[comic?.country] || "Manga";
 }
 
-export function comicCardMarkup(comic, ctx, { badge = "", files = 0, read = 0, catalogOnly = false } = {}) {
+export function comicCardMarkup(comic, ctx, { badge = "", files = 0, read = 0, catalogOnly = false, collectionCard = false } = {}) {
   const key = comicKey(comic?.id && String(comic.id).startsWith("local-") ? comic.id : comic);
   if (!key) return "";
   // read: the highest chapter finished (Library Comics filter only). The chip replaces the
@@ -81,14 +81,22 @@ export function comicCardMarkup(comic, ctx, { badge = "", files = 0, read = 0, c
   const chapterChip = done
     ? (total ? tr(ctx, "Ch. {read} of {total}", { read: done, total }) : tr(ctx, "Ch. {read}", { read: done }))
     : total ? tr(ctx, "{count} chapters", { count: total }) : "";
-  const meta = [tr(ctx, formatLabel(comic)), comic.year ? String(comic.year) : "", chapterChip,
+  const meta = collectionCard ? [] : [tr(ctx, formatLabel(comic)),
+    comic.year ? String(comic.year) : "", chapterChip,
     files === 1 ? tr(ctx, "1 file") : files ? tr(ctx, "{count} files", { count: files }) : ""].filter(Boolean);
+  const numericScore = Number(comic.score);
+  const posterScore = collectionCard && Number.isFinite(numericScore) && numericScore > 0 && numericScore <= 10
+    ? numericScore.toFixed(1) : "";
   let html = cardMarkup({
-    title: comic.title, image: comic.cover, meta, badge,
-    rating: Number.isFinite(comic.score) && comic.score > 0 ? comic.score.toFixed(1) : "",
+    title: comic.title, image: comic.cover, meta, badge: collectionCard ? "" : badge,
+    // Only Android Collection uses collectionCard. The score now lives at
+    // poster top-right rather than in the lower title/metadata overlay.
+    rating: collectionCard ? "" : Number.isFinite(comic.score) && comic.score > 0 ? comic.score.toFixed(1) : "",
     // At least 2%, so one chapter of 224 still shows as started.
     progress: done && total ? Math.min(1, Math.max(0.02, done / total)) : 0,
-  }, { inLibrary: Boolean(libraryEntry(key)) });
+  }, { inLibrary: Boolean(libraryEntry(key)), actions: !collectionCard });
+  if (posterScore) html = html.replace('<span class="ui-card__shade" aria-hidden="true"></span>',
+    `<span class="ui-card__shade" aria-hidden="true"></span><span class="android-comics-poster-score" title="${escapeHtml(t("Score"))}: ${posterScore}/10">${posterScore}</span>`);
   // Library and selected/local covers keep their own art. Catalog-only
   // portraits opt into a lazy check after the current AniList image decodes.
   const artwork = catalogOnly ? catalogArtworkMark(comic.anilistId, comic.cover) : null;
@@ -246,7 +254,15 @@ export function sortEntries(entries, sort = "recent") {
   const date = (entry, field) => known(entry[field], { positive: true });
   if (sort === "title") return list.sort(byTitle);
   if (sort === "title-desc") return list.sort((a, b) => compareText(b.work?.title, a.work?.title) || byId(a, b));
-  if (sort === "added") return list.sort((a, b) => byNumber(a, b, (item) => date(item, "addedAt")));
+  if (sort === "added") return list.sort((a, b) => {
+    // Android Collection uses the authoritative saved-at timestamp, not the
+    // last status/progress update. Equal (or missing) timestamps use immutable
+    // canonical work IDs so a rename cannot silently reshuffle same-ms works.
+    const left = date(a, "addedAt"), right = date(b, "addedAt");
+    if (left === null) return right === null ? byId(a, b) : 1;
+    if (right === null) return -1;
+    return right - left || byId(a, b);
+  });
   if (["progress", "unfinished"].includes(sort) && list.some((item) => known(item.readChapters) !== null))
     return list.sort((a, b) => byNumber(a, b, (item) => item.readChapters, sort === "unfinished"));
   // No last-read timestamp exists in the Comics Library payload. In All,
@@ -272,8 +288,8 @@ export function statusCounts(entries) {
 }
 
 // progress: the Library's Comics filter shows how far you've read (not "All" or Home).
-const libraryCard = (entry, ctx, { progress = false } = {}) => comicCardMarkup(entry.local ? { ...entry.work, id: entry.id } : entry.work, ctx,
-  { badge: tr(ctx, STATUS_LABELS[entry.status] || ""), files: entry.files || 0, read: progress ? entry.readChapters || 0 : 0 });
+export const libraryCard = (entry, ctx, { progress = false, collectionCard = false } = {}) => comicCardMarkup(entry.local ? { ...entry.work, id: entry.id } : entry.work, ctx,
+  { badge: tr(ctx, STATUS_LABELS[entry.status] || ""), files: entry.files || 0, read: progress ? entry.readChapters || 0 : 0, collectionCard });
 
 // Main Library "All": synchronous from the cache. The first call starts loading
 // and reports through onLoaded so the Library redraws once the entries are in.

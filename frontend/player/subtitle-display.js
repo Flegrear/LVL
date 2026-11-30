@@ -9,14 +9,15 @@ import {
 } from "./player-core.js";
 import {
   activeTrack, currentSourceTracks, normalizeTrackLanguage, preferredSourceTracks,
-  selectSubtitleTrackForCards,
+  selectSubtitleTrackForCards, subtitleRenderTrackSelection,
 } from "./player-tracks.js";
 import {
-  allPrimaryCues, comparisonCueForTrack, cuePlaybackBounds, getActiveCue, nudgeSubtitleTracks,
+  comparisonCueForTrack, cuePlaybackBounds, getActiveCue, nudgeSubtitleTracks, withSubtitleCueReadPass,
 } from "./subtitle-timing.js";
 import { renderSubtitleStyleControls } from "./subtitle-style.js";
 import { noteSubtitleVisibilityIntent } from "./embedded-subtitles.js";
 import { playbackLoadRequestId } from "./torrent-playback.js";
+import { pauseWithReason } from "./pause-provenance.js";
 
 // Caption overlay travels with the live frame into Document PiP; track list
 // and subtitle manager stay in the opener Document.
@@ -25,6 +26,19 @@ const $ = selector => frame?.querySelector?.(selector) || app$(selector);
 export let subtitleRenderMemo = { key: "" };
 let lastCueSource = null;
 let lastCueTrack = null;
+let subtitleRenderSkipToken = null;
+
+export function withSubtitleRenderSkipped(callback) {
+  const previous = subtitleRenderSkipToken;
+  const token = { consumed: false };
+  subtitleRenderSkipToken = token;
+  try {
+    callback();
+  } finally {
+    subtitleRenderSkipToken = previous;
+  }
+  return token.consumed;
+}
 
 export function isRomanizableLanguage(language) {
   return ["JA", "KO", "ZH", "RU"].includes(String(language || "").toUpperCase());
@@ -90,7 +104,7 @@ export function cuePlaybackMs(cue, track = activeTrack()) {
 
 export function currentCueIndex() {
   const track = activeTrack();
-  const cues = allPrimaryCues();
+  const cues = track?.cues || [];
   if (!cues.length) return -1;
   const index = cues.findIndex((cue) => {
     const bounds = cuePlaybackBounds(cue, track);
@@ -108,33 +122,52 @@ export function seekTo(ms) {
   renderSubtitles();
 }
 
+function calculateSubtitleRenderCues(visibleTracks, orderedTracks, selectedTrack, active, comparison) {
+  const activeByTrack = new Map();
+  const activeCues = new Map(visibleTracks.map((track) => {
+    const cue = active(track);
+    activeByTrack.set(track, cue);
+    return [track.id, cue];
+  }));
+  const activeFor = track => {
+    // A hidden selected track may be both the primary fallback and the
+    // selected cue. Reuse only this synchronous calculation's result.
+    if (!activeByTrack.has(track)) activeByTrack.set(track, active(track));
+    return activeByTrack.get(track);
+  };
+  const primaryTrack = visibleTracks.find((track) => activeCues.get(track.id)) || selectedTrack;
+  const primaryCue = primaryTrack ? activeCues.get(primaryTrack.id) || activeFor(primaryTrack) : null;
+  const rendered = orderedTracks.map((track) => ({ track, cue: comparison(track, primaryTrack, primaryCue, activeByTrack.get(track)) }));
+  const selectedCue = selectedTrack ? activeCues.get(selectedTrack.id) || activeFor(selectedTrack) : null;
+  return { rendered, selectedCue };
+}
+
 export function renderSubtitles() {
+  if (subtitleRenderSkipToken && !subtitleRenderSkipToken.consumed) {
+    subtitleRenderSkipToken.consumed = true;
+    return;
+  }
   const overlay = $("#subtitle-overlay");
   if (!state.subtitlesVisible) {
     if (subtitleRenderMemo.key !== "hidden") overlay.innerHTML = "";
     subtitleRenderMemo.key = "hidden";
     return;
   }
-  const visibleTracks = preferredSourceTracks().filter((track) => track.visible);
-  const orderedTracks = visibleTracks.slice().sort((a, b) => {
+  const { preferred, selectedTrack } = subtitleRenderTrackSelection();
+  const visibleTracks = preferred.filter((track) => track.visible);
+  const orderedTracks = visibleTracks.length < 2 ? visibleTracks : visibleTracks.slice().sort((a, b) => {
     const aLanguage = String(a.language || "").toUpperCase();
     const bLanguage = String(b.language || "").toUpperCase();
     const aRank = aLanguage === state.baseLanguage ? 0 : aLanguage === state.targetLanguage ? 1 : 2;
     const bRank = bLanguage === state.baseLanguage ? 0 : bLanguage === state.targetLanguage ? 1 : 2;
     return aRank - bRank;
   });
-  const selectedTrack = activeTrack();
-  const activeByTrack = new Map();
-  const activeCues = new Map(visibleTracks.map((track) => {
-    const cue = getActiveCue(track);
-    activeByTrack.set(track, cue);
-    return [track.id, cue];
-  }));
-  const activeFor = track => activeByTrack.has(track) ? activeByTrack.get(track) : getActiveCue(track);
-  const primaryTrack = visibleTracks.find((track) => activeCues.get(track.id)) || selectedTrack;
-  const primaryCue = primaryTrack ? activeCues.get(primaryTrack.id) || activeFor(primaryTrack) : null;
-  const rendered = orderedTracks.map((track) => ({ track, cue: comparisonCueForTrack(track, primaryTrack, primaryCue, activeByTrack.get(track)) }));
-  const selectedCue = selectedTrack ? activeCues.get(selectedTrack.id) || activeFor(selectedTrack) : null;
+  // Only a multi-track comparison can benefit from index reuse. Close the
+  // read pass before pause/telemetry/DOM/romanization can call back into us.
+  const { rendered, selectedCue } = visibleTracks.length > 1
+    ? withSubtitleCueReadPass(({ active, comparison }) =>
+      calculateSubtitleRenderCues(visibleTracks, orderedTracks, selectedTrack, active, comparison))
+    : calculateSubtitleRenderCues(visibleTracks, orderedTracks, selectedTrack, getActiveCue, comparisonCueForTrack);
   if (lastCueSource !== state.currentSource || lastCueTrack !== selectedTrack?.id) {
     lastCueSource = state.currentSource;
     lastCueTrack = selectedTrack?.id || null;
@@ -144,7 +177,7 @@ export function renderSubtitles() {
   // Keeping its ID across a gap previously paused unexpectedly at the start
   // of the next unrelated line.
   if (state.pauseAfterCue && state.lastCueId && selectedCue?.id !== state.lastCueId
-    && !video.paused) video.pause();
+    && !video.paused) pauseWithReason(video, "subtitle-cue-auto-pause");
   state.lastCueId = selectedCue?.id || null;
   const renderKey = `${state.subtitlesVisible}|${state.targetLanguage}|${state.subtitleStyle.romanization}|${rendered.map(({ track, cue }) => `${track.id}:${cue?.id || "-"}:${cue?.romanizedText || ""}`).join("|")}`;
   if (subtitleRenderMemo.key === renderKey) return;

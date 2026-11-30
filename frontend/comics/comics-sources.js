@@ -1,5 +1,5 @@
 // Sources. Like Mihon: the user adds sources from the
-// extension repositories in Settings › Comics; a comic's Sources tab searches
+// extension repositories (Android: Comics › Sources; desktop: Settings › Comics); a comic's Sources tab searches
 // each favorite for that comic and the user picks the right entry. Torrent
 // indexers find packs to download.
 import { buttonMarkup, emptyMarkup, escapeHtml, icon, iconButtonMarkup, toast } from "../ui/ui.js";
@@ -201,6 +201,7 @@ async function verifyFlow(source, searchAgain) {
 // Sources tab: in use for this comic; the favorites searched for it; packs.
 export async function comicSourcesSection(holder, data, ctx) {
   const { comic, id } = data;
+  const androidSources = Boolean(globalThis.LvlAndroid) || /\bLVL-Android\//.test(globalThis.navigator?.userAgent || "");
   const section = document.createElement("section");
   section.className = "comic-sources";
   section.innerHTML = `<div class="ui-skeleton comic-ext__loading" role="status" aria-label="${escapeHtml(t("Loading source results"))}"></div>`;
@@ -224,7 +225,9 @@ export async function comicSourcesSection(holder, data, ctx) {
     holderEl.innerHTML = favoritesError
       ? `<p class="comic-source__error" role="alert">${escapeHtml(favoritesError)}</p>${buttonMarkup({ label: "Try again", size: "sm", attrs: { "data-comics-favorites-retry": "" } })}`
       : visible.length ? visible.map((source) => sourceResultMarkup(source, results.get(source.id), counts)).join("")
-      : emptyMarkup({ icon: "plus", title: "No favorite sources yet", text: "Add sources in Settings › Comics. Their results for this comic appear here.", compact: true,
+      : emptyMarkup({ icon: "plus", title: "No favorite sources yet", text: androidSources
+        ? "Choose favorites in Comics › Sources. Their results for this comic appear here."
+        : "Add sources in Settings › Comics. Their results for this comic appear here.", compact: true,
         action: buttonMarkup({ label: "Choose sources", attrs: { "data-comics-open-settings": "" } }) });
   };
   const paint = () => {
@@ -468,6 +471,7 @@ export async function comicSourcesSection(holder, data, ctx) {
         return;
       }
       if (button.matches("[data-comics-open-settings]")) {
+        if (androidSources) return ctx.switchView?.("comics", { query: "?tab=sources", historyMode: "push" });
         ctx.switchView("settings");
         return void setTimeout(() => document.querySelector("#settings-tab-comics")?.click(), 50);
       }
@@ -597,7 +601,7 @@ export function extensionRowMarkup(ext, { preferred = ["en"] } = {}) {
   return `${open}<div class="ui-chip-row comics-ext__langs" role="group" aria-label="${escapeHtml(t("Languages of {name}", { name: ext.name }))}">${chips}${more}</div></li>`;
 }
 
-export async function sourcesSettingsSection(container) {
+export async function sourcesSettingsSection(container, { managementOnly = false, isCurrent = () => true } = {}) {
   // Its own box: redrawing the sources keeps the sections after it (AniList).
   const holder = document.createElement("div");
   holder.className = "comics-settings__group";
@@ -620,15 +624,20 @@ export async function sourcesSettingsSection(container) {
     hint: favorites.length ? t("A comic's Sources tab searches these for it. Each site can have its own settings.") : "",
     body: favoritesBody(favorites) + sourceRekeyForm(favorites), attrs: " data-favorites-section" });
   const render = async () => {
+    if (!holder.isConnected || !isCurrent()) return;
     const [{ sources, downloads }, cache, favoriteReply, prefs] = await Promise.all([comicsApi.sources(), comicsApi.cache().catch(() => null),
       comicsApi.favorites().catch(() => null), comicsApi.settings().catch(() => ({ showAdult: false }))]);
+    if (!holder.isConnected || !isCurrent()) return;
     const favorites = favoriteReply?.favorites || [];
     if (favoriteReply) {
       availableBrowseSources = sourceChoices(favorites);
-      selectedBrowseSource = reconcileFavoriteSource(availableBrowseSources);
+      // Mounting repository management on Android is read-only for the
+      // persisted selected/default source. Never clear an older user choice
+      // merely because the Settings panel happened to open.
+      selectedBrowseSource = managementOnly ? readSourceChoice() : reconcileFavoriteSource(availableBrowseSources);
     } else selectedBrowseSource = ""; // No verified favorites; leave the saved ID intact until a successful refresh.
     const field = (label, control) => `<label class="settings-field"><span>${escapeHtml(t(label))}</span>${control}</label>`;
-    holder.innerHTML = favoritesCard(favorites)
+    holder.innerHTML = (managementOnly ? favoritesCard(favorites) : favoritesCard(favorites)
       + cardMarkup({ title: t("Browse sources"), attrs: " data-extensions-section", hint: t("Add the sources you read from. A comic's Sources tab searches them for it."), body: `<div class="comics-repos"></div>`
         + `<form class="comics-filters" data-extension-search><div class="comics-filters__row">`
         + field("Search sources", `<input type="search" name="q" autocomplete="off" placeholder="${escapeHtml(t("Name or site"))}" />`)
@@ -636,7 +645,7 @@ export async function sourcesSettingsSection(container) {
         + (favoriteReply ? sourceFilterMarkup(availableBrowseSources, selectedBrowseSource)
           : `<p class="comic-source__error" role="alert">${escapeHtml(t("Couldn't load sources."))}</p>`)
         + "</div></form>"
-        + `<ul class="comics-rows comics-extensions"></ul>` })
+        + `<ul class="comics-rows comics-extensions"></ul>` }))
       + cardMarkup({ title: t("Content"), body: `<label class="ui-switch settings-switch-row"><input type="checkbox" data-show-adult${prefs.showAdult ? " checked" : ""} />`
         + `<span class="ui-switch__track" aria-hidden="true"></span><span class="settings-learning-copy"><strong>${escapeHtml(t("Show adult content"))}</strong>`
         + `<small>${escapeHtml(t("Adult titles and sources appear in Home, search and the sources list. Off by default."))}</small></span></label>` })
@@ -651,12 +660,19 @@ export async function sourcesSettingsSection(container) {
     languagesFilled = false;
   };
   const paintFavorites = (favorites) => {
+    if (!holder.isConnected || !isCurrent()) return;
     const section = holder.querySelector("[data-favorites-section]");
     if (section) section.outerHTML = favoritesCard(favorites);
+    availableBrowseSources = sourceChoices(favorites);
+    // Android management has no duplicate browse form; its favorite edits
+    // still need the same live event the desktop browse form emits.
+    if (managementOnly) {
+      selectedBrowseSource = selectFavoriteSource(readSourceChoice(), availableBrowseSources);
+      return;
+    }
     const filter = holder.querySelector("[data-extension-search] [data-comics-source-filter]");
     if (filter || holder.querySelector("[data-extension-search]")) {
       const before = selectedBrowseSource;
-      availableBrowseSources = sourceChoices(favorites);
       selectedBrowseSource = reconcileFavoriteSource(availableBrowseSources);
       filter?.insertAdjacentHTML("beforebegin", sourceFilterMarkup(availableBrowseSources, selectedBrowseSource));
       filter?.remove();
@@ -698,6 +714,10 @@ export async function sourcesSettingsSection(container) {
     } catch (error) { if (request === extensionRequest && list.isConnected) list.innerHTML = `<li class="comic-source__error">${escapeHtml(error.message)}</li>`; }
   };
   let searchTimer = 0;
+  const directoryChanged = () => {
+    if (managementOnly && holder.isConnected && isCurrent())
+      holder.ownerDocument.dispatchEvent(new Event("comics:directory-refresh"));
+  };
   const siteValues = (form) => ({ baseUrl: form.baseUrl.value.trim(), speed: form.speed.value, browser: form.browser.value });
   async function saveSite(form, settings) {
     const status = form.querySelector(".settings-status");
@@ -723,7 +743,10 @@ export async function sourcesSettingsSection(container) {
     if (event.target.matches("[data-show-adult]")) {
       const box = event.target;
       box.disabled = true;
-      try { await comicsApi.saveSettings({ showAdult: box.checked }); } catch (error) { box.checked = !box.checked; toast(error.message); }
+      try {
+        await comicsApi.saveSettings({ showAdult: box.checked });
+        directoryChanged();
+      } catch (error) { box.checked = !box.checked; toast(error.message); }
       box.disabled = false;
       return listExtensions();
     }
@@ -732,7 +755,8 @@ export async function sourcesSettingsSection(container) {
     }
     const toggle = event.target.closest("[data-source-toggle]");
     if (!toggle) return undefined;
-    await comicsApi.updateSource(toggle.dataset.sourceToggle, { enabled: toggle.checked }).catch((error) => toast(error.message));
+    await comicsApi.updateSource(toggle.dataset.sourceToggle, { enabled: toggle.checked })
+      .then(directoryChanged).catch((error) => { toggle.checked = !toggle.checked; toast(error.message); });
     return listExtensions();
   });
   holder.addEventListener("submit", async (event) => {
@@ -744,9 +768,16 @@ export async function sourcesSettingsSection(container) {
       if (!form.confirmed.checked) return;
       button.disabled = true;
       try {
-        const result = await comicsApi.rekeySource(form.oldSourceId.value, form.newSourceId.value.trim());
+        const oldSourceId = form.oldSourceId.value;
+        const newSourceId = form.newSourceId.value.trim();
+        const result = await comicsApi.rekeySource(oldSourceId, newSourceId);
         if (!holder.isConnected) return;
+        // An explicitly confirmed Android source-ID migration must also move
+        // its selected filter ID, rather than dropping that user preference.
+        if (managementOnly && readSourceChoice() === oldSourceId)
+          selectFavoriteSource(newSourceId, result.favorites || []);
         await render();
+        directoryChanged();
         await listExtensions();
         toast(t("Source migrated. {count} chapter identities preserved.", { count: result.migratedChapters }));
       } catch (error) {
@@ -760,6 +791,7 @@ export async function sourcesSettingsSection(container) {
       if (form.matches("[data-add-torznab]")) await comicsApi.addSource({ kind: "torznab", url: form.url.value, apiKey: form.apiKey.value });
       else if (form.matches("[data-add-repo]")) await comicsApi.addSource({ kind: "mihon-repo", url: form.url.value });
       await render();
+      directoryChanged();
       return listExtensions();
     } catch (error) { return toast(error.message); }
   });
@@ -809,7 +841,7 @@ export async function sourcesSettingsSection(container) {
         if (on && result.favorite && !result.favorite.supported) toast(result.favorite.error || t("LVL can't read {source} yet. It stays in your favorites.", { source: result.favorite.name }));
         return;
       }
-      if (button.dataset.sourceRemove) { await comicsApi.removeSource(button.dataset.sourceRemove); await render(); await listExtensions(); return; }
+      if (button.dataset.sourceRemove) { await comicsApi.removeSource(button.dataset.sourceRemove); await render(); directoryChanged(); await listExtensions(); return; }
       if (button.matches("[data-extensions-more]")) { button.disabled = true; await listExtensions({ more: true }); return; }
       if (button.dataset.comicsCancel) { await comicsApi.cancelDownload(button.dataset.comicsCancel); await render(); await listExtensions(); return; }
       if (button.matches("[data-cache-clear]")) { await comicsApi.clearCache(); await render(); await listExtensions(); }

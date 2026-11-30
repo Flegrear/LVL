@@ -1,0 +1,208 @@
+/* Android app only: /home browse and /watch playback share one WATCH tab.
+   Browser phones and desktop retain their original navigation and labels. */
+html.android-sections-active .side-nav > .nav-btn[data-view="home"],
+html.android-sections-active .side-nav > .nav-btn[data-view="calendar"],
+html.android-sections-active .side-nav .nav-settings-actions > .nav-btn[data-view="settings"] {
+  display: none !important;
+}
+html.android-sections-active.comics-off .side-nav .nav-btn[data-view="comics"] {
+  display: none !important;
+}
+
+/* Disabled future actions keep their five-bar positions, but never become a
+   destination or use the white selected pill. Native disabled semantics are in JS. */
+html.android-sections-active .app-sidebar .side-nav .nav-btn:is([data-view="books"], [data-view="learning"]),
+html.android-sections-active .app-sidebar .side-nav .nav-btn:is([data-view="books"], [data-view="learning"]).is-active {
+  color: #73777d !important;
+  background: transparent !important;
+  opacity: 1;
+  cursor: default;
+}
+html.android-sections-active .app-sidebar .side-nav .nav-btn:is([data-view="books"], [data-view="learning"]) .nav-icon,
+html.android-sections-active .app-sidebar .side-nav .nav-btn:is([data-view="books"], [data-view="learning"]).is-active .nav-icon {
+  color: #73777d !important;
+  background: transparent !important;
+}
+html.android-sections-active .app-sidebar .side-nav .nav-btn:is([data-view="books"], [data-view="learning"]) .nav-label {
+  color: #73777d !important;
+}
+html.android-sections-active .app-sidebar .side-nav .android-nav-soon {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  max-width: calc(100% - 4px);
+  overflow: hidden;
+  color: #82868b;
+  font: 600 7px/1.1 var(--font-sans, sans-serif);
+  letter-spacing: -.02em;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* Keep the existing full-bleed header and safe-area sizing. Only the Watch
+   browse header overlaps its poster; section headers stay opaque. */
+html.android-sections-active { --ui-topbar-h: 52px; }
+html.android-sections-active .app-topbar,
+html.android-sections-active .app-topbar.is-solid {
+  inline-size: calc(100% + var(--app-gutter, 12px) + var(--app-gutter, 12px));
+  margin-inline: calc(-1 * var(--app-gutter, 12px));
+  top: 0;
+  min-height: calc(var(--ui-topbar-h) + env(safe-area-inset-top, 0px));
+  padding-block-start: env(safe-area-inset-top, 0px);
+  min-width: 0;
+  /* ui.css reserves a real 1px bottom border even when its color is clear.
+     Remove that border on both Android shared headers. min-height and the
+     safe-area padding keep the header's occupied height unchanged. */
+  border-bottom: 0;
+}
+html.android-sections-active #section-topbar,
+html.android-sections-active #section-topbar.is-solid {
+  background: #080808;
+  border-bottom: 0;
+}
+html.android-sections-active #home-topbar:not(.is-solid) {
+  /* The user-visible seam persisted with a transparent border and gradient
+     tail: both the shared border box and the header's own gradient still
+     covered the poster. Let the hero shade provide contrast at the very top. */
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  border-bottom: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  /* Do not retain a fading dark background for .24s after reaching the top. */
+  transition: none;
+}
+html.android-sections-active #home-topbar.is-solid {
+  background: rgba(0,0,0,.94);
+  border-bottom: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+html.android-sections-active #view-home .home-page .home-hero {
+  /* Undo the last-batch 8px gap. The real poster extends behind the whole
+     header, including the inset, while its own hero text keeps its inset. */
+  margin-top: calc(-1 * (var(--ui-topbar-h) + env(safe-area-inset-top, 0px)));
+}
+html.android-sections-active #home-tab-comics {
+  display: none !important;
+}
+/* Settings already owns its intro spacing; remove only the additional top
+   padding that created a blank band below the Android section header. */
+html.android-sections-active #view-settings .settings-page {
+  padding-top: 0;
+}
+
+/* Settings and Calendar remain reachable from either active header, never
+   occupying a slot in the five-destination bottom bar. */
+html.android-sections-active .app-topbar .android-header-action {
+  display: grid;
+  place-items: center;
+  flex: 0 0 38px;
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
+  padding: 0;
+  border: 1px solid var(--ui-line-strong, #444);
+  border-radius: 50%;
+  background: var(--ui-surface, #151515);
+  color: var(--ui-text-2, #aaa);
+  -webkit-tap-highlight-color: transparent;
+}
+html.android-sections-active .app-topbar .android-header-action svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* The Settings target stays 44x44 on Android; the LVL glyph is centered at
+   the same compact 19px scale as the other header actions. Calendar is intact. */
+html.android-sections-active .app-topbar .android-header-settings {
+  flex: 0 0 44px;
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+}
+html.android-sections-active .app-topbar .android-header-action:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+  color: #fff;
+}
+
+@media (max-width: 680px) and (hover: none) and (pointer: coarse) {
+  html.android-sections-active .app-sidebar .nav-settings-actions { display: none !important; }
+  /* Library already has a permanent destination; remove its duplicate section
+     header button so Search, alerts, Settings and Calendar all fit at 320px. */
+  html.android-sections-active #section-open-library { display: none !important; }
+  html.android-sections-active .app-sidebar .side-nav {
+    justify-content: space-between;
+    gap: 0;
+  }
+  html.android-sections-active .app-sidebar .side-nav > .nav-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    padding-inline: 0;
+  }
+  html.android-sections-active .app-sidebar .side-nav > .nav-btn .nav-label {
+    font-size: clamp(8px, 2.7vw, 10px);
+    letter-spacing: 0;
+  }
+  html.android-sections-active .app-sidebar .side-nav > .nav-btn[disabled] .nav-icon {
+    height: 26px;
+    margin-top: 7px;
+  }
+  html.android-sections-active .app-sidebar .side-nav > .nav-btn[disabled] .nav-label {
+    font-size: clamp(8px, 2.45vw, 9px);
+  }
+  html.android-sections-active .home-topbar #home-tabs { min-width: 0; }
+  html.android-sections-active .app-topbar .android-header-action {
+    flex-basis: 34px;
+    width: 34px;
+    min-width: 34px;
+    height: 34px;
+  }
+  /* The small-phone action rule above must not reduce Settings below its
+     44px tap target; Home's category row keeps its horizontal scroll. */
+  html.android-sections-active .app-topbar .android-header-settings {
+    flex: 0 0 44px;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+  }
+  /* Keep Search, alerts, Settings, Calendar and random action accessible at
+     both 320px and 412px instead of concealing their existing handlers. */
+  html.android-sections-active .app-shell:has(#view-comics.is-active) #section-topbar {
+    gap: 4px;
+    padding-inline: 7px;
+  }
+  html.android-sections-active .app-shell:has(#view-comics.is-active) #section-home-button,
+  html.android-sections-active .app-shell:has(#view-comics.is-active) #section-view-icon {
+    width: 34px;
+    height: 34px;
+  }
+  html.android-sections-active .app-shell:has(#view-comics.is-active) #section-topbar .ui-topbar__actions {
+    gap: 3px;
+  }
+  html.android-sections-active .app-shell:has(#view-comics.is-active) #section-topbar .ui-topbar__actions :is(.android-header-action, .phone-top-search, .nav-notification-btn, .random-pick-trigger) {
+    flex: 0 0 32px;
+    width: 32px;
+    min-width: 32px;
+    height: 36px;
+    padding: 0;
+  }
+  /* The compact Comics-only action rule above must not shrink Settings'
+     accessible target back to 32px. The remaining icons keep their widths. */
+  html.android-sections-active .app-shell:has(#view-comics.is-active) #section-topbar .ui-topbar__actions .android-header-settings {
+    flex: 0 0 44px;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+  }
+}

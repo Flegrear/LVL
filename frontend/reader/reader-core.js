@@ -51,11 +51,27 @@ export function orderedReaderSourceChoices(candidates, { kind, sourceId = "", st
   return [...new Map(choices.map((item) => [item.readerId, item])).values()];
 }
 
-// Manhwa and manhua are usually long vertical strips; manga reads right to left,
-// two pages at a time when the window is wide enough for a spread.
+// Explicit Japanese manga defaults to right-to-left pages. Other identified
+// regions and source-only/modern work with no country default to Cascade.
+// A persisted per-work reader mode still wins over these initial defaults.
 export function defaultMode(comic = {}, { wide = false } = {}) {
-  if (["KR", "CN", "TW"].includes(comic.country)) return { layout: "vertical", direction: "ltr", offset: false, fit: "width" };
+  const country = String(comic.country || "").trim().toUpperCase();
+  const japanese = country === "JP" || country === "JAPAN";
+  const year = Number(comic.year);
+  const modernUnknown = !country && (!Number.isFinite(year) || year <= 0 || year >= 2000
+    || comic.sourceInfo === true || comic.sourceOnly === true);
+  if (!japanese && (Boolean(country) || modernUnknown))
+    return { layout: "vertical", direction: "ltr", offset: false, fit: "width" };
   return { layout: wide ? "double" : "single", direction: "rtl", offset: false, fit: "height" };
+}
+
+// Fit-height compresses a stitched webtoon into a thin line: 800x16000
+// scaled to a 740px viewport becomes only 37px wide. Apply the exceptional
+// width correction only to an actual decoded tall page, never to normal manga.
+export function narrowTallReaderPage(width, height, viewportWidth, viewportHeight) {
+  return [width, height, viewportWidth, viewportHeight].every((value) => Number.isFinite(value) && value > 0)
+    && height / width >= 3.4
+    && viewportHeight * width / height < viewportWidth * .65;
 }
 
 export function normalizeMode(mode = {}, fallback = defaultMode()) {

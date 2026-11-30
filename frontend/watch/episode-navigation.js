@@ -1,6 +1,7 @@
 // Next and previous episodes, and autoplay next.
 import { artworkFallback, toast } from "../ui/ui.js";
 import { chapterCode, chapterPlayOrder, groupChapterSources } from "../../shared/media/series-sources.js";
+import { continuationVideoQuality } from "../player/video-quality-intent.js";
 import { autoNextInline, autoNextToggle, state } from "../../app.js";
 import { $ } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
@@ -275,12 +276,13 @@ export async function playCatalogNeighbor({ entry, list }, chapter) {
   const saved = savedCatalogChapters(view.meta).get(code);
   if (saved) {
     if (!viewActive("watch") || manualCatalogPlaybackId !== expectedManualSelection) return;
-    await playLibraryEpisode(saved.entry.id, Number(saved.episode.fileIndex));
+    await playLibraryEpisode(saved.entry.id, Number(saved.episode.fileIndex), { qualityIntent: continuationVideoQuality(state.currentSource) });
     return;
   }
   // Unsaved neighbors must own the selection before asking for providers; a
   // pending fetch is a real B intent even without a Watch header or media URL.
-  const claimed = claimPlaybackIntent("neighbor");
+  const claimed = claimPlaybackIntent("neighbor", { qualityIntent: continuationVideoQuality(state.currentSource) });
+  if (!claimed) return;
   expectedLoadId = claimed.requestId;
   const stillCurrent = () => playbackIntentOwner.canContinue(claimed.intent)
     && viewActive("watch") && playbackLoadRequestId === expectedLoadId
@@ -333,7 +335,7 @@ export async function playAdjacentChapter(direction) {
     }
     const nav = currentChapterNavigation();
     const target = direction < 0 ? nav.previous : nav.next;
-    if (target) await playLibraryEpisode(target.entry.id, Number(target.episode.fileIndex));
+    if (target) await playLibraryEpisode(target.entry.id, Number(target.episode.fileIndex), { qualityIntent: continuationVideoQuality(state.currentSource) });
   } finally {
     adjacentChapterBusy = false;
   }

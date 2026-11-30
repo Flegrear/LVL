@@ -4,7 +4,7 @@
 // Pages come from api.pageUrl(id, n); progress is saved per page.
 import { escapeHtml } from "../ui/ui.js";
 import { t } from "../ui/ui-i18n.js";
-import { atEnd, cascadeBridgePageWindow, cascadeBridgeSameOwner, clickAction, colorTemperatureFilter, comfortFilter, createReaderChapterAdvanceGate, createReaderScrollIntentController, createReaderTapGuard, createReaderUnitTransition, CREDIT_STRIP_ROWS, creditStripRows, defaultMode, keyAction, knownLatestReaderChapter, MAX_NEXT_CHAPTER_PRELOAD, nextChapterPreloadTargets, normalizeComfort, normalizeMode, normalizeNextChapterPreload, readerAndroidTapAction, readerChapterIdentity, readerChapterNeighbours, readerChapterPosition, readerPageCount, readerSourceAtLatest, spreadOf, startPage, step, stripStep, wheelAction } from "./reader-core.js";
+import { atEnd, cascadeBridgePageWindow, cascadeBridgeSameOwner, clickAction, colorTemperatureFilter, comfortFilter, createReaderChapterAdvanceGate, createReaderScrollIntentController, createReaderTapGuard, createReaderUnitTransition, CREDIT_STRIP_ROWS, creditStripRows, defaultMode, keyAction, knownLatestReaderChapter, MAX_NEXT_CHAPTER_PRELOAD, narrowTallReaderPage, nextChapterPreloadTargets, normalizeComfort, normalizeMode, normalizeNextChapterPreload, readerAndroidTapAction, readerChapterIdentity, readerChapterNeighbours, readerChapterPosition, readerPageCount, readerSourceAtLatest, spreadOf, startPage, step, stripStep, wheelAction } from "./reader-core.js";
 import { createOrderedReaderPages, readerPageAtOffset } from "./reader-page-window.js";
 import { loadPageWithCacheRecovery } from "./image-decode-recovery.js";
 
@@ -84,7 +84,7 @@ export function readerMarkup(comic, pages) {
     + `<button type="button" role="tab" data-reader-sheet-tab="general" aria-selected="false">${escapeHtml(t("General"))}</button>`
     + `<button type="button" role="tab" data-reader-sheet-tab="filters" aria-selected="false">${escapeHtml(t("Filters"))}</button></div>`
     + `<div class="reader__sheet-panel" data-reader-sheet-panel="reading"><h3>${escapeHtml(t("Reading mode"))}</h3>`
-    + choiceGroup("layout", [["single", "Paged"], ["double", "Two pages"], ["vertical", "Long strip"], ["vertical-gaps", "Long strip with gaps"]])
+    + choiceGroup("layout", [["single", "Paged"], ["double", "Two pages"], ["vertical", "Cascade"], ["vertical-gaps", "Cascade with gaps"]])
     + `<h3>${escapeHtml(t("Direction"))}</h3>`
     + choiceGroup("direction", [["ltr", "Left to right"], ["rtl", "Right to left"]])
     + `<h3>${escapeHtml(t("Page size"))}</h3>` + choiceGroup("fit", fits)
@@ -166,6 +166,7 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
   let verticalPages = [];
   let verticalAnchor = 0;
   let scrollFrame = 0;
+  let fitResizeFrame = 0;
   let scrollIntent = null;
   let unitTransition = null;
   let chapterTransitionGeneration = 0;
@@ -599,9 +600,10 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
     fragment.setAttribute("aria-label", t(side === "before" ? "Previous" : "Next"));
     const seam = document.createElement("div");
     seam.className = "reader__bridge-seam";
+    // One seam label survives the atomic swap, not a large End + Start pair.
     seam.textContent = side === "before"
-      ? t("End of {name}", { name: cascadeChapterLabel(snapshot) })
-      : t("Chapter {number}", { number: String(snapshot.chapter ?? "") });
+      ? cascadeChapterLabel({ chapter, volume })
+      : snapshot.chapter == null ? t("Next chapter") : cascadeChapterLabel(snapshot);
     if (side === "after") fragment.append(seam);
     for (const { page: number, src: imageUrl, width, height } of snapshot.images) {
       if (!Number.isSafeInteger(number) || number < 0 || number >= snapshot.pages ||
@@ -618,7 +620,10 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
       fragment.append(image);
     }
     if (side === "before") fragment.append(seam);
-    if (side === "before") stage.prepend(fragment);
+    if (side === "before") {
+      stage.prepend(fragment);
+      stage.querySelector(".reader__chapter-start")?.remove();
+    }
     else stage.append(fragment);
     cascadeBridge = { side, fragment, seam, owner: snapshot, armed: false,
       lastScrollTop: 0, forwardAttempted: false, reverseAttempted: false };
@@ -642,18 +647,18 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
     return true;
   }
 
-  // These two labels are part of the long strip itself. The reader still
+  // This compact marker is part of the Cascade itself. The reader still
   // verifies and atomically hands over the next chapter only on *continued*
   // scroll beyond this boundary; preload is optional and independent.
   function renderCascadeMarkers() {
     stage.querySelector(".reader__chapter-start")?.remove();
     stage.querySelector(".reader__chapter-boundary")?.remove();
     if (mode.layout !== "vertical") return;
-    if (showCascadeStart) {
+    if (showCascadeStart && cascadeBridge?.side !== "before") {
       const start = document.createElement("div");
       start.className = "reader__chapter-start";
       start.dataset.readerCascade = "start";
-      start.innerHTML = `<span>${escapeHtml(t("Chapter start"))}</span><strong>${escapeHtml(cascadeChapterLabel({ chapter, volume }))}</strong>`;
+      start.innerHTML = `<strong>${escapeHtml(cascadeChapterLabel({ chapter, volume }))}</strong>`;
       stage.prepend(start);
     }
     const next = lastOnThisSource() === true ? null : chapterTargets().next;
@@ -662,9 +667,7 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
     boundary.className = "reader__chapter-boundary";
     boundary.dataset.readerCascade = "next";
     boundary.setAttribute("aria-label", t("Next chapter"));
-    boundary.innerHTML = `<span class="reader__chapter-boundary__end">${escapeHtml(t("End of {name}", { name: cascadeChapterLabel({ chapter, volume }) }))}</span>`
-      + `<span class="reader__chapter-boundary__eyebrow">${escapeHtml(t("Next chapter"))}</span>`
-      + `<strong>${escapeHtml(cascadeChapterLabel(next))}</strong>`
+    boundary.innerHTML = `<strong>${escapeHtml(cascadeChapterLabel(next))}</strong>`
       + `<span class="reader__chapter-boundary__hint" role="status" aria-live="polite">${escapeHtml(t("Keep scrolling to continue"))}</span>`
       + `<button type="button" class="reader__chapter-boundary__fallback" data-reader="nextChapter" hidden>${escapeHtml(t("Next chapter"))}</button>`;
     // A boundary must not appear while the chapter's earlier pages are still
@@ -821,9 +824,9 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
           old.replaceWith(img);
           verticalPages[n] = img;
           if (n === verticalAnchor) stage.scrollTop = 0;
+          if (noteSize(n, img)) return;
           if (n === verticalAnchor) settleInitialPage(true);
           if (trim) trimPage(n, img); // decoded before mount, so load already fired
-          noteSize(n, img);
           if (previews) {
             const thumb = thumbs.children[n];
             if (thumb?.querySelector("img[data-src]")) {
@@ -890,11 +893,11 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
           const slot = slots.get(n);
           if (closed || mode.layout === "vertical" || !slot || !stage.contains(slot)) return;
           img.dataset.readerState = "ready";
-          if (index === 0) settleInitialPage(true);
           slot.replaceWith(img);
           slots.set(n, img);
+          if (noteSize(n, img)) return;
+          if (index === 0) settleInitialPage(true);
           if (trim) trimPage(n, img);
-          noteSize(n, img);
         },
         onBlocked: (index, error) => {
           if (index === 0 && error) settleInitialPage(false);
@@ -924,10 +927,52 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
 
   // Wide pages (printed double-page spreads) stand alone in two-page mode.
   function noteSize(n, img) {
+    const shown = mode.layout === "double" ? spreadOf(current, pages, pairing()) : [current];
+    if (mode.fit === "height" && shown.includes(n)
+        && narrowTallReaderPage(img.naturalWidth, img.naturalHeight, stage.clientWidth, stage.clientHeight)) {
+      // Session-only correction for old saved Fit height, including a single
+      // giant stitched page. Do not rewrite the reader's explicit stored mode.
+      // Single and Cascade pages can resize in place (no second decode,
+      // lost scroll or preloaded-page churn). A double spread needs one
+      // re-render as a single page for a usable reading width.
+      const wasDouble = mode.layout === "double";
+      mode = { ...mode, layout: wasDouble ? "single" : mode.layout, fit: "width" };
+      if (wasDouble) { render(); return true; }
+      root.dataset.fit = "width";
+      root.querySelector('[data-reader="fit"]').value = "width";
+      syncSheet();
+      return false;
+    }
     if (closed || wide.has(n) || !(img.naturalWidth > img.naturalHeight * 1.1)) return;
     wide.add(n);
-    if (mode.layout === "double" && spreadOf(current, pages, mode).includes(n)) render();
+    if (mode.layout === "double" && shown.includes(n)) { render(); return true; }
+    return false;
   }
+
+  function reconcileTallPageAfterMount() {
+    if (closed || !root.isConnected || mode.fit !== "height") return;
+    // A staged reader has zero CSS viewport size even when its first image
+    // decoded successfully. Only after the route commits can its intrinsic
+    // aspect be compared with the real Android/desktop reading viewport.
+    const shown = mode.layout === "double" ? spreadOf(current, pages, pairing()) : [current];
+    for (const n of shown) {
+      const image = mode.layout === "vertical" ? verticalPages[n]
+        : stage.querySelector(`.reader__spread img.reader__page[data-page="${n}"]`);
+      if (image?.tagName === "IMG" && image.naturalWidth && image.naturalHeight
+          && noteSize(n, image)) break;
+      if (mode.fit === "width") break;
+    }
+  }
+  // Orientation/fullscreen may turn an otherwise usable Fit-height page into
+  // a sliver. One coalesced frame checks the *already decoded* active image;
+  // no new fetch, persistent mode write or reader-owner transition is created.
+  window.addEventListener("resize", () => {
+    if (closed || fitResizeFrame || mode.fit !== "height") return;
+    fitResizeFrame = requestAnimationFrame(() => {
+      fitResizeFrame = 0;
+      reconcileTallPageAfterMount();
+    });
+  }, { passive: true, signal: listeners.signal });
 
   function updateCount() {
     const shown = pages > 0 ? (mode.layout === "double" ? spreadOf(current, pages, pairing()) : [current]) : [];
@@ -1526,6 +1571,7 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
     observeNative?.disconnect();
     listeners.abort();
     if (scrollFrame) { cancelAnimationFrame(scrollFrame); scrollFrame = 0; }
+    if (fitResizeFrame) { cancelAnimationFrame(fitResizeFrame); fitResizeFrame = 0; }
     verticalLoader?.close();
     verticalLoader = null;
     pagedLoader?.close();
@@ -1586,6 +1632,7 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
     snapshotCascadeEdge,
     attachCascadeBridge,
     startPreloading() {
+      reconcileTallPageAfterMount();
       preloadingStarted = true;
       scheduleChapterPreloads();
     },
@@ -1647,6 +1694,7 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
     try { observeNative?.disconnect(); } catch {}
     try { thumbObserver?.disconnect(); } catch {}
     try { if (scrollFrame) cancelAnimationFrame(scrollFrame); } catch {}
+    try { if (fitResizeFrame) cancelAnimationFrame(fitResizeFrame); } catch {}
     try { verticalLoader?.close(); } catch {}
     try { pagedLoader?.close(); } catch {}
     try { listeners.abort(); } catch {}

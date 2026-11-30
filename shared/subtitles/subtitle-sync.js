@@ -36,7 +36,7 @@ export function createSubtitleCueLookup(boundsForCue) {
     }
     return false;
   };
-  const query = (track, currentMs, nearestTolerance = null) => {
+  const validatedIndex = (track, currentMs) => {
     const cues = track?.cues;
     if (!Array.isArray(cues) || !cues.length || !Number.isFinite(currentMs)) return null;
     const anchors = Array.isArray(track.syncAnchors) ? track.syncAnchors : [];
@@ -80,6 +80,11 @@ export function createSubtitleCueLookup(boundsForCue) {
         starts, ends, prefixEnds, ordered };
       cached.set(track, index);
     }
+    return index;
+  };
+  const queryIndex = (index, currentMs, nearestTolerance = null) => {
+    if (!index || !Number.isFinite(currentMs)) return null;
+    const cues = index.cues;
     // Comparison captions need a nearest adjusted START, not an active
     // interval. Reuse the same timing revision and validated ordered starts.
     // Undefined means legacy order-sensitive fallback is required (including
@@ -129,10 +134,43 @@ export function createSubtitleCueLookup(boundsForCue) {
     }
     return lo < started && currentMs <= index.ends[lo] ? cues[lo] : null;
   };
+  const query = (track, currentMs, nearestTolerance = null) =>
+    queryIndex(validatedIndex(track, currentMs), currentMs, nearestTolerance);
   const lookup = (track, currentMs) => query(track, currentMs);
   lookup.nearestStart = (track, currentMs, toleranceMs) =>
     Array.isArray(track?.cues) && Number.isFinite(toleranceMs) && toleranceMs >= 0
       ? query(track, currentMs, toleranceMs) : undefined;
+  // For the synchronous, read-only overlay calculation only. This is not a
+  // revision cache: every new pass revalidates mutable cue and anchor fields.
+  // No track/clock/offset/cue mutation or async work is allowed inside the pass.
+  lookup.withReadPass = callback => {
+    const indices = new Map();
+    let open = true;
+    const check = () => { if (!open) throw new Error("Subtitle read pass has ended"); };
+    const get = (track, currentMs) => {
+      check();
+      if (!Number.isFinite(currentMs)) return null;
+      if (!indices.has(track)) indices.set(track, validatedIndex(track, currentMs));
+      return indices.get(track);
+    };
+    const pass = {
+      assertOpen: check,
+      active: (track, currentMs) => queryIndex(get(track, currentMs), currentMs),
+      nearestStart: (track, currentMs, toleranceMs) => {
+        check();
+        return Array.isArray(track?.cues) && Number.isFinite(toleranceMs) && toleranceMs >= 0
+          ? queryIndex(get(track, currentMs), currentMs, toleranceMs) : undefined;
+      },
+    };
+    try {
+      const result = callback(pass);
+      if (result && typeof result.then === "function") throw new Error("Subtitle read pass must be synchronous");
+      return result;
+    } finally {
+      open = false;
+      indices.clear();
+    }
+  };
   return lookup;
 }
 

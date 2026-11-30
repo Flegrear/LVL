@@ -46,6 +46,26 @@ export function comicsSwitchMarkup(on) {
     + `<span class="ui-switch__track" aria-hidden="true"></span><span class="settings-learning-copy"><strong>${escapeHtml(t("Enable Comics"))}</strong></span></label></section>`;
 }
 
+// Desktop retains the existing source-settings toggle. Android exposes the
+// same persisted server preference once at the top level in Settings > Comics.
+const androidComicsSettings = () => Boolean(globalThis.LvlAndroid)
+  || /\bLVL-Android\//.test(globalThis.navigator?.userAgent || "")
+  || Boolean(globalThis.document?.documentElement?.classList.contains("lvl-android"));
+
+function adultFilterMarkup(settings) {
+  if (!androidComicsSettings()) return "";
+  const known = typeof settings?.showAdult === "boolean";
+  const filtered = known && settings.showAdult === false;
+  return `<section class="settings-card comics-card comics-settings__adult"><div class="settings-card__head"><h2>${escapeHtml(t("Content"))}</h2></div>`
+    + `<label class="ui-switch settings-switch-row"><input type="checkbox" data-comics-filter-adult data-focus-key="comics-filter-adult"`
+    + ` data-comics-adult-original="${filtered}"${filtered ? " checked" : ""}${known ? "" : " disabled"} />`
+    + `<span class="ui-switch__track" aria-hidden="true"></span><span class="settings-learning-copy"><strong>${escapeHtml(t("Filter adult content"))}</strong>`
+    + `<small>${escapeHtml(t("Hide adult-rated comics and explicitly marked titles in Discover and Sources. Existing Library entries are kept."))}</small>`
+    + `</span></label>`
+    + (known ? "" : `<p class="settings-hint is-error">${escapeHtml(t("Couldn't load Comics preferences. Try reopening Settings."))}</p>`)
+    + `</section>`;
+}
+
 // Import from Mihon or Tachiyomi: choose the backup, see what joins, then import (backend/comics/mihon-import.js).
 const number = (value) => Number(value || 0).toLocaleString(document.documentElement.lang || undefined);
 const BACKUP_TYPES = ".tachibk,.gz,.proto,application/gzip,application/x-gzip,application/octet-stream";
@@ -241,6 +261,38 @@ export async function renderComicsSettings(panel, ctx, { extraSections = [] } = 
         if (panel.isConnected) ctx.refreshLibrary?.();
         return;
       }
+      const adult = event.target.closest("[data-comics-filter-adult]");
+      if (adult) {
+        const before = adult.dataset.comicsAdultOriginal === "true";
+        if (adult.dataset.comicsPending) { adult.checked = before; return; }
+        const requested = adult.checked;
+        adult.dataset.comicsPending = "1";
+        adult.setAttribute("aria-busy", "true");
+        try {
+          // The backend merges just this key, preserving enabled and all
+          // existing user preferences; never mutate saved Library entries.
+          const saved = await comicsApi.saveSettings({ showAdult: !requested });
+          const filtered = saved.showAdult === false;
+          if (adult.isConnected) {
+            adult.checked = filtered;
+            adult.dataset.comicsAdultOriginal = String(filtered);
+          }
+          // Discover can redraw immediately; the server itself is authoritative
+          // and its cached AniList pages use the persisted adult preference.
+          if (panel.isConnected) panel.ownerDocument.dispatchEvent(new CustomEvent("comics:adult-filter-change", {
+            detail: { showAdult: saved.showAdult === true },
+          }));
+        } catch (error) {
+          if (adult.isConnected) adult.checked = before;
+          if (panel.isConnected) toast(error.message);
+        } finally {
+          if (adult.isConnected) {
+            delete adult.dataset.comicsPending;
+            adult.removeAttribute("aria-busy");
+          }
+        }
+        return;
+      }
       const box = event.target.closest("[data-comics-enabled]");
       if (!box) return;
       // Disabling a focused checkbox immediately blurs it before an awaited
@@ -315,11 +367,11 @@ export async function renderComicsSettings(panel, ctx, { extraSections = [] } = 
   const settings = await comicsApi.settings().catch(() => null);
   if (!isCurrent()) return false;
   if (settings) setComicsEnabled(settings.enabled !== false);
-  if (!comicsEnabled()) return replaceFocusedMarkup(panel, comicsSwitchMarkup(false));
+  if (!comicsEnabled()) return replaceFocusedMarkup(panel, comicsSwitchMarkup(false) + adultFilterMarkup(settings));
   let folders;
   try { folders = await comicsApi.folders(); }
   catch (error) {
-    if (isCurrent()) replaceFocusedMarkup(panel, `${comicsSwitchMarkup(true)}<p class="is-error">${escapeHtml(error.message)}</p>`);
+    if (isCurrent()) replaceFocusedMarkup(panel, `${comicsSwitchMarkup(true)}${adultFilterMarkup(settings)}<p class="is-error">${escapeHtml(error.message)}</p>`);
     return false;
   }
   if (!isCurrent()) return false;
@@ -327,7 +379,7 @@ export async function renderComicsSettings(panel, ctx, { extraSections = [] } = 
   const extraBefore = panel.querySelector(".comics-settings__extra");
   const focus = panel.ownerDocument.activeElement;
   if (extraBefore?.contains(focus) && focus.matches('input, textarea, [contenteditable="true"]')) return false;
-  replaceFocusedMarkup(panel, `${comicsSwitchMarkup(true)}${importCardMarkup()}${foldersMarkup(folders)}<div class="comics-settings__extra"></div>`);
+  replaceFocusedMarkup(panel, `${comicsSwitchMarkup(true)}${adultFilterMarkup(settings)}${importCardMarkup()}${foldersMarkup(folders)}<div class="comics-settings__extra"></div>`);
   void mountImport(panel.querySelector("[data-mihon-import]"), ctx);
   const extra = panel.querySelector(".comics-settings__extra");
   for (const section of extraSections) {
@@ -335,6 +387,15 @@ export async function renderComicsSettings(panel, ctx, { extraSections = [] } = 
     try { await section(extra); }
     catch (error) {
       if (isCurrent()) extra.insertAdjacentHTML("beforeend", `<p class="is-error">${escapeHtml(error.message)}</p>`);
+    }
+  }
+  if (androidComicsSettings() && isCurrent()) {
+    // Older Sources settings still render "Show adult content" until their
+    // owner moves it. Never present two controls for one server preference.
+    for (const old of extra.querySelectorAll("[data-show-adult]")) {
+      const card = old.closest(".settings-card");
+      if (card && card.querySelectorAll("input,select,textarea,button").length === 1) card.remove();
+      else old.closest("label")?.remove();
     }
   }
   return true;

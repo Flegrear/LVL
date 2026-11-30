@@ -19,6 +19,21 @@
   #view-home .ui-card:not(.ui-card--wide) .ui-card__media { aspect-ratio: 2 / 3; }
   #view-home .anime-browser-card:hover img { transform: none; }
   #view-home .home-rows { min-width: 0; }
+  /* Skip layout/painting for offscreen video shelves. Keep the first row live,
+     and leave Comics, feature categories and horizontal shelf tracks alone. */
+  #view-home:not([data-feature-category]) .home-rows > .ui-shelf.ui-shelf--poster[data-ui-shelf]:not(:first-child),
+  #view-home:not([data-feature-category]) .home-rows > .ui-shelf.ui-shelf--wide[data-ui-shelf]:not(:first-child) {
+    content-visibility: auto;
+  }
+  /* At 412px the measured rows are 279px (poster) and 269px (wide).
+     Scale the skipped-row estimates with the responsive card widths so the
+     scroll position remains close at 320px and 360px, too. */
+  #view-home:not([data-feature-category]) .home-rows > .ui-shelf.ui-shelf--poster[data-ui-shelf]:not(:first-child) {
+    contain-intrinsic-block-size: auto clamp(240px, calc(106px + 42vw), 279px);
+  }
+  #view-home:not([data-feature-category]) .home-rows > .ui-shelf.ui-shelf--wide[data-ui-shelf]:not(:first-child) {
+    contain-intrinsic-block-size: auto clamp(241px, calc(144px + 30.34vw), 269px);
+  }
   #view-home .home-rows > .anime-browser {
     min-width: 0;
     width: auto;

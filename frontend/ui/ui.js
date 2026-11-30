@@ -500,7 +500,19 @@ function observeShelfRoot(root) {
   if (typeof ResizeObserver === "undefined" || !target || target.nodeType !== 1 || observedShelfRoots.has(target)) return;
   observedShelfRoots.add(target);
   let frame = 0;
-  new ResizeObserver(() => {
+  let lastHomeWidth = null;
+  new ResizeObserver((entries) => {
+    // Home's offscreen shelves may change the rows' height during vertical scroll.
+    // Skip those root-only resizes; bindShelves and track scroll still update arrows.
+    if (target.id === "home-rows") {
+      const width = entries[0]?.contentRect?.width;
+      if (Number.isFinite(width)) {
+        if (width === lastHomeWidth) return;
+        lastHomeWidth = width;
+      } else {
+        lastHomeWidth = null; // No reliable width: keep the original refresh.
+      }
+    }
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;

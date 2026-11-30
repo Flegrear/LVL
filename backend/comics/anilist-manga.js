@@ -2,6 +2,7 @@
 // AniList client (ctx.anilist.query), so they share one queue and rate limit
 // with recommendations. Adult titles are excluded unless the user turned on
 // "Show adult content" (Settings › Comics; off by default): { adult: true }.
+import { normalizeSeriesName } from "../../shared/reading/release-name.js";
 
 const CARD_FIELDS = `id idMal title { romaji english native userPreferred } synonyms
   coverImage { large extraLarge color } bannerImage format status chapters volumes
@@ -32,10 +33,37 @@ export function homeQuery(sections = HOME_SECTIONS, { adult = false } = {}) {
   return `query ($perPage: Int, $pool: Int) { ${pages.join(" ")} }`;
 }
 
-export const searchQuery = ({ adult = false } = {}) => `query ($q: String, $genre: String, $page: Int, $sort: [MediaSort]) {
-  Page(page: $page, perPage: 30) { pageInfo { hasNextPage }
-    media(type: MANGA, format_in: ${COMIC_FORMATS}, ${adultArg(adult)}search: $q, genre: $genre, sort: $sort) { ${CARD_FIELDS} } } }`;
-export const SEARCH_QUERY = searchQuery();
+// Do not send absent optional search/genre arguments. AniList can interpret a
+// blank genre (or a null operator argument) as a real constraint; neither
+// should hide an otherwise matching title. The unrestricted-format variant is
+// only for a bounded, exact-title fallback after the ordinary search is empty.
+export const searchQuery = ({ adult = false, includeSearch = true, includeGenre = true, restrictFormats = true } = {}) => {
+  const vars = ["$page: Int", "$sort: [MediaSort]",
+    ...(includeSearch ? ["$q: String"] : []), ...(includeGenre ? ["$genre: String"] : [])];
+  const args = ["type: MANGA", ...(restrictFormats ? [`format_in: ${COMIC_FORMATS}`] : []),
+    ...(adult ? [] : ["isAdult: false"]), ...(includeSearch ? ["search: $q"] : []),
+    ...(includeGenre ? ["genre: $genre"] : []), "sort: $sort"];
+  return `query (${vars.join(", ")}) { Page(page: $page, perPage: 30) { pageInfo { hasNextPage }
+    media(${args.join(", ")}) { ${CARD_FIELDS} } } }`;
+};
+export const SEARCH_QUERY = searchQuery({ includeGenre: false });
+
+// A format-free AniList retry may legitimately return novels or other Manga
+// media formats. Admit only a *real* result whose displayed title or supplied
+// alias matches the requested title, ignoring a single English leading article.
+// Never infer an ID, rewrite a result format or broaden normal browsing.
+const titleKey = (value) => normalizeSeriesName(value).replace(/^(?:the|an|a) (?=\S+ \S)/, "");
+export function exactCatalogTitle(comic, query) {
+  const target = titleKey(query);
+  return Boolean(target && target.length >= 4 && [comic?.title, ...(comic?.aliases || [])]
+    .some((name) => titleKey(name) === target));
+}
+export function catalogRetryTerms(query) {
+  const text = String(query || "").trim();
+  if (text.length < 5 || text.length > 100) return [];
+  const shorter = text.replace(/^(?:the|an|a)\s+/i, "").trim();
+  return [...new Set([text, shorter])].filter((term) => term.length >= 5);
+}
 
 // Mihon import uses only verified AniList / MyAnimeList tracking IDs, 50 per
 // request. Title search is separately available for user-directed discovery,

@@ -2,6 +2,9 @@
 
 /* Settings › Comics › Enable Comics off (comics-enabled.js): the Home and Library tabs go; Settings › Comics stays. */
 html.comics-off :is(.ui-tab, .nav-btn)[data-feature="comics"]:not(#settings-tab-comics) { display:none !important; }
+/* The Android shell may register its dedicated Comics destination separately
+   from the Comics feature's original Home/Library tabs. */
+html.comics-off .nav-btn[data-view="comics"] { display:none !important; }
 /* Main Library "Comics" filter: statuses and sort apply; video-only rows and actions don't. */
 #view-library[data-feature-filter="comics"] #library-continue,
 #view-library[data-feature-filter="comics"] #library-recommendations,
@@ -52,6 +55,14 @@ html.comics-off :is(.ui-tab, .nav-btn)[data-feature="comics"]:not(#settings-tab-
 
 @media (max-width:680px) {
   html.lvl-android #view-home[data-feature-category="comics"] #home-hero { display:none; }
+  /* /comics deliberately uses the SAME Home Comics renderer and markup. Keep
+     its existing phone presentation rather than inventing a new dashboard. */
+  html.lvl-android #view-comics .comics-route-hero { display:none; }
+  html.lvl-android #view-comics .comics-home-body { gap:22px; }
+  html.lvl-android #view-comics .comic-provider { border:0; border-radius:0; padding:12px 0; }
+  html.lvl-android #view-comics .comic-provider__header h2 { font-size:23px; letter-spacing:-.03em; }
+  html.lvl-android #view-comics .comic-provider__modes { flex-wrap:nowrap; gap:5px; }
+  html.lvl-android #view-comics .comic-provider__modes .ui-btn { flex:1 1 0; min-height:42px; }
   html.lvl-android #view-home[data-feature-category="comics"] .comics-home-body { gap:22px; }
   html.lvl-android #view-home[data-feature-category="comics"] .comic-provider { border:0; border-radius:0; padding:12px 0; }
   html.lvl-android #view-home[data-feature-category="comics"] .comic-provider__header h2 { font-size:23px; letter-spacing:-.03em; }
@@ -93,6 +104,47 @@ html.comics-off :is(.ui-tab, .nav-btn)[data-feature="comics"]:not(#settings-tab-
   html.lvl-android #view-library[data-feature-filter="comics"] .ui-card__title { font-size:11px; }
   html.lvl-android #view-library[data-feature-filter="comics"] .ui-card__meta .ui-meta > * { font-size:10px; }
   html.lvl-android #view-library[data-feature-filter="comics"] .ui-card__actions { top:5px; right:5px; }
+}
+
+/* Phone catalog presentation currently scopes its original selectors to
+   #view-home. Mirror those existing values only for the Android /comics
+   destination; the Library filter and desktop Home retain their own styles. */
+@media (max-width:680px) and (hover:none) and (pointer:coarse) {
+  html.lvl-android #view-comics .comics-route-home { --ui-card-w:clamp(88px,28vw,116px); }
+  html.lvl-android #view-comics .ui-shelf__track { gap:8px; }
+  html.lvl-android #view-comics .ui-card:not(.ui-card--wide) .ui-card__img,
+  html.lvl-android #view-comics .anime-browser-art img {
+    object-fit:contain;
+    object-position:center;
+    transform:none;
+    background:#101010;
+  }
+  html.lvl-android #view-comics .anime-browser-art,
+  html.lvl-android #view-comics .ui-card:not(.ui-card--wide) .ui-card__media { aspect-ratio:2/3; }
+  html.lvl-android #view-comics .anime-browser-card:hover img { transform:none; }
+  html.lvl-android #view-comics .home-rows { min-width:0; }
+  html.lvl-android #view-comics .anime-browser-grid {
+    display:grid;
+    grid-template-columns:repeat(3,minmax(0,1fr));
+    gap:16px 9px;
+    min-width:0;
+    width:100%;
+  }
+  html.lvl-android #view-comics .anime-browser-card { min-width:0; max-width:100%; overflow-wrap:anywhere; }
+  html.lvl-android #view-comics .anime-browser-card > strong { font-size:12px; }
+  html.lvl-android #view-comics .anime-browser-card > span:last-child { font-size:10px; }
+  html.lvl-android #view-comics #comic-browser [data-comic-browser] > label:first-child { display:none !important; }
+  html.lvl-android #view-comics .anime-browser-filters[data-phone-catalog-enhanced="true"] {
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:10px;
+    min-width:0;
+    align-items:end;
+  }
+  html.lvl-android #view-comics .anime-browser-filters[data-phone-catalog-enhanced="true"][hidden] { display:none !important; }
+  html.lvl-android #view-comics .anime-browser-filters[data-phone-catalog-enhanced="true"] > label { min-width:0; width:100%; }
+  html.lvl-android #view-comics .anime-browser-filters[data-phone-catalog-enhanced="true"] > .ui-btn { width:fit-content; max-width:100%; }
+  html.lvl-android #view-comics .anime-browser-filters[data-phone-catalog-enhanced="true"] > [data-comic-browser-reset] { display:none !important; }
 }
 
 /* Home "Comics" tab: shelves, with the discovery browser (core anime-browser layout) after Trending */
@@ -399,6 +451,108 @@ html.comics-off :is(.ui-tab, .nav-btn)[data-feature="comics"]:not(#settings-tab-
 .comics-card .is-error { color:#ffb4b4; }
 @media (max-width:680px) { .comic-file { grid-template-columns:minmax(0, 1fr) auto; } .comic-file__name { display:none; } .comics-row { grid-template-columns:minmax(0, 1fr); } }
 
+/* Android Comics title: use the existing hero's gap for explicit matching and
+   keep an unsaved provider preview read-only. Desktop/movie titles are untouched. */
+html.lvl-android #view-title .comic-detail-hero__match {
+  box-sizing:border-box; display:grid; min-width:0; width:100%; max-width:660px;
+  margin:0; padding:0; align-content:start;
+}
+html.lvl-android #view-title .comic-detail-hero__match:empty { display:none; }
+html.lvl-android #view-title .comic-match--hero { gap:8px; padding:0; margin:0; }
+html.lvl-android #view-title .comic-match--hero .comic-block__title {
+  margin:0; font-size:13px; font-weight:650; line-height:1.3; color:#e6e6e6;
+}
+html.lvl-android #view-title .comic-match--hero .comics-search {
+  display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:7px; min-width:0;
+}
+html.lvl-android #view-title .comic-match--hero .comics-search input {
+  box-sizing:border-box; width:100%; min-width:0; height:38px; padding:6px 10px;
+  border:1px solid #494949; border-radius:8px; background:#090909; color:#f4f4f4;
+  font:500 12px/1.4 var(--font-sans);
+}
+html.lvl-android #view-title .comic-match--hero .comics-search button {
+  min-width:0; min-height:38px; padding:0 12px; font-size:12px;
+}
+html.lvl-android #view-title .comic-match--hero .comic-match__results {
+  min-width:0; max-height:260px; overflow-y:auto; overscroll-behavior:contain;
+}
+html.lvl-android #view-title .comic-match__current {
+  display:flex; align-items:center; flex-wrap:wrap; gap:7px 10px; min-width:0;
+  color:#d8d8d8; font:600 12px/1.45 var(--font-sans);
+}
+html.lvl-android #view-title .comic-match__current > span { flex:1 1 150px; min-width:0; overflow-wrap:anywhere; }
+html.lvl-android #view-title .comic-match__current > .ui-btn { flex:0 0 auto; min-height:32px; font-size:11px; }
+html.lvl-android #view-title .comic-match__change { display:grid; gap:7px; min-width:0; }
+html.lvl-android #view-title .comic-match__change summary {
+  width:max-content; max-width:100%; color:#ccc; cursor:pointer;
+  font:600 12px/1.4 var(--font-sans);
+}
+html.lvl-android #view-title .comic-match__change[open] > .comics-search { margin-top:8px; }
+html.lvl-android #view-title .comic-match--hero .comic-match__list { min-width:0; }
+html.lvl-android #view-title .comic-match--hero .comic-match__pick {
+  min-width:0; padding:6px; gap:8px; border-color:#343434; background:#080808;
+}
+html.lvl-android #view-title .comic-match--hero .comic-match__pick span { min-width:0; overflow-wrap:anywhere; }
+html.lvl-android #view-title .comic-match__gate {
+  margin:0; font-size:12px; line-height:1.4; color:#aaa; overflow-wrap:anywhere;
+}
+html.lvl-android #view-title:has(.comic-detail-hero) #title-about:empty,
+html.lvl-android #view-title:has(.comic-detail-hero) #title-progress:empty { display:none !important; margin:0; padding:0; }
+html.lvl-android #view-title .comic-preview-chapters-panel {
+  box-sizing:border-box; display:grid; gap:10px; min-width:0; width:100%;
+}
+html.lvl-android #view-title .comic-preview-chapters-status {
+  margin:0; color:#b9b9b9; font:500 12px/1.45 var(--font-sans); overflow-wrap:anywhere;
+}
+html.lvl-android #view-title .comic-preview-chapters-status.is-error { color:#ffb4b4; }
+html.lvl-android #view-title .comic-preview-chapters-panel > button { justify-self:start; min-height:36px; }
+html.lvl-android #view-title .comic-preview-chapters {
+  display:grid; gap:0; min-width:0; width:100%; margin:0; padding:0; list-style:none;
+  border-top:1px solid #232323;
+}
+html.lvl-android #view-title .comic-preview-chapter {
+  box-sizing:border-box; display:grid; gap:3px; min-width:0; padding:10px 8px;
+  border-bottom:1px solid #262626; background:#000; overflow-wrap:anywhere;
+}
+html.lvl-android #view-title .comic-preview-chapter strong {
+  min-width:0; color:#ededed; font:600 12px/1.4 var(--font-sans);
+}
+html.lvl-android #view-title .comic-preview-chapter > span {
+  min-width:0; color:#999; font:500 11px/1.4 var(--font-sans);
+}
+/* The Sources label is a text action, never a chip. Expanded candidate rows
+   and the chapter surface stay fully black, including on narrow screens. */
+html.lvl-android #view-title .comic-chapter-row,
+html.lvl-android #view-title .comic-chapter-row .catalog-chapter-row,
+html.lvl-android #view-title .comic-chapter-row .catalog-chapter-sources,
+html.lvl-android #view-title .comic-chapter-row .comic-candidates,
+html.lvl-android #view-title .comic-chapter-row .comic-candidates li {
+  background:#000; background-color:#000; box-shadow:none;
+}
+html.lvl-android #view-title .comic-chapter-row .catalog-chapter-actions .catalog-chapter-toggle {
+  min-height:32px; padding:0 2px; border:0; border-radius:0;
+  background:#000; color:#d7d7d7; box-shadow:none; text-decoration:none;
+  font:600 11px/1.3 var(--font-sans);
+}
+html.lvl-android #view-title .comic-chapter-row .catalog-chapter-actions .catalog-chapter-toggle:is(:hover,:active) {
+  background:#000; border:0;
+}
+html.lvl-android #view-title .comic-chapter-row .comic-candidates li {
+  border:0; border-bottom:1px solid #222; border-radius:0;
+}
+html.lvl-android #view-title .comic-chapter-row .catalog-chapter-sources-status {
+  border:0; border-radius:0; background:#000; box-shadow:none; padding:8px 0;
+}
+@media (max-width:412px) {
+  html.lvl-android #view-title .comic-detail-hero__match { max-width:100%; }
+  html.lvl-android #view-title .comic-match--hero .comics-search { gap:6px; }
+  html.lvl-android #view-title .comic-match--hero .comics-search button { padding-inline:9px; }
+  html.lvl-android #view-title .comic-detail-hero__scores { flex-wrap:wrap; width:100%; }
+  html.lvl-android #view-title .comic-detail-hero__scores .title-rating-breakdown {
+    max-width:min(92vw,350px); right:auto; left:0;
+  }
+}
+
 
 /* Links with anime */
 .comic-page__relations { display:grid; gap:24px; }
@@ -522,4 +676,51 @@ html.comics-off :is(.ui-tab, .nav-btn)[data-feature="comics"]:not(#settings-tab-
 @media (max-width:760px) {
   .comic-block-bar { align-items:stretch; }
   .comic-chapter-tools { margin-left:0; width:100%; }
+}
+
+/* Android title chapter lists: one real chapter number, then only a verified
+   publication date when present. This intentionally doesn't change desktop,
+   the Sources action, read/selection targets or volume-aware identities. */
+html.lvl-android #view-title .comic-chapter-list {
+  border:0; border-radius:0; background:#000; box-shadow:none;
+}
+html.lvl-android #view-title .comic-chapter-row--compact,
+html.lvl-android #view-title .comic-chapter-row--compact:is(:hover,.is-open),
+html.lvl-android #view-title .comic-chapter-row--compact .catalog-chapter-row {
+  border:0; border-bottom:0; background:#000; box-shadow:none;
+}
+html.lvl-android #view-title .comic-chapter-row--compact .catalog-chapter-row {
+  display:grid; grid-template-columns:minmax(0,1fr) auto;
+  align-items:center; gap:8px; padding:10px 8px;
+}
+html.lvl-android #view-title .comic-chapter-row--compact:has([data-chapter-select]) .catalog-chapter-row {
+  grid-template-columns:18px minmax(0,1fr) auto;
+}
+html.lvl-android #view-title .comic-chapter-row--compact .catalog-chapter-copy {
+  display:grid; align-items:start; gap:2px; min-width:0; overflow:visible;
+  white-space:normal;
+}
+html.lvl-android #view-title .comic-chapter-row--compact .catalog-chapter-copy strong {
+  display:block; overflow:visible; white-space:normal; overflow-wrap:anywhere;
+  font:600 13px/1.35 var(--font-sans);
+}
+html.lvl-android #view-title .comic-chapter-row--compact .comic-chapter-date {
+  display:block; color:#999; font:500 11px/1.4 var(--font-sans);
+  font-variant-numeric:tabular-nums;
+}
+html.lvl-android #view-title .comic-chapter-row--compact .catalog-chapter-actions {
+  grid-column:2; grid-row:1; display:flex; justify-content:flex-end;
+  align-items:center; flex-wrap:nowrap; min-width:0; margin:0;
+}
+html.lvl-android #view-title .comic-chapter-row--compact:has([data-chapter-select]) .catalog-chapter-actions {
+  grid-column:3;
+}
+html.lvl-android #view-title .comic-volume-head { border:0; background:#000; }
+html.lvl-android #view-title .comic-volume-head button { background:#000; }
+html.lvl-android #view-title .comic-chapter-row .comic-candidates li { border:0; background:#000; }
+html.lvl-android #view-title .comic-preview-chapters {
+  border:0; border-top:0; background:#000;
+}
+html.lvl-android #view-title .comic-preview-chapter {
+  border:0; border-bottom:0; background:#000; box-shadow:none;
 }

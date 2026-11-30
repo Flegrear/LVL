@@ -108,6 +108,12 @@ function mergeIntervals(segments) {
   return ranges;
 }
 
+function firstPlayableSeconds(item) {
+  return Math.max(item.startSeconds,
+    item.mediaStartSeconds === undefined ? item.startSeconds
+      : item.mediaStartSeconds + (item.timelineOffsetSeconds ?? 0));
+}
+
 function seekableIntervals(segments) {
   // A published GOP may be fully decoded yet the final 250ms cannot warm-seek
   // as a standalone window with the same 250ms presentation/lookahead proof.
@@ -115,9 +121,7 @@ function seekableIntervals(segments) {
   // The bright UI must mark target instants supported by THIS reader, never
   // the wider raw section bounds or a downloaded-only gap.
   return segments.map(item => ({
-    startSeconds: Math.max(item.startSeconds,
-      item.mediaStartSeconds === undefined ? item.startSeconds
-        : item.mediaStartSeconds + (item.timelineOffsetSeconds || 0)),
+    startSeconds: firstPlayableSeconds(item),
     endSeconds: Math.max(0, item.endSeconds - SEEK_AHEAD_SECONDS),
   })).filter(item => item.endSeconds > item.startSeconds);
 }
@@ -186,8 +190,7 @@ export function findProgressiveReadySegment(snapshot, seconds,
     || !finite(seconds) || seconds < 0 || seconds >= snapshot.durationSeconds
     || !finite(lookAheadSeconds) || lookAheadSeconds < 0
     || lookAheadSeconds > 3) return null;
-  return snapshot.segments.find(item => seconds >= Math.max(item.startSeconds,
-      item.mediaStartSeconds ?? item.startSeconds)
+  return snapshot.segments.find(item => seconds >= firstPlayableSeconds(item)
     && seconds + lookAheadSeconds <= item.endSeconds) || null;
 }
 
@@ -248,6 +251,7 @@ export function createProgressiveSeekController({
     return new Promise(resolve => {
       let settled = false, frameId = null, timer = null, stagedDispose = null;
       let expectedSrc = originalSrc, localSeconds = null, baseSeconds = null;
+      let decoderGeneration, seekSubmitted = false;
       const sameSelection = () => {
         try { return sameContext(context, getContext()); }
         catch { return false; }
@@ -290,7 +294,9 @@ export function createProgressiveSeekController({
             const position = Number(video.currentTime);
             let visible = false;
             try { visible = isVisible() === true; } catch {}
-            if (visible && !video.seeking && video.readyState >= 2
+            if (seekSubmitted && visible && video.currentSrc === expectedSrc
+              && video.__lvlLoadGeneration === decoderGeneration && !video.error
+              && !video.seeking && video.readyState >= 2
               && finite(mediaTime) && finite(position)
               && Math.abs(position - localSeconds) <= 0.35
               && Math.abs(mediaTime - localSeconds) <= FRAME_TOLERANCE_SECONDS) {
@@ -351,9 +357,11 @@ export function createProgressiveSeekController({
         if (!current()) return finish(false, 'stale-source');
         baseSeconds = windowResult.baseSeconds;
         localSeconds = targetSeconds - baseSeconds;
+        decoderGeneration = video.__lvlLoadGeneration;
         nextFrame(); // Arm BEFORE applying seek to avoid losing the first frame.
         if (settled) return;
         try {
+          seekSubmitted = true;
           await seekVideo({
             video, targetSeconds, localSeconds, context: { ...context },
             signal: aborter.signal,
@@ -375,12 +383,13 @@ export function createProgressiveSeekController({
  * complete/verified section and return:
  *
  * {segmentId,sourceKey,generation,audioIndex,audioMode,startSeconds,endSeconds,
- *  mediaStartSeconds,contentType,complete:true,verified:true,initVerified:true,
+ *  mediaStartSeconds,timelineOffsetSeconds,contentType,complete:true,verified:true,initVerified:true,
  *  bytes:Uint8Array}
  *
  * The backend determines mediaStartSeconds from the verified fragment's first
- * presentation timestamp. SourceBuffer.timestampOffset is computed as
- * segment.startSeconds - mediaStartSeconds (zero for absolute movie PTS), so
+ * presentation timestamp and the verified mapping to the movie clock.
+ * SourceBuffer.timestampOffset uses that mapping without shifting the first
+ * decoded frame to an earlier packet timestamp, so
  * video.currentTime AND rVFC mediaTime are always absolute movie seconds.
  *
  * No downloaded piece map, speculative FFmpeg work, URL construction, media
@@ -427,7 +436,12 @@ function boundedWindowResponse(result, section, context, mime) {
     && Math.abs(result.startSeconds - section.startSeconds) <= 0.003
     && Math.abs(result.endSeconds - section.endSeconds) <= 0.003
     && finite(result.mediaStartSeconds) && result.mediaStartSeconds >= 0
-    && result.mediaStartSeconds <= section.endSeconds
+    && Math.abs(result.mediaStartSeconds - (section.mediaStartSeconds ?? section.startSeconds)) <= 0.00001
+    && finite(result.timelineOffsetSeconds) && result.timelineOffsetSeconds >= 0
+    && result.timelineOffsetSeconds <= context.durationSeconds
+    && Math.abs(result.timelineOffsetSeconds - (section.timelineOffsetSeconds ?? 0)) <= 0.00001
+    && result.mediaStartSeconds + result.timelineOffsetSeconds <= section.endSeconds
+    && Math.abs(result.mediaStartSeconds + result.timelineOffsetSeconds - section.startSeconds) <= 0.25
     && result.contentType === mime
     && (!section.initHash || result.initHash === section.initHash)
     && result.bytes?.byteLength === section.bytes
@@ -436,9 +450,15 @@ function boundedWindowResponse(result, section, context, mime) {
 
 function awaitMseEvent(source, success, signal, timeoutMs, begin = () => {}) {
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let settled = false, submitted = false;
+    const updatesBuffer = success === 'updateend';
+    // Do not join an existing native update or consume its queued events.
+    if (updatesBuffer && source.updating) {
+      reject(Error('MSE window already updating'));
+      return;
+    }
     const done = error => {
-      if (settled) return;
+      if (settled) return false;
       settled = true;
       clearTimeout(timer);
       source.removeEventListener(success, ok);
@@ -447,18 +467,22 @@ function awaitMseEvent(source, success, signal, timeoutMs, begin = () => {}) {
       signal.removeEventListener('abort', aborted);
       if (error) reject(error);
       else resolve();
+      return true;
     };
-    const ok = () => done();
-    const bad = () => done(Error('MSE window unavailable'));
-    const aborted = () => {
-      // Cancel only the SourceBuffer update owned by this operation. Its
-      // late updateend must not settle a subsequent append.
-      done(Error('MSE window unavailable'));
-      if (success === 'updateend' && source.updating
+    const ok = () => {
+      if (!submitted || (updatesBuffer && source.updating)) bad();
+      else done();
+    };
+    const bad = () => {
+      // Retire listeners before aborting our update. Native abort can queue
+      // another updateend; an uncertain buffer must not accept a successor.
+      if (done(Error('MSE window unavailable')) && submitted
+        && updatesBuffer && source.updating
         && typeof source.abort === 'function') {
         try { source.abort(); } catch {}
       }
     };
+    const aborted = bad;
     const timer = setTimeout(bad, timeoutMs);
     source.addEventListener(success, ok);
     source.addEventListener('error', bad);
@@ -466,7 +490,7 @@ function awaitMseEvent(source, success, signal, timeoutMs, begin = () => {}) {
     signal.addEventListener('abort', aborted, { once: true });
     if (signal.aborted) aborted();
     else {
-      try { begin(); }
+      try { submitted = true; begin(); }
       catch { bad(); }
     }
   });
@@ -515,11 +539,7 @@ export function createStandaloneProgressiveMseLoader({
       return { ready: false };
     // Backend-authenticated parsed window: no URL/filename used as a decoder
     // selector. Only append its validated and bounded byte payload.
-    const offset = segment.startSeconds - result.mediaStartSeconds;
-    // The first decoded H.264 frame may follow an earlier AAC packet. A small
-    // negative timestampOffset is valid MSE timing, not an unsafe clock.
-    if (!Number.isFinite(offset) || Math.abs(offset) > MAX_DURATION_SECONDS)
-      return { ready: false };
+    const offset = result.timelineOffsetSeconds;
     let mediaSource = null, objectUrl = null, disposed = false;
     const dispose = () => {
       if (disposed) return;
@@ -588,7 +608,7 @@ export function createStandaloneProgressiveMseLoader({
   };
   load.appendNext = async ({segment,context,signal,isCurrent}={}) => {
     const win=currentWindow;
-    if (closed || continuing || !win || signal?.aborted
+    if (closed || continuing || !win || win.continuationUnsafe || signal?.aborted
       || typeof isCurrent !== 'function' || !isCurrent()
       || !validContext(context) || !segment || !SECTION_ID.test(segment.id)
       || segment.id === win.id || !finite(segment.startSeconds)
@@ -612,8 +632,12 @@ export function createStandaloneProgressiveMseLoader({
       if (closed || signal?.aborted || !isCurrent()
         || currentWindow !== win || video.src !== win.objectUrl
         || !boundedWindowResponse(response,segment,context,win.mime)) return false;
-      const offset=segment.startSeconds-response.mediaStartSeconds;
-      if (!Number.isFinite(offset) || Math.abs(offset)>MAX_DURATION_SECONDS) return false;
+      // Once this exact buffer is mutated, only a completed append with
+      // verified coverage can permit another continuation. A timeout, abort
+      // or partial update may leave native events or coded frames queued.
+      // Keep the old verified end for normal boundary recovery.
+      win.continuationUnsafe = true;
+      const offset=response.timelineOffsetSeconds;
       win.buffer.timestampOffset=offset;
       await awaitMseEvent(win.buffer,'updateend',signal,timeoutMs,
         ()=>win.buffer.appendBuffer(response.bytes));
@@ -632,6 +656,7 @@ export function createStandaloneProgressiveMseLoader({
       // Removing behind the decoder is safe; a failed optional trim must not
       // undo a genuinely appended and verified next GOP.
       const played = Number(video.currentTime);
+      let trimFailed = false;
       if (Number.isFinite(played) && played > 45
         && typeof win.buffer.remove === 'function') {
         const trimBefore = played - 30;
@@ -641,13 +666,14 @@ export function createStandaloneProgressiveMseLoader({
           try {
             await awaitMseEvent(win.buffer,'updateend',signal,timeoutMs,
               () => win.buffer.remove(0,trimBefore));
-          } catch { /* browser may temporarily retain an older decoder frame */ }
+          } catch { trimFailed = true; }
         }
       }
       if (closed || signal?.aborted || !isCurrent() || currentWindow !== win
         || video.src !== win.objectUrl) return false;
       win.endSeconds=segment.endSeconds;
       win.id=segment.id;
+      win.continuationUnsafe=trimFailed;
       return true;
     }catch{return false;}
     finally{continuing=false;}
@@ -668,6 +694,6 @@ function verifiedStandaloneParams(segment, targetSeconds) {
     && finite(segment.startSeconds) && finite(segment.endSeconds)
     && boundedInt(segment.bytes, MAX_SECTION_BYTES)
     && segment.bytes >= 1024
-    && finite(targetSeconds) && targetSeconds >= segment.startSeconds
+    && finite(targetSeconds) && targetSeconds >= firstPlayableSeconds(segment)
     && targetSeconds + SEEK_AHEAD_SECONDS <= segment.endSeconds;
 }

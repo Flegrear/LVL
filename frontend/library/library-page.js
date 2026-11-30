@@ -19,7 +19,11 @@ import { $, $$ } from "../app/dom.js";
 import { viewActive } from "../app/navigation.js";
 import { closePopupMenu, contextMenuPosition, isNativeTextMenuTarget, openMenuState, openPopupMenu } from "../ui/popup-menu.js";
 import { explicitUnwatchCompletionArmed } from "../player/audio-sync.js";
-import { playLibraryEpisode } from "../player/torrent-playback.js";
+import {
+  observePlaybackMetadataSession, playLibraryEpisode, resolveTorrentMagnet,
+  retirePlaybackMetadataReservation, sortedVideoFiles,
+} from "../player/torrent-playback.js";
+import { playbackSessionReservationOwner, torrentResourceKey } from "../player/playback-intent.js";
 import { watchTrackingStatus } from "../watch/watch-page.js";
 import {
   explicitlyUnwatchedChapter, manuallyWatchedChapter, resolveChapterManualIntent, pendingAniListUnwatches,
@@ -226,6 +230,172 @@ export const LIBRARY_VIEW_KEY = "blackline-library-view";
 
 export function saveLibraryView() {
   localStorage.setItem(LIBRARY_VIEW_KEY, JSON.stringify({ filter: libraryView.filter, sort: libraryView.sort, status: libraryView.status }));
+}
+
+function syncLibraryStatusTrigger() {
+  const trigger = $("#library-status-trigger");
+  if (!trigger) return;
+  const selected = $("#library-status-filter [data-library-status][aria-pressed='true']")
+    || $("#library-status-filter [data-library-status='any']");
+  const label = selected?.querySelector("span:not([data-library-status-count])")?.textContent || t("All statuses");
+  const count = selected?.querySelector("[data-library-status-count]")?.textContent || "";
+  const text = $("#library-status-trigger-label");
+  const total = $("#library-status-trigger-count");
+  if (text) text.textContent = label;
+  if (total) total.textContent = count;
+  trigger.setAttribute("aria-label", count ? `${label}: ${count}` : label);
+}
+
+// Android Library search treats a pasted magnet as an ephemeral, read-only
+// metadata inspection. Unlike the existing magnet dialog, this never calls
+// upsertLibrarySession or creates a Library entry. Every acquired session is
+// retired by its exact private lease on completion or cancellation.
+export function mountAndroidLibraryMagnetSearch() {
+  const page = $("#view-library");
+  const field = $("#library-search");
+  const holder = $("#library-magnet-preview");
+  const feedback = $("#library-magnet-feedback");
+  const files = $("#library-magnet-files");
+  if (!page || !field || !holder || !feedback || !files) return { input: () => false, dispose() {} };
+  let pending = null;
+  let delay = 0;
+  let generation = 0;
+  const visible = () => viewActive("library") && page.isConnected;
+  const message = (value, error = false) => {
+    feedback.textContent = value;
+    feedback.setAttribute("role", error ? "alert" : "status");
+    feedback.classList.toggle("is-error", error);
+  };
+  const retire = (record) => {
+    if (!record || record.retired) return;
+    record.retired = true;
+    retirePlaybackMetadataReservation(record.reservation, {
+      session: record.session, releaseIfUnused: true, magnet: record.magnet,
+    });
+  };
+  const cancel = ({ leaving = false } = {}) => {
+    ++generation;
+    clearTimeout(delay);
+    delay = 0;
+    const old = pending;
+    pending = null;
+    old?.controller.abort("Library search changed");
+    // A POST that has not returned may still mint its exact acquisition lease.
+    // Its resolver's own finally must retire the reservation after observing it.
+    if (old?.settled) retire(old);
+    if (leaving) field.value = "";
+    holder.hidden = true;
+    files.replaceChildren();
+    message("");
+  };
+  // An entry's display ID or title is never proof that its current magnet
+  // still owns this torrent. Require the saved canonical resource hash.
+  const savedForHash = (hash) => state.library.find((entry) => entry?.libraryHidden !== true
+    && hash && torrentResourceKey(String(entry.magnet || "")) === hash);
+  const showFiles = (items, savedEntry = null) => {
+    files.innerHTML = items.map((file) => {
+      const filename = String(file.name || "Video");
+      const index = Number(file.index);
+      const playable = Boolean(savedEntry?.magnet && (savedEntry.episodes || []).some(
+        (episode) => Number(episode.fileIndex) === index));
+      return '<div class="lib-magnet-file"><div><strong title="' + escapeHtml(filename) + '">'
+        + escapeHtml(filename) + '</strong>' + metaMarkup([formatBytes(file.length),
+          file.needsTranscode ? "Converted during playback" : "Video"]) + '</div>'
+        + (playable ? '<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm"'
+          + ' data-library-magnet-play="' + escapeHtml(String(index)) + '">Play</button>' : "")
+        + '</div>';
+    }).join("");
+    holder.dataset.savedLibraryId = savedEntry?.id || "";
+  };
+  const inspect = async (magnet, hash, ticket) => {
+    if (!visible() || ticket !== generation || torrentResourceKey(field.value.trim()) !== hash) return;
+    const controller = new AbortController();
+    const reservation = playbackSessionReservationOwner.begin(null, magnet);
+    const record = { controller, reservation, magnet, session: null, retired: false, settled: false };
+    pending = record;
+    message("Reading video file metadata…");
+    try {
+      const session = await resolveTorrentMagnet(magnet, (current, seconds) => {
+        if (pending === record && visible() && ticket === generation)
+          message(`${current.state === "resolving-slow" ? "Still reading metadata" : "Reading metadata"}… ${seconds}s`);
+      }, { signal: controller.signal, timeoutMs: 30_000, releaseOnFailure: false,
+        onSession: (received) => {
+          record.session = received;
+          observePlaybackMetadataSession(reservation, received);
+        } });
+      record.session = session;
+      if (pending !== record || ticket !== generation || !visible() || controller.signal.aborted) return;
+      if (!session.infoHash || String(session.infoHash).toLowerCase() !== hash)
+        throw new Error("The returned torrent does not match the pasted hash.");
+      const videos = sortedVideoFiles(Array.isArray(session.files) ? session.files : [])
+        .filter((file) => Number.isSafeInteger(Number(file.index)) && Number(file.index) >= 0);
+      if (!videos.length) {
+        message("No playable video files were found in this torrent.", true);
+        return;
+      }
+      const saved = savedForHash(hash);
+      message(saved ? `${saved.displayTitle || saved.title || "Saved title"} · ${videos.length} video files in Library`
+        : `${videos.length} video files found. This is a read-only preview; playback requires a saved Library source.`);
+      showFiles(videos, saved);
+    } catch (error) {
+      if (pending === record && ticket === generation && visible() && !controller.signal.aborted)
+        message("Could not inspect this magnet. Try another valid video magnet.", true);
+    } finally {
+      record.settled = true;
+      // A rendered file list is a detached metadata snapshot, not a session
+      // consumer. Release its exact acquisition immediately even if the user
+      // leaves the search open; playback always claims a fresh owner.
+      retire(record);
+    }
+  };
+  const input = (raw) => {
+    const value = String(raw || "").trim();
+    cancel();
+    if (!/^magnet:/i.test(value)) return false;
+    holder.hidden = false;
+    delete holder.dataset.savedLibraryId;
+    const hash = torrentResourceKey(value);
+    if (!hash) { message("Invalid or unsupported magnet link. Paste a valid BitTorrent video magnet.", true); return true; }
+    const saved = savedForHash(hash);
+    if (saved) {
+      const episodes = (saved.episodes || []).filter((episode) =>
+        Number.isSafeInteger(Number(episode.fileIndex)) && Number(episode.fileIndex) >= 0);
+      if (episodes.length) {
+        showFiles(episodes.map((episode) => ({ index: episode.fileIndex, name: episode.name,
+          length: episode.length, needsTranscode: episode.needsTranscode })), saved);
+        message(`${saved.displayTitle || saved.title || "Saved title"} · already in Library`);
+        return true;
+      }
+    }
+    const ticket = generation;
+    message("Checking video metadata…");
+    delay = window.setTimeout(() => void inspect(value, hash, ticket), 250);
+    return true;
+  };
+  holder.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-library-magnet-play]");
+    if (!button || !holder.contains(button) || !visible()) return;
+    const index = Number(button.dataset.libraryMagnetPlay);
+    const entry = state.library.find((item) => item.id === holder.dataset.savedLibraryId
+      && item.libraryHidden !== true);
+    if (!entry?.magnet || torrentResourceKey(entry.magnet) !== torrentResourceKey(field.value.trim())
+      || !entry.episodes?.some((episode) => Number(episode.fileIndex) === index)
+      || !Number.isSafeInteger(index) || index < 0) return;
+    // The existing Library player owns the new playback intent and its own
+    // metadata reservation synchronously. Only then retire our preview lease.
+    const playing = playLibraryEpisode(entry.id, index);
+    cancel({ leaving: true });
+    void Promise.resolve(playing).catch(() => toast("Could not play this saved video."));
+  });
+  const observer = new MutationObserver(() => {
+    if (!visible() && (pending || !holder.hidden)) cancel({ leaving: true });
+  });
+  observer.observe(page, { attributes: true, attributeFilter: ["class"] });
+  window.addEventListener("pagehide", () => cancel({ leaving: true }));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancel({ leaving: true });
+  });
+  return { input, dispose() { cancel({ leaving: true }); observer.disconnect(); } };
 }
 
 // The last episode watched in a series: { entry, episode, progress } or null.
@@ -556,6 +726,9 @@ function libraryMoreButton(series) {
   return iconButtonMarkup({ icon: "more", label: `More for ${series.title}`, variant: "glass", size: "sm", attrs: { "data-ui-action": "menu", "aria-haspopup": "menu", "aria-expanded": "false" } });
 }
 
+// Reuse the mounted Continue watching shelf on unchanged Library visits.
+// Keeping its nodes also preserves decoded covers, focused actions and scroll.
+let lastLibraryContinueMount = null;
 function renderLibraryContinue(all) {
   const section = $("#library-continue");
   if (!section) return;
@@ -572,10 +745,11 @@ function renderLibraryContinue(all) {
     .slice(0, 16);
   section.hidden = !items.length;
   if (!items.length) {
-    section.innerHTML = "";
+    lastLibraryContinueMount = null;
+    if (section.firstChild) section.innerHTML = "";
     return;
   }
-  section.innerHTML = shelfMarkup({
+  const markup = shelfMarkup({
     id: "library-continue-shelf",
     title: "Continue watching",
     cards: items.map(({ series, point, replay }) => {
@@ -589,6 +763,10 @@ function renderLibraryContinue(all) {
       }, { primaryAction: "resume", bodyAction: "library", actions: false });
     }),
   });
+  const signature = markupSignature(markup);
+  if (mountedMarkupMatches(lastLibraryContinueMount, section, signature)) return;
+  section.innerHTML = markup;
+  lastLibraryContinueMount = captureMountedMarkup(section, signature);
   bindShelves(section);
   refreshImages(section);
 }
@@ -877,18 +1055,21 @@ export function renderLibrary() {
   const libraryPage = $("#view-library");
   const featureOptions = { query: libraryView.query, sort: libraryView.sort, status: libraryView.status };
   featureOptions.sort = selectedSort;
-  const paintStatusCounts = (counts, labels = {}) => $$("#library-status-filter [data-library-status]").forEach((button) => {
-    const key = button.dataset.libraryStatus;
-    button.setAttribute("aria-pressed", String(key === libraryView.status));
-    const count = button.querySelector("[data-library-status-count]");
-    if (count) count.textContent = counts[key] ? String(counts[key]) : "";
-    // A feature filter (Manga…) names the lists its own way: Reading, Rereading.
-    const name = button.querySelector("span:not([data-library-status-count])");
-    if (!name || name === count) return;
-    if (button.dataset.coreLabel === undefined) button.dataset.coreLabel = name.textContent;
-    const text = labels[key] ? t(labels[key]) : button.dataset.coreLabel;
-    if (name.textContent !== text) name.textContent = text;
-  });
+  const paintStatusCounts = (counts, labels = {}) => {
+    $$("#library-status-filter [data-library-status]").forEach((button) => {
+      const key = button.dataset.libraryStatus;
+      button.setAttribute("aria-pressed", String(key === libraryView.status));
+      const count = button.querySelector("[data-library-status-count]");
+      if (count) count.textContent = counts[key] ? String(counts[key]) : "";
+      // A feature filter (Manga…) names the lists its own way: Reading, Rereading.
+      const name = button.querySelector("span:not([data-library-status-count])");
+      if (!name || name === count) return;
+      if (button.dataset.coreLabel === undefined) button.dataset.coreLabel = name.textContent;
+      const text = labels[key] ? t(labels[key]) : button.dataset.coreLabel;
+      if (name.textContent !== text) name.textContent = text;
+    });
+    syncLibraryStatusTrigger();
+  };
   if (typeof clientFeatures !== "undefined" && clientFeatures.showLibraryFilter(libraryView.filter, list, featureOptions)) {
     lastLibraryMount = null;
     lastLibraryGrouped = null;

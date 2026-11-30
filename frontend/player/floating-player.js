@@ -15,6 +15,7 @@ import {
 import { closePlayerPopovers } from "./player-menus.js";
 import { createOverlayEscapeCoordinator } from "./overlay-escape.js";
 import { seekTo } from "./subtitle-display.js";
+import { sourceVideoQuality } from "./video-quality-intent.js";
 import { playbackLoadRequestId, playLibraryEpisode } from "./torrent-playback.js";
 import { recordWatchProgress } from "../watch/watched-status.js";
 
@@ -162,20 +163,59 @@ function phoneSizedSiteFloat() {
     && Math.min(window.innerWidth, window.innerHeight) <= 600;
 }
 
+// The Android floating button requests *system* PiP, whose size Android owns.
+// This applies only if the separate in-app/site-float fallback is displayed.
+function androidPhoneSiteFloat() {
+  return Boolean(globalThis.LvlAndroid) && phoneSizedSiteFloat() && window.innerWidth <= 680;
+}
+
+function androidPortraitSiteFloat() {
+  return androidPhoneSiteFloat() && window.innerWidth <= window.innerHeight;
+}
+
+function siteFloatVerticalLimits() {
+  if (!androidPhoneSiteFloat()) return { top: 8, bottom: window.innerHeight - 8 };
+  // Several routes have their own topbar. Ignore hidden/offscreen ones rather
+  // than reserving space for the first, possibly inactive, Watch/Home header.
+  let headerBottom = 0;
+  for (const bar of document.querySelectorAll(".app-topbar")) {
+    const rect = bar.getBoundingClientRect();
+    if (rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight)
+      headerBottom = Math.max(headerBottom, rect.bottom);
+  }
+  const nav = document.querySelector(".app-sidebar");
+  const navigation = nav?.getBoundingClientRect();
+  const safeBottom = nav ? Number.parseFloat(window.getComputedStyle(nav).paddingBottom) || 0 : 0;
+  const top = Math.max(8, headerBottom + 8);
+  const bottom = navigation?.height > 0 && navigation.top >= top && navigation.top < window.innerHeight
+    ? navigation.top - 8 : window.innerHeight - safeBottom - 8;
+  return { top, bottom: Math.max(top, bottom) };
+}
+
 function siteFloatDefaultWidth() {
   if (!phoneSizedSiteFloat()) return 380;
+  if (androidPortraitSiteFloat()) {
+    // The old 46vw initial frame is hard to control on a portrait phone.
+    // Grow only the first in-app frame; user dragging/resizing retains priority.
+    return Math.round(Math.min(300, window.innerWidth * 0.68));
+  }
   return Math.round(Math.min(300, window.innerWidth * 0.46, window.innerHeight * 0.4 * 16 / 9));
 }
 
 function clampSiteFloatBounds(bounds) {
-  const maxWidth = Math.max(180, Math.min(window.innerWidth - 16, (window.innerHeight - 16) * 16 / 9));
+  const vertical = siteFloatVerticalLimits();
+  const availableHeight = Math.max(90, vertical.bottom - vertical.top);
+  const maxWidth = Math.max(180, Math.min(window.innerWidth - 16,
+    (window.innerHeight - 16) * 16 / 9,
+    androidPhoneSiteFloat() ? availableHeight * 16 / 9 : Infinity));
   const minimum = phoneSizedSiteFloat() ? 160 : 260;
   const width = Math.min(maxWidth, Math.max(Math.min(minimum, maxWidth), Number(bounds?.width) || siteFloatDefaultWidth()));
   const height = width * 9 / 16;
   return {
     width,
     x: Math.min(Math.max(8, Number(bounds?.x) || 8), Math.max(8, window.innerWidth - width - 8)),
-    y: Math.min(Math.max(8, Number(bounds?.y) || 8), Math.max(8, window.innerHeight - height - 8)),
+    y: Math.min(Math.max(vertical.top, Number(bounds?.y) || vertical.top),
+      Math.max(vertical.top, vertical.bottom - height)),
   };
 }
 
@@ -184,10 +224,12 @@ function positionSiteFloating() {
   if (!watch) return;
   if (!floatingSiteBounds) {
     const width = Math.min(siteFloatDefaultWidth(), Math.max(180, window.innerWidth - 16));
+    const vertical = siteFloatVerticalLimits();
     floatingSiteBounds = {
       width,
       x: Math.max(8, window.innerWidth - width - 16),
-      y: Math.max(8, window.innerHeight - width * 9 / 16 - 16),
+      y: androidPhoneSiteFloat() ? Math.max(vertical.top, vertical.bottom - width * 9 / 16)
+        : Math.max(8, window.innerHeight - width * 9 / 16 - 16),
     };
   }
   floatingSiteBounds = clampSiteFloatBounds(floatingSiteBounds);
@@ -198,6 +240,7 @@ function positionSiteFloating() {
 
 function showSiteFloating(show) {
   const watch = $("#view-watch");
+  document.documentElement.classList.toggle("android-site-floating", Boolean(show) && Boolean(globalThis.LvlAndroid));
   watch?.classList.toggle("is-floating", Boolean(show));
   frame.style.cursor = show ? "grab" : "";
   if (show) positionSiteFloating();
@@ -254,7 +297,9 @@ export function clearManualFloating() {
 
 function popupPlayableSource() {
   const source = state.currentSource;
-  return source?.kind === "torrent" && /^[0-9a-f]{40}$/.test(String(source.libraryId || ""))
+  // The separate native popup starts a fresh app without an intent token.
+  // Explicit modes stay in the existing document or browser PiP instead.
+  return sourceVideoQuality(source) === "auto" && source?.kind === "torrent" && /^[0-9a-f]{40}$/.test(String(source.libraryId || ""))
     && Number.isInteger(Number(source.fileIndex)) && Number(source.fileIndex) >= 0;
 }
 
@@ -296,6 +341,8 @@ async function closeExactPopup(id) {
 }
 
 async function openPopupPlayer() {
+  // Native popup wire format has no captured explicit-quality owner.
+  if (!popupPlayableSource()) return null;
   const source = state.currentSource;
   const sourceLoadId = playbackLoadRequestId;
   const serial = ++popupOperationSerial;
@@ -499,7 +546,8 @@ export async function startPopupPlayback() {
   updateFloatingControls();
   video.volume = playback.volume;
   setPlayerMutePreference(playback.muted);
-  const started = await playLibraryEpisode(playback.libraryId, playback.fileIndex, { resumeAtSeconds: playback.positionSeconds });
+  // Only Auto is admitted to the separate native handoff.
+  const started = await playLibraryEpisode(playback.libraryId, playback.fileIndex, { resumeAtSeconds: playback.positionSeconds, qualityIntent: "auto" });
   if (!started) {
     finishPopupWindow("close");
     return;
@@ -578,7 +626,9 @@ async function openDesktopFloating() {
   } catch (error) {
     console.warn("Floating desktop player unavailable:", error);
     if (floatMayDisplay()) showSiteFloating(true);
-    toast("Desktop popup unavailable; showing the player inside LVL instead.", { tone: "error" });
+    toast(sourceVideoQuality(state.currentSource) !== "auto"
+      ? "Separate desktop playback cannot preserve the selected video quality yet. Keeping the current player inside LVL."
+      : "Desktop popup unavailable; showing the player inside LVL instead.", { tone: "error" });
     return false;
   } finally {
     floatingDesktopPending = false;

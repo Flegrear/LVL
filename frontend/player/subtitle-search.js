@@ -1,5 +1,6 @@
 // Finding subtitles: languages, web search, files and imports.
 import { parseSubtitle } from "../../shared/subtitles/subtitle-text.js";
+import { verifiedSubtitleStreamReference } from "../../shared/subtitles/subtitle-identity.js";
 import { escapeHtml } from "../ui/ui.js";
 import { normalizeLearningLocale } from "../../shared/settings/language-settings.js";
 import { empty, renderSubtitleWorkspace, state, uiLanguage } from "../../app.js";
@@ -104,7 +105,15 @@ export function addSubtitleText(text, label, language = "", options = {}) {
   const source = state.currentSource ? structuredClone(state.currentSource) : null;
   const sourceTag = source?.sourceTag || label;
   const fingerprint = subtitleFingerprint(cues);
-  const duplicate = cues.length && currentSourceTracks().find((track) => {
+  const embedded = options.origin === "embedded";
+  const streamIndex = options.embeddedStreamIndex;
+  if (embedded && (source?.kind !== "torrent" || !Number.isSafeInteger(streamIndex) || streamIndex < 0))
+    throw new Error("Embedded subtitle stream identity is missing");
+  // A fingerprint samples content; even identical complete windows can belong
+  // to different container streams. Only external imports share this dedup
+  // domain. Embedded windows are stitched by the exact file/stream owner.
+  const duplicate = !embedded && cues.length && currentSourceTracks().find((track) => {
+    if (track.origin === "embedded") return false;
     if (String(track.language || "").toUpperCase() !== languageGuess) return false;
     return (track.fingerprint || subtitleFingerprint(track.cues)) === fingerprint;
   });
@@ -123,6 +132,8 @@ export function addSubtitleText(text, label, language = "", options = {}) {
     source,
     sourceTag,
     origin: String(options.origin || "external"),
+    ...(embedded ? { embeddedStreamIndex: streamIndex,
+      verifiedStreamReference: verifiedSubtitleStreamReference(source, streamIndex) } : {}),
     exactMedia: Boolean(options.exactMedia),
     provider: String(options.provider || ""),
     release: String(options.release || ""),

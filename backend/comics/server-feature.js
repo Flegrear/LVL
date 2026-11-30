@@ -1,7 +1,7 @@
 // Comics section, server side. Registered in
 // backend/features/registry.js; routes are local-only and run after core.
 import { createComicsStore, COMIC_STATUSES } from "./comics-store.js";
-import { DETAILS_QUERY, SEARCH_QUERY, browseQuery, browseVariables, homeQuery, normalizeComic, normalizeDetails, normalizeHome, searchQuery } from "./anilist-manga.js";
+import { DETAILS_QUERY, SEARCH_QUERY, browseQuery, browseVariables, catalogRetryTerms, exactCatalogTitle, homeQuery, normalizeComic, normalizeDetails, normalizeHome, searchQuery } from "./anilist-manga.js";
 import { createMangaDexClient } from "./mangadex.js";
 import { createCatalogArtworkResolver } from "./artwork.js";
 import { compareUnitNumbers } from "../../shared/reading/units.js";
@@ -14,7 +14,7 @@ import { createSourcesStore } from "./sources-store.js";
 import { createComicDownloads } from "./torrent-downloads.js";
 import { createImageCache, createMangaDexReader } from "./remote-reading.js";
 import { describeRemoteChapter, handleSourceRoutes } from "./sources-routes.js";
-import { createTracking, importEntries, newChapters } from "./tracking.js";
+import { chapterTimeline, createTracking, importEntries, newChapters, releasedAtMillis } from "./tracking.js";
 import { fetchWikipediaList, mergeIndex, plausibleList } from "./chapter-index.js";
 import { availability, chapterCandidates, createLinkedSources } from "./linked-sources.js";
 import { createRepositoryCache, fetchRepository, filterExtensions } from "./extension-index.js";
@@ -23,12 +23,13 @@ import { checkHost, createRemoteFetch, isBotCheck } from "./remote-fetch.js";
 import { createSourceBrowser, withBrowserFallback } from "./source-browser.js";
 import { createAppBrowser } from "./app-browser.js";
 import { createExtRunner } from "./ext-runner.js";
-import { readSignedImage, signedImage } from "./ext-routes.js";
+import { extChapterList, readSignedImage, signedImage, verifiedLinkedSourceInfo } from "./ext-routes.js";
 import { LEGACY_ENGINE_PATHS } from "./runner-engine.js";
 import { createVideoComics, handleVideoRoutes, NOT_IN_LIBRARY } from "./video-comics.js";
 import { createMihonImport } from "./mihon-import.js";
 import { createChapterMarks } from "./chapter-marks.js";
 import nodePath from "node:path";
+import crypto from "node:crypto";
 
 const HOUR = 60 * 60 * 1000;
 const ARTWORK_DEADLINE_MS = 17_000; // includes catalog lookup, identity verification and original image
@@ -483,6 +484,78 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
           if (req.method !== "GET") return ctx.methodNotAllowed(res, ["GET"]), true;
           const languages = String(url.searchParams.get("langs") || "en").split(",").filter((code) => /^[a-z]{2}(?:-[a-z0-9]{2,3})?$/.test(code)).slice(0, 4);
           try {
+            // An explicit Android-only variant; the legacy Home shelf below is
+            // deliberately unchanged, including its read/status filter/shape.
+            if (url.searchParams.get("feed") === "timeline") {
+              const pageText = url.searchParams.get("page") || "1";
+              const limitText = url.searchParams.get("limit") || "24";
+              if (!/^[1-9]\d{0,2}$/.test(pageText) || !/^[1-9]\d{0,1}$/.test(limitText)
+                || Number(limitText) > 40 || Number(pageText) > 100)
+                return ctx.json(res, 400, { error: "Invalid timeline page or limit" }), true;
+              const page = Number(pageText), limit = Number(limitText);
+              const entries = libraryEntries();
+              const revisions = entries.slice(0, 120).map((entry) => [entry.id, entry.status,
+                entry.updatedAt || 0, sourceDeps.linked.revision?.(entry.id) || 0]);
+              const digest = crypto.createHash("sha256").update(JSON.stringify({ revisions,
+                showAdult: store.settings().showAdult, languages })).digest("hex").slice(0, 24);
+              const snapshot = await cached(`android-timeline:${digest}`,
+                url.searchParams.get("refresh") === "1" ? 0 : 5 * 60_000, () => chapterTimeline({
+                entries,
+                // No work is started until the Android Updates tab asks for it.
+                // A maximum of three lookups are active at a time; source lists
+                // reuse the existing source-specific hourly cache.
+                loadFor: async (entry) => {
+                  const ownerRevision = sourceDeps.linked.revision?.(entry.id) ?? 0;
+                  const links = sourceDeps.linked.list(entry.id).filter((link) => link.kind === "ext"
+                    && Boolean(ext.favorite(link.sourceId))
+                    && (store.settings().showAdult || !ext.favorite(link.sourceId)?.adult));
+                  let sourceError = null;
+                  if (links.length) {
+                    try {
+                      const link = links[0];
+                      const chapters = await extChapterList(link, sourceDeps, entry.work.title);
+                      // A source that was replaced/unlinked during the request
+                      // cannot publish a stale chapter against its former work.
+                      if (ownerRevision !== sourceDeps.linked.revision?.(entry.id)
+                          || !ext.favorite(link.sourceId)) return { unsupported: true, chapters: [] };
+                      const sorted = chapters.filter((chapter) => chapter?.id && !chapter.externalUrl)
+                        .sort((a, b) => (releasedAtMillis(b.publishedAt) ?? -1) - (releasedAtMillis(a.publishedAt) ?? -1)
+                          || Number(b.chapter ?? -1) - Number(a.chapter ?? -1)
+                          || String(a.id).localeCompare(String(b.id)));
+                      if (sorted.length) return { chapters: sorted.slice(0, 5).map((item) => ({
+                        ...item, source: link.name || "",
+                      })) };
+                    } catch (error) { sourceError = error; }
+                  }
+                  if (!entry.anilistId) {
+                    if (sourceError) throw sourceError;
+                    return { unsupported: true, chapters: [] };
+                  }
+                  const comic = (await details(entry.anilistId)).value;
+                  if (!comic || comic.hidden) return { unsupported: true, chapters: [] };
+                  const indexed = (await units(entry.anilistId, comic)).value;
+                  if (!indexed?.mangadexId) return { unsupported: true, chapters: [] };
+                  const latest = (await cached(`md-latest:${indexed.mangadexId}|${languages.join(",")}`,
+                    6 * HOUR, () => mangadexReader.latest(indexed.mangadexId, languages))).value;
+                  return { chapters: latest.slice(0, 5).map((item) => ({ ...item, source: "MangaDex" })) };
+                },
+              }));
+              const result = snapshot.value;
+              const total = result.items.length;
+              const from = (page - 1) * limit;
+              // Snapshot cache is persisted across server restarts, but signed
+              // source-cover URLs are per-process. Hydrate cards from the live
+              // Library so cached releases never reuse an expired signature.
+              const currentEntries = new Map(entries.map((entry) => [entry.id, entry]));
+              const items = result.items.slice(from, from + limit)
+                .flatMap((row) => currentEntries.has(row.entry.id)
+                  ? [{ ...row, entry: currentEntries.get(row.entry.id) }] : []);
+              return ctx.json(res, 200, { feed: "timeline", items,
+                page, limit, total, snapshotAt: snapshot.fetchedAt,
+                hasMore: from + limit < total, scanned: result.scanned,
+                eligible: result.eligible, incomplete: result.incomplete,
+                failures: result.failures, unsupported: result.unsupported, stale: snapshot.stale }), true;
+            }
             const items = await newChapters({
               entries: store.library(), languages, readSummary: (workId) => marks.summary(workId),
               unitsFor: async (id) => { const comic = (await details(id)).value; return comic.hidden ? null : (await units(id, comic)).value; },
@@ -504,6 +577,87 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
           } catch (error) { fail(res, error); }
           return true;
         }
+        // Match a saved *source-only* comic for presentation. Unlike the
+        // legacy /match route, this never transfers file/reader ownership or
+        // creates a separate AniList Library entry.
+        const sourceMatch = /^\/api\/comics\/work\/(local-[0-9a-f]{12})\/source-match$/.exec(path);
+        if (sourceMatch) {
+          if (req.method !== "PUT") return ctx.methodNotAllowed(res, ["PUT"]), true;
+          const workId = sourceMatch[1];
+          if (!videoComics.eligibleSourceMatch(workId))
+            return ctx.json(res, 404, { error: "A saved source-only comic with an existing source is required" }), true;
+          let body;
+          try { body = await ctx.readJsonBody(req, 2048); }
+          catch { return ctx.json(res, 400, { error: "Invalid JSON body" }), true; }
+          const value = body?.anilistId;
+          if (!body || typeof body !== "object" || Array.isArray(body)
+            || !Object.hasOwn(body, "anilistId")
+            || (value !== null && (typeof value !== "number" || !Number.isSafeInteger(value)
+              || value < 1 || value > 9_999_999_999)))
+            return ctx.json(res, 400, { error: "Choose a valid AniList ID or null" }), true;
+          if (value !== null) {
+            let catalog;
+            try { catalog = (await details(value)).value; }
+            catch (error) { return fail(res, error), true; }
+            if (!catalog || catalog.hidden || catalog.anilistId !== value
+              || (catalog.adult && !showAdult()) || !String(catalog.title || "").trim()
+              || catalog.title === "Untitled")
+              return ctx.json(res, 404, { error: "This AniList manga isn't available" }), true;
+          }
+          // Recheck after awaiting AniList; a scan or unlink may have changed
+          // the owner. The store itself also guards the exact SQLite row.
+          if (!videoComics.eligibleSourceMatch(workId))
+            return ctx.json(res, 409, { error: "This source comic changed; reopen it" }), true;
+          const saved = videoComics.matchSourceTitle(workId, value);
+          return saved ? (ctx.json(res, 200, saved), true)
+            : (ctx.json(res, 409, { error: "This source comic changed; reopen it" }), true);
+        }
+        // Explicit source-title presentation fallback after the user declines
+        // an AniList match. Its request supplies no provider identity or URL:
+        // the only candidates are this saved work's existing exact ext links.
+        const sourceInfoRoute = /^\/api\/comics\/work\/(local-[0-9a-f]{12})\/source-info$/.exec(path);
+        if (sourceInfoRoute) {
+          if (req.method !== "PUT") return ctx.methodNotAllowed(res, ["PUT"]), true;
+          const workId = sourceInfoRoute[1];
+          if (!videoComics.eligibleSourceMatch(workId))
+            return ctx.json(res, 404, { error: "A saved source-only comic and linked source are required" }), true;
+          let body;
+          try { body = await ctx.readJsonBody(req, 1024); }
+          catch { return ctx.json(res, 400, { error: "Invalid source information request" }), true; }
+          if (!body || typeof body !== "object" || Array.isArray(body)
+            || Object.keys(body).length)
+            return ctx.json(res, 400, { error: "Source information takes an empty object" }), true;
+          const revision = sourceDeps.linked.revision?.(workId) ?? 0;
+          const links = sourceDeps.linked.list(workId).filter((link) => link.kind === "ext");
+          let selected = null;
+          // No open-ended provider discovery. The signed repository index
+          // must uniquely verify the already persisted source ID and path.
+          // One invalid link does not disqualify another, separately linked
+          // and verified source (still a strict bounded set of candidates).
+          for (const link of links.slice(0, 8)) {
+            try { selected = await verifiedLinkedSourceInfo(link, sourceDeps); }
+            catch { selected = null; }
+            if (selected) break;
+          }
+          if (!selected)
+            return ctx.json(res, 409, { error: "No currently verified linked source can supply this title's information" }), true;
+          if (!videoComics.eligibleSourceMatch(workId)
+            || (sourceDeps.linked.revision?.(workId) ?? 0) !== revision)
+            return ctx.json(res, 409, { error: "The source link changed; reopen the comic" }), true;
+          // Recheck current signer, exact origin/path and adult policy after
+          // the asynchronous repository read, before any local write.
+          const linked = sourceDeps.linked.list(workId).find((link) => link.kind === "ext"
+            && link.sourceId === selected.sourceId && link.mangaId === selected.mangaPath);
+          let current = null;
+          try { if (linked) current = await verifiedLinkedSourceInfo(linked, sourceDeps); } catch {}
+          if (!current || current.proof !== selected.proof
+            || (sourceDeps.linked.revision?.(workId) ?? 0) !== revision
+            || !videoComics.eligibleSourceMatch(workId))
+            return ctx.json(res, 409, { error: "The verified source changed; retry its information" }), true;
+          const saved = videoComics.saveSourceInfo(workId, current);
+          return saved ? (ctx.json(res, 200, saved), true)
+            : (ctx.json(res, 409, { error: "The saved source comic changed; reopen it" }), true);
+        }
         const localWork = /^\/api\/comics\/work\/(local-[0-9a-f]{12})(\/units)?$/.exec(path);
         if (localWork) {
           if (req.method !== "GET") return ctx.methodNotAllowed(res, ["GET"]), true;
@@ -513,7 +667,82 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
           const files = local.files(row.id).length;
           const sourceOnly = videoComics.isSourceTitle(row.id) && !files;
           const library = sourceOnly ? (row.status === NOT_IN_LIBRARY ? null : sourceTitleEntry(row)) : localTitleEntry(row, files, localCover(row.id));
-          return ctx.json(res, 200, { comic: localComic(row), library }), true;
+          let comic = localComic(row);
+          if (sourceOnly && videoComics.eligibleSourceMatch(row.id)) {
+            const matchedAnilistId = videoComics.matchedAnilistId(row.id);
+            comic = { ...comic, matchedAnilistId };
+            if (matchedAnilistId !== null) {
+              // AniList enriches only presentation. Never replace the local
+              // work ID, source cover/title, reader fields or saved status.
+              // Missing/old metadata must not make this source comic unreadable.
+              let matched = null;
+              try { matched = (await details(matchedAnilistId)).value; } catch {}
+              if (matched && !matched.hidden && matched.anilistId === matchedAnilistId
+                && (!matched.adult || showAdult()) && videoComics.eligibleSourceMatch(row.id)
+                && videoComics.matchedAnilistId(row.id) === matchedAnilistId) {
+                comic = { ...comic, score: matched.score ?? null,
+                  matchedTitle: matched.title || "", aliases: matched.aliases || [],
+                  description: matched.description || "", synopsis: matched.description || "",
+                  staff: matched.staff || [], genres: matched.genres || [],
+                  format: matched.format || comic.format,
+                  type: matched.format || "", catalogFormat: matched.format || "",
+                  year: matched.year ?? null, country: matched.country || "",
+                  popularity: matched.popularity ?? null, catalogStatus: matched.status || "",
+                  volumes: matched.volumes ?? null, chapters: matched.chapters ?? null };
+              }
+              // An explicit unmatch or a new match during the awaited catalog
+              // lookup supersedes this response's original local association.
+              const currentMatch = videoComics.matchedAnilistId(row.id);
+              if (currentMatch !== matchedAnilistId)
+                comic = { ...localComic(local.localTitle(row.id) || row), matchedAnilistId: currentMatch };
+            }
+          }
+          // An explicit source-information choice is local and independent of
+          // AniList matching. Its receipt names the exact still-linked title;
+          // only a current matching signed repository proof may decorate it.
+          // Repository outages never make the original source work unreadable.
+          const sourceReceipt = sourceOnly ? videoComics.sourceInfoReceipt(row.id) : null;
+          if (sourceReceipt) {
+            let verified = null;
+            try { verified = await verifiedLinkedSourceInfo(sourceReceipt.link, sourceDeps); } catch {}
+            const currentReceipt = videoComics.sourceInfoReceipt(row.id);
+            if (currentReceipt?.proof === sourceReceipt.proof
+              && currentReceipt.sourceId === sourceReceipt.sourceId
+              && currentReceipt.mangaPath === sourceReceipt.mangaPath) {
+              // The saved link's title/provider/language were known when the
+              // user explicitly opted in. These local facts survive a source
+              // outage; distinguish them from *current* signer verification.
+              const linked = currentReceipt.link;
+              const linkedTitle = String(linked.title || "").slice(0, 200) || comic.title;
+              const provider = String(linked.name || "").slice(0, 120);
+              const language = String(linked.lang || "").slice(0, 12);
+              comic = { ...comic, sourceInfo: true, sourceInfoVerified: false,
+                sourceInfoSourceId: currentReceipt.sourceId,
+                sourceInfoProvider: provider, sourceInfoLanguage: language,
+                sourceInfoTitle: linkedTitle,
+                sourceInfoDetails: {
+                  sourceId: currentReceipt.sourceId, provider, title: linkedTitle,
+                  language, cover: comic.cover || "",
+                } };
+              if (verified?.proof === sourceReceipt.proof) {
+                comic = { ...comic, sourceInfoVerified: true,
+                  sourceInfoSourceId: verified.sourceId,
+                  sourceInfoProvider: verified.sourceName,
+                  sourceInfoLanguage: verified.language,
+                  sourceInfoTitle: verified.linkedTitle || comic.title,
+                  sourceInfoDetails: {
+                    sourceId: verified.sourceId,
+                    provider: verified.sourceName,
+                    title: verified.linkedTitle || comic.title,
+                    language: verified.language,
+                    cover: comic.cover || "",
+                  } };
+              }
+            }
+          }
+          return ctx.json(res, 200, { comic, library,
+            ...(Object.hasOwn(comic, "matchedAnilistId") ? { matchedAnilistId: comic.matchedAnilistId } : {}),
+            ...(comic.sourceInfo === true ? { sourceInfo: true } : {}) }), true;
         }
         // Comics on a series or movie page: video-comics.js.
         if (await handleVideoRoutes(req, res, url, { ctx, videoComics, workInfo })) return true;
@@ -552,11 +781,42 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
           const page = Math.min(20, Math.max(1, Number.parseInt(url.searchParams.get("page"), 10) || 1));
           if (!q && !genre) return ctx.json(res, 400, { error: "Enter a title or choose a genre" }), true;
           try {
-            const variables = { q: q || undefined, genre: genre || undefined, page, sort: q ? ["SEARCH_MATCH"] : ["POPULARITY_DESC"] };
+            // Omit absent GraphQL search/genre arguments; sending a null or
+            // empty genre can turn a known popular title into zero results.
+            const variables = { ...(q ? { q } : {}), ...(genre ? { genre } : {}),
+              page, sort: q ? ["SEARCH_MATCH"] : ["POPULARITY_DESC"] };
             const adult = showAdult();
-            const result = await cached(`search:${q.toLowerCase()}|${genre}|${page}${adultTag()}`, COMICS_CACHE_MS.search, async () => {
-              const data = await anilist.query(searchQuery({ adult }), variables);
-              return { items: (data?.Page?.media || []).map((media) => normalizeComic(media, { adult })).filter(Boolean), hasNextPage: Boolean(data?.Page?.pageInfo?.hasNextPage) };
+            // Version the key away from the old strict-format/null-genre cache.
+            // A provider-verified empty result gets a short retry horizon.
+            const result = await cached(`search2:${q.toLowerCase()}|${genre}|${page}${adultTag()}`,
+              q && !genre ? 10 * 60_000 : COMICS_CACHE_MS.search, async () => {
+              const data = await anilist.query(searchQuery({ adult, includeSearch: Boolean(q), includeGenre: Boolean(genre) }), variables);
+              if (!Array.isArray(data?.Page?.media))
+                throw new Error("AniList search returned an incomplete result");
+              const items = data.Page.media.map((media) => normalizeComic(media, { adult })).filter(Boolean);
+              const complete = typeof data.Page.pageInfo?.hasNextPage === "boolean";
+              if (items.length || data.Page.media.length || !complete || data.Page.pageInfo.hasNextPage
+                || !q || genre || page !== 1) return {
+                items, hasNextPage: data.Page.pageInfo?.hasNextPage === true,
+                ...(complete && (items.length || !data.Page.media.length) ? {} : { incomplete: true }),
+              };
+              // Only after a genuinely empty restricted result: an exact title
+              // can be catalogued as another MANGA media format (e.g. a novel).
+              // Use the existing AniList client, at most two query terms, and
+              // require an actual title/alias match before showing anything.
+              let incomplete = false;
+              for (const term of catalogRetryTerms(q)) {
+                const broad = await anilist.query(searchQuery({ adult, includeGenre: false, restrictFormats: false }),
+                  { q: term, page: 1, sort: ["SEARCH_MATCH"] });
+                if (!Array.isArray(broad?.Page?.media))
+                  throw new Error("AniList title retry returned an incomplete result");
+                const candidates = broad.Page.media.map((media) => normalizeComic(media, { adult }))
+                  .filter((comic) => comic && exactCatalogTitle(comic, q));
+                if (candidates.length) return { items: candidates, hasNextPage: false, exactTitleFallback: true };
+                if (typeof broad.Page.pageInfo?.hasNextPage !== "boolean" || broad.Page.pageInfo.hasNextPage)
+                  incomplete = true;
+              }
+              return { items: [], hasNextPage: false, ...(incomplete ? { incomplete: true } : {}) };
             });
             rememberCatalog(result.value.items);
             ctx.json(res, 200, { ...result.value, page, stale: result.stale });
