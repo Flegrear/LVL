@@ -17,6 +17,9 @@ export function createBrowserPlaybackTrace(video, { clock = () => performance.no
   let frameRequest = null;
   let frameDeadline = 0;
   let frameChecks = 0;
+  let traceSrc = "";
+  const frameWindows = [];
+  let activeFrameWindow = null;
 
   function record(type, fields = {}) {
     events.push({ elapsedMs: Math.round(clock() - started), type, ...fields });
@@ -30,6 +33,116 @@ export function createBrowserPlaybackTrace(video, { clock = () => performance.no
       droppedFrames: Number.isFinite(q?.droppedVideoFrames) ? q.droppedVideoFrames : null,
     };
   };
+  const sourceRoute = () => {
+    const src = String(video.currentSrc || video.src || "");
+    return !src ? "unassigned" : src.startsWith("blob:") ? "mse" : "native";
+  };
+  const frozenBackdrop = () => {
+    if (typeof document === "undefined") return null;
+    const canvas = document.getElementById("video-seek-freeze");
+    return canvas ? !canvas.hidden : null;
+  };
+  const bufferedAhead = () => {
+    try {
+      const at = Number(video.currentTime);
+      for (let i = 0; Number.isFinite(at) && i < video.buffered.length; i += 1) {
+        if (at >= video.buffered.start(i) && at <= video.buffered.end(i))
+          return Math.max(0, video.buffered.end(i) - at);
+      }
+    } catch {}
+    return null;
+  };
+  const frameDelta = (before, after) => Number.isFinite(before) && Number.isFinite(after) && after >= before
+    ? after - before : null;
+  function finishFrameWindow(windowSample, reason) {
+    if (activeFrameWindow !== windowSample) return;
+    activeFrameWindow = null;
+    clearTimeout(windowSample.timer);
+    if (windowSample.frameRequest !== null) video.cancelVideoFrameCallback?.(windowSample.frameRequest);
+    const endQuality = quality();
+    const decoded = frameDelta(windowSample.quality.decodedFrames, endQuality.decodedFrames);
+    const dropped = frameDelta(windowSample.quality.droppedFrames, endQuality.droppedFrames);
+    const elapsedMs = Math.max(0, Math.round(clock() - windowSample.at));
+    const sameSource = generation === windowSample.generation
+      && (video.currentSrc || video.src || "") === windowSample.src;
+    const endBackdrop = frozenBackdrop();
+    const valid = sameSource && reason === "completed" && windowSample.readyAtStart
+      && endBackdrop !== true && elapsedMs >= 5_000
+      && decoded !== null && dropped !== null && dropped <= decoded;
+    const result = {
+      elapsedMs, reason: !sameSource ? "source-changed"
+        : reason !== "completed" ? reason
+        : !windowSample.readyAtStart ? "not-ready-at-start"
+        : endBackdrop === true ? "freeze-backdrop-still-visible" : reason,
+      valid,
+      generation: windowSample.generation, mode: windowSample.mode, route: windowSample.route,
+      width: windowSample.width, height: windowSample.height,
+      startSeconds: windowSample.startSeconds, endSeconds: Number(video.currentTime) || 0,
+      decodedFrameDelta: decoded, droppedFrameDelta: dropped,
+      droppedRatio: decoded > 0 && dropped !== null ? dropped / decoded : null,
+      presentedFrameDelta: frameDelta(windowSample.firstPresented, windowSample.lastPresented),
+      observedFrameCallbacks: windowSample.frames,
+      firstPresentedMediaSeconds: windowSample.firstMediaTime,
+      lastPresentedMediaSeconds: windowSample.lastMediaTime,
+      bufferedAheadStartSeconds: windowSample.bufferedAhead,
+      bufferedAheadEndSeconds: bufferedAhead(),
+      freezeBackdropAtStart: windowSample.freezeBackdrop,
+      freezeBackdropAtEnd: endBackdrop,
+      readyStateEnd: video.readyState, mediaErrorCode: video.error?.code ?? null,
+    };
+    frameWindows.push(result);
+    if (frameWindows.length > 8) frameWindows.shift();
+    record("frame-window", result);
+    windowSample.resolve(result);
+  }
+  function observeWindowFrame(windowSample) {
+    if (activeFrameWindow !== windowSample || windowSample.frames >= 600
+      || typeof video.requestVideoFrameCallback !== "function") return;
+    windowSample.frameRequest = video.requestVideoFrameCallback((_at, metadata) => {
+      windowSample.frameRequest = null;
+      if (activeFrameWindow !== windowSample || generation !== windowSample.generation) return;
+      windowSample.frames++;
+      const mediaTime = metadata?.mediaTime == null ? NaN : Number(metadata.mediaTime);
+      const presented = metadata?.presentedFrames == null ? NaN : Number(metadata.presentedFrames);
+      if (Number.isFinite(mediaTime)) {
+        if (windowSample.firstMediaTime === null) windowSample.firstMediaTime = mediaTime;
+        windowSample.lastMediaTime = mediaTime;
+      }
+      if (Number.isFinite(presented)) {
+        if (windowSample.firstPresented === null) windowSample.firstPresented = presented;
+        windowSample.lastPresented = presented;
+      }
+      observeWindowFrame(windowSample);
+    });
+  }
+  // On-demand only: the ordinary player never runs a persistent per-frame
+  // diagnostic loop. Sample the SAME installed decoder for 5-10 seconds;
+  // cancellation on seek/source replacement prevents mixed-generation FPS.
+  function sampleFrameWindow(durationMs = 7500) {
+    if (activeFrameWindow) finishFrameWindow(activeFrameWindow, "superseded");
+    const requested = Number(durationMs);
+    const duration = Math.max(5000, Math.min(10000, Number.isFinite(requested) ? requested : 7500));
+    const windowSample = {
+      at: clock(), generation, src: video.currentSrc || video.src || "",
+      mode, route: sourceRoute(), width: video.videoWidth, height: video.videoHeight,
+      startSeconds: Number(video.currentTime) || 0, quality: quality(),
+      bufferedAhead: bufferedAhead(), freezeBackdrop: frozenBackdrop(),
+      readyAtStart: Boolean((video.currentSrc || video.src) && video.readyState >= 2
+        && !video.paused && !video.seeking && video.videoWidth > 0 && video.videoHeight > 0
+        && (!traceSrc || video.currentSrc === traceSrc)
+        && frozenBackdrop() !== true),
+      frames: 0, firstPresented: null, lastPresented: null,
+      firstMediaTime: null, lastMediaTime: null,
+      frameRequest: null, timer: null, resolve: null,
+    };
+    const completion = new Promise(resolve => { windowSample.resolve = resolve; });
+    activeFrameWindow = windowSample;
+    windowSample.timer = setTimeout(() => {
+      finishFrameWindow(windowSample, video.paused ? "paused" : video.seeking ? "seeking" : "completed");
+    }, duration);
+    observeWindowFrame(windowSample);
+    return completion;
+  }
   function cancelFrame() {
     if (frameRequest !== null) video.cancelVideoFrameCallback?.(frameRequest);
     frameRequest = null;
@@ -45,7 +158,10 @@ export function createBrowserPlaybackTrace(video, { clock = () => performance.no
       frameRequest = video.requestVideoFrameCallback((_at, data) => {
         frameRequest = null;
         if (token !== generation) return;
-        const mediaTime = Number(data?.mediaTime);
+        // The outgoing decoder can still emit one old frame after the new
+        // URL is assigned. Do not credit it to this new source/seek.
+        if (traceSrc && video.currentSrc !== traceSrc) { next(); return; }
+        const mediaTime = data?.mediaTime == null ? NaN : Number(data.mediaTime);
         if (video.seeking || !Number.isFinite(mediaTime)) { next(); return; }
         if (firstFrameMs === null && loadAt !== null) {
           firstFrameMs = Math.round(clock() - loadAt);
@@ -54,7 +170,8 @@ export function createBrowserPlaybackTrace(video, { clock = () => performance.no
         if (seek) {
           // Discard frames still displaying the old position. Native seeks and
           // transcode reopening both require a frame at the target position.
-          if (Math.abs(mediaTime - seek.expectedLocalSeconds) <= 1.5) {
+          if (mediaTime >= seek.expectedLocalSeconds - 0.05
+            && mediaTime <= seek.expectedLocalSeconds + 1.5) {
             record("seek-presented-frame", { ms: Math.round(clock() - seek.at), targetSeconds: seek.targetSeconds,
               displayedLocalSeconds: mediaTime, ...quality() });
             seek = null;
@@ -65,17 +182,22 @@ export function createBrowserPlaybackTrace(video, { clock = () => performance.no
     };
     next();
   }
-  function newSource({ playbackMode = "unknown", startSeconds = 0, seekReopen = false } = {}) {
+  function newSource({ playbackMode = "unknown", startSeconds = 0, seekReopen = false,
+    sourceClockBaseSeconds = 0, installedSrc = null } = {}) {
+    if (activeFrameWindow) finishFrameWindow(activeFrameWindow, "source-replaced");
     generation += 1;
     cancelFrame();
+    traceSrc = String(installedSrc || video.src || "");
     mode = playbackMode === "torrent-direct" ? "direct"
       : playbackMode === "transcode" ? (["remux", "transcode"].includes(mode) ? mode : "unknown-conversion") : "local";
     loadAt = clock();
     firstFrameMs = null;
     record("source-load", { mode, startSeconds, seekReopen });
     // A remux/transcode seek reopens the video src without a `seeking` event.
-    if (seekReopen && seek === null) seek = { at: clock(), targetSeconds: startSeconds, expectedLocalSeconds: 0 };
-    if (seekReopen && seek) seek.expectedLocalSeconds = 0;
+    const expectedLocalSeconds = Math.max(0, (Number(startSeconds) || 0) - (Number(sourceClockBaseSeconds) || 0));
+    // Each reopen is a new attempt, not a continuation of the previous
+    // seek's elapsed time. A new episode must never inherit a stale seek.
+    seek = seekReopen ? { at: clock(), targetSeconds: startSeconds, expectedLocalSeconds } : null;
     // The previous video's frame may still be queued until the new src loads.
     // Start observing at loadeddata, after the source generation has changed.
   }
@@ -110,14 +232,19 @@ export function createBrowserPlaybackTrace(video, { clock = () => performance.no
     return backendTransition;
   }
   video.addEventListener("seeking", () => {
+    if (activeFrameWindow) finishFrameWindow(activeFrameWindow, "seek-started");
     seek = { at: clock(), targetSeconds: Number(video.currentTime) || 0, expectedLocalSeconds: Number(video.currentTime) || 0 };
     record("seeking", { targetSeconds: seek.targetSeconds });
     watchFrame();
   });
-  for (const type of ["loadstart", "loadeddata", "canplay", "play", "playing", "waiting", "stalled", "pause", "seeked", "error"]) {
+  for (const type of ["loadstart", "loadeddata", "canplay", "play", "playing", "waiting", "stalled", "pause", "seeked", "error", "ended"]) {
     video.addEventListener(type, () => {
+      if (activeFrameWindow && ["loadstart", "pause", "error", "ended"].includes(type))
+        finishFrameWindow(activeFrameWindow, type);
       record(type, { playbackSeconds: Number(video.currentTime) || 0, readyState: video.readyState,
-        ...(type === "error" ? { mediaErrorCode: video.error?.code ?? null } : {}) });
+        route: sourceRoute(), videoMode: video.dataset?.mode || null,
+        bufferedAheadSeconds: bufferedAhead(), freezeBackdropVisible: frozenBackdrop(),
+        ...(type === "error" ? { mediaErrorCode: video.error?.code ?? null, ...quality() } : {}) });
       if (type === "loadeddata" || type === "playing" || type === "seeked") watchFrame();
     });
   }
@@ -134,7 +261,7 @@ export function createBrowserPlaybackTrace(video, { clock = () => performance.no
       mode, reason, firstPresentedFrameMs: firstFrameMs, ...quality(),
       firstAudibleOutputMs: null, audibleOutputNote: "Not observable through HTMLMediaElement",
       subtitleTimingNote: "Cue offset / audio onset require a separate synchronized probe",
-      backend, events: [...events],
+      backend, frameWindows: [...frameWindows], events: [...events],
     };
   }
   async function download() {
@@ -148,7 +275,7 @@ export function createBrowserPlaybackTrace(video, { clock = () => performance.no
     return content;
   }
   record("trace-enabled");
-  return { newSource, selection, trackTorrent, record, snapshot, download };
+  return { newSource, selection, trackTorrent, record, sampleFrameWindow, snapshot, download };
 }
 
 export function installPlaybackTrace(video, options = {}) {

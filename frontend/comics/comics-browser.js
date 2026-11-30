@@ -16,15 +16,16 @@ export const BROWSER_GENRES = Object.freeze(["Action", "Adventure", "Comedy", "D
 const DEFAULT_FILTERS = Object.freeze({ q: "", type: "", sort: "POPULARITY_DESC", status: "", genre: "", year: String(new Date().getFullYear()) });
 // Kept while the app is open, like the anime browser's filters.
 const state = { filters: { ...DEFAULT_FILTERS }, items: [], page: 0, hasNextPage: false, loading: false, loaded: false, error: "", requestId: 0 };
+let activeRequestSection = null;
 const changed = (filters, selectedSource = readSourceChoice()) =>
   Object.keys(DEFAULT_FILTERS).some((key) => (filters[key] || "") !== DEFAULT_FILTERS[key]) || Boolean(selectedSource);
 
 const select = (label, name, options, value) => `<label>${escapeHtml(t(label))}<select name="${name}">${options.map(([key, text]) =>
   `<option value="${escapeHtml(key)}"${String(value) === String(key) ? " selected" : ""}>${escapeHtml(t(text))}</option>`).join("")}</select></label>`;
 
-export function comicBrowserMarkup(filters = state.filters, { year = new Date().getFullYear() } = {}) {
+export function comicBrowserMarkup(filters = state.filters, { year = new Date().getFullYear(), id = "comic-browser" } = {}) {
   const years = [["", "All years"], ...Array.from({ length: year + 1 - 1950 + 1 }, (_v, i) => [String(year + 1 - i), String(year + 1 - i)])];
-  return `<section class="anime-browser comic-browser" id="comic-browser" aria-label="${escapeHtml(t("Comic discovery"))}">`
+  return `<section class="anime-browser comic-browser" id="${escapeHtml(id)}" aria-label="${escapeHtml(t("Comic discovery"))}">`
     + `<form class="anime-browser-filters" data-comic-browser role="search">`
     + `<label>${escapeHtml(t("Search"))}<input name="q" type="search" maxlength="100" autocomplete="off" placeholder="${escapeHtml(t("Comic title"))}" value="${escapeHtml(filters.q)}" /></label>`
     + select("Type", "type", [["", "All types"], ["manga", "Manga"], ["manhwa", "Manhwa"], ["manhua", "Manhua"], ["oneshot", "One-shot"]], filters.type)
@@ -42,14 +43,24 @@ export function comicBrowserMarkup(filters = state.filters, { year = new Date().
     + `<div class="anime-browser-footer">${buttonMarkup({ label: "Load more", attrs: { "data-comic-browser-more": "", hidden: true } })}</div></section>`;
 }
 
-export function comicBrowserCardMarkup(comic, { inLibrary = false } = {}) {
+export function comicBrowserCardMarkup(comic, { inLibrary = false, androidPosterOverlay = false } = {}) {
   const meta = [t(formatLabel(comic)), comic.year ? String(comic.year) : "", Number(comic.score) > 0 ? `${Number(comic.score).toFixed(1)}/10` : ""].filter(Boolean).join(" - ");
   const catalog = catalogArtworkMark(comic.anilistId, comic.cover);
   const imageAttrs = catalog ? ` data-comics-art-id="${catalog.id}" data-comics-art-original="${escapeHtml(catalog.url)}"` : "";
-  return `<button class="anime-browser-card comic-browser-card" type="button" data-comics-open="${escapeHtml(String(comic.anilistId))}">`
+  // Opt in only through the Android Discover wrapper. Keep the exact opened
+  // AniList identity, signed art attributes and saved badge for both variants.
+  const numericScore = Number(comic.score);
+  const score = Number.isFinite(numericScore) && numericScore > 0 && numericScore <= 10
+    ? numericScore.toFixed(1) : "";
+  const overlay = androidPosterOverlay
+    ? (score ? `<span class="android-comics-poster-score" title="${escapeHtml(t("Score"))}: ${score}/10">${score}</span>` : "")
+      + `<strong class="android-comics-poster-title">${escapeHtml(comic.title)}</strong>`
+    : "";
+  return `<button class="anime-browser-card comic-browser-card${androidPosterOverlay ? " android-comics-card" : ""}" type="button" data-comics-open="${escapeHtml(String(comic.anilistId))}">`
     + `<span class="anime-browser-art">${comic.cover ? `<img src="${escapeHtml(comic.cover)}" alt="" loading="lazy" decoding="async" data-fallback="poster" data-fallback-title="${escapeHtml(comic.title)}"${imageAttrs} />` : ""}`
-    + (inLibrary ? `<span class="comic-browser-badge">${escapeHtml(t("In Library"))}</span>` : "") + "</span>"
-    + `<strong>${escapeHtml(comic.title)}</strong><span>${escapeHtml(meta)}</span></button>`;
+    + (inLibrary ? `<span class="comic-browser-badge">${escapeHtml(t("In Library"))}</span>` : "") + overlay + "</span>"
+    + (androidPosterOverlay ? "</button>"
+      : `<strong>${escapeHtml(comic.title)}</strong><span>${escapeHtml(meta)}</span></button>`);
 }
 
 // Loading and pagination also repaint the status/buttons. Preserve real image
@@ -78,8 +89,11 @@ function paintResults(section, inLibrary) {
   more.querySelector("span").textContent = t(state.loading ? "Loading…" : "Load more");
 }
 
-async function load(section, inLibrary, { append = false } = {}) {
+async function load(section, inLibrary, { append = false, isCurrent = () => true, onStarted = () => {} } = {}) {
+  if (!section?.isConnected || !isCurrent()) return;
   const token = ++state.requestId;
+  activeRequestSection = section;
+  onStarted(token);
   const page = append ? state.page + 1 : 1;
   state.loading = true;
   state.error = "";
@@ -87,30 +101,38 @@ async function load(section, inLibrary, { append = false } = {}) {
   paintResults(section, inLibrary);
   try {
     const data = await comicsApi.browse({ ...state.filters, page });
-    if (token !== state.requestId) return;
+    if (token !== state.requestId || !isCurrent() || !section.isConnected) return;
     const known = new Set(state.items.map((item) => item.anilistId));
     state.items = append ? [...state.items, ...(data.items || []).filter((item) => !known.has(item.anilistId))] : data.items || [];
     Object.assign(state, { page, hasNextPage: Boolean(data.hasNextPage), loaded: true });
   } catch (error) {
-    if (token === state.requestId) state.error = error.message || t("Couldn't load comics");
+    if (token === state.requestId && isCurrent()) state.error = error.message || t("Couldn't load comics");
   } finally {
-    if (token === state.requestId) { state.loading = false; paintResults(section, inLibrary); }
+    if (token === state.requestId) {
+      state.loading = false;
+      activeRequestSection = null;
+      if (isCurrent() && section.isConnected) paintResults(section, inLibrary);
+    }
   }
 }
 
 // Wires a freshly drawn browser; shows what's loaded and loads the first page once.
-export function mountComicBrowser(section, { inLibrary = () => false } = {}) {
+export function mountComicBrowser(section, { inLibrary = () => false, isCurrent = () => true, onRemount = null } = {}) {
   if (!section) return;
   const form = section.querySelector("[data-comic-browser]");
   let favorites = [];
   let favoritesLoaded = false;
   let selectedSource = readSourceChoice();
   let favoriteRevision = 0;
+  let ownedRequest = 0;
   const localListeners = new AbortController();
+  const active = () => sourceLifecycle.isActive() && isCurrent();
+  const loadHere = ({ append = false } = {}) =>
+    load(section, inLibrary, { append, isCurrent, onStarted: (token) => { ownedRequest = token; } });
   const sourceArea = form.querySelector("[data-comic-browser-source-filter]");
   const sourceInput = sourceArea?.querySelector('input[name="source"]');
   const paintSourceFilter = () => {
-    if (!sourceArea || !section.isConnected) return;
+    if (!sourceArea || !active()) return;
     const selected = sourceChoice(selectedSource, favorites);
     sourceArea.querySelector("[data-comics-source-filter]")?.remove();
     // Keep the phone summary's hidden input across updates, without rendering
@@ -129,13 +151,13 @@ export function mountComicBrowser(section, { inLibrary = () => false } = {}) {
   };
   const initialFavoritesRevision = favoriteRevision;
   comicsApi.favorites().then(({ favorites: values = [] }) => {
-    if (!sourceLifecycle.isActive() || initialFavoritesRevision !== favoriteRevision) return;
+    if (!active() || initialFavoritesRevision !== favoriteRevision) return;
     favorites = sourceChoices(values);
     favoritesLoaded = true;
     selectedSource = reconcileFavoriteSource(favorites);
     paintSourceFilter();
   }).catch(() => {
-    if (!sourceLifecycle.isActive()) return;
+    if (!active()) return;
     sourceArea?.insertAdjacentHTML("beforeend", `<p class="comic-source__error" role="alert">${escapeHtml(t("Couldn't load sources."))}</p>`);
   });
   const onSourceChange = (event) => {
@@ -145,15 +167,16 @@ export function mountComicBrowser(section, { inLibrary = () => false } = {}) {
       favoritesLoaded = true;
     }
     selectedSource = sourceChoice(event.detail?.sourceId, favorites);
-    if (favoritesLoaded) paintSourceFilter();
+    if (favoritesLoaded && active()) paintSourceFilter();
   };
   const sourceLifecycle = watchFavoriteSource(section, onSourceChange, () => {
     localListeners.abort();
     disposeCatalogArtwork(section);
-    if (state.loading) {
+    if (state.loading && ownedRequest === state.requestId) {
       ++state.requestId;
       state.loading = false;
       state.loaded = false;
+      activeRequestSection = null;
     }
   });
   const read = () => {
@@ -162,18 +185,23 @@ export function mountComicBrowser(section, { inLibrary = () => false } = {}) {
     const reset = form.querySelector("[data-comic-browser-reset]");
     if (reset) reset.hidden = !changed(state.filters, selectedSource);
   };
-  form.addEventListener("submit", (event) => { event.preventDefault(); read(); void load(section, inLibrary); }, { signal: localListeners.signal });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!active()) return;
+    read(); void loadHere();
+  }, { signal: localListeners.signal });
   form.addEventListener("change", (event) => {
     if (event.target.name !== "q" && event.target.name !== "source") form.requestSubmit();
   }, { signal: localListeners.signal });
   section.addEventListener("click", (event) => {
+    if (!active()) return;
     const sourceButton = event.target.closest("[data-comics-source-choice]");
     if (sourceButton && form.contains(sourceButton) && favoritesLoaded) {
       selectedSource = selectFavoriteSource(sourceButton.dataset.comicsSourceChoice, favorites);
       sourceArea.querySelector("[data-comics-source-filter] summary")?.focus({ preventScroll: true });
       return;
     }
-    if (event.target.closest("[data-comic-browser-more]") && !state.loading) void load(section, inLibrary, { append: true });
+    if (event.target.closest("[data-comic-browser-more]") && !state.loading) void loadHere({ append: true });
     if (event.target.closest("[data-comic-browser-reset]")) {
       sourceLifecycle.dispose();
       disposeCatalogArtwork(section);
@@ -181,10 +209,12 @@ export function mountComicBrowser(section, { inLibrary = () => false } = {}) {
       selectFavoriteSource("", favorites);
       state.filters = { ...DEFAULT_FILTERS };
       Object.assign(state, { requestId: state.requestId + 1, items: [], page: 0, loaded: false, loading: false, hasNextPage: false });
-      const fresh = document.createElement("div");
-      fresh.innerHTML = comicBrowserMarkup();
-      section.replaceWith(fresh.firstElementChild);
-      mountComicBrowser(document.querySelector("#comic-browser"), { inLibrary });
+      const fresh = section.ownerDocument.createElement("div");
+      fresh.innerHTML = comicBrowserMarkup(undefined, { id: section.id || "comic-browser" });
+      const replacement = fresh.firstElementChild;
+      section.replaceWith(replacement);
+      const cleanup = mountComicBrowser(replacement, { inLibrary, isCurrent, onRemount });
+      onRemount?.(replacement, cleanup);
     }
   }, { signal: localListeners.signal });
   form.addEventListener("keydown", (event) => {
@@ -201,8 +231,12 @@ export function mountComicBrowser(section, { inLibrary = () => false } = {}) {
       event.preventDefault();
     }
   }, { signal: localListeners.signal });
-  if (state.loaded || state.loading) paintResults(section, inLibrary);
-  else void load(section, inLibrary);
+  if (state.loading && activeRequestSection !== section && active()) void loadHere();
+  else if (state.loaded || state.loading) paintResults(section, inLibrary);
+  else if (active()) void loadHere();
+  const cleanup = () => sourceLifecycle.dispose();
+  cleanup.refresh = () => { if (active()) void loadHere(); };
+  return cleanup;
 }
 
 // Featured comics: a carousel like Home's, from the trending and new rows (only titles with a banner).

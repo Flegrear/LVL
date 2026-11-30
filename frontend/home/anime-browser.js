@@ -103,7 +103,9 @@ export function renderAnimeBrowserResults() {
   const status = $("#anime-browser-status");
   const more = $("#anime-browser-more");
   if (!grid || !status || !more) return;
-  status.textContent = animeBrowser.error || (animeBrowser.loading ? "Loading anime from AniList…" : animeBrowser.loaded ? `${animeBrowser.items.length} anime` : "");
+  const onPhone = globalThis.matchMedia?.("(max-width: 680px) and (hover: none) and (pointer: coarse)")?.matches;
+  status.textContent = animeBrowser.error || (animeBrowser.loading ? "Loading anime from AniList…"
+    : animeBrowser.loaded && !onPhone ? `${animeBrowser.items.length} anime` : "");
   status.classList.toggle("is-error", Boolean(animeBrowser.error));
   grid.innerHTML = animeBrowser.items.map((item) => `<button class="anime-browser-card${openingMediaId === item.id ? " is-resolving" : ""}" type="button" data-anime-id="${item.id}"${openingMediaId === item.id ? ' aria-busy="true"' : ""}>
     <span class="anime-browser-art"><img src="${escapeHtml(item.cover || artworkFallback(item.title))}" alt="" loading="lazy" decoding="async" data-fallback="poster" data-fallback-title="${escapeHtml(item.title)}"${item.coverFallback && item.coverFallback !== item.cover ? ` data-fallback-src="${escapeHtml(item.coverFallback)}"` : ""} /></span>

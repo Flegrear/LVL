@@ -13,11 +13,13 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.widget.Button
@@ -83,11 +85,20 @@ class VerifyActivity : Activity() {
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var web: WebView
+    private var webDisposed = false
     private lateinit var title: TextView
     private var verificationGeneration = -1L
     private var clearSince = 0L
     private var sawChallenge = false
     private var initialClearance: String? = null
+
+    private fun disposeWebView(view: WebView, rendererGone: Boolean) {
+        if (!::web.isInitialized || view !== web || webDisposed) return
+        webDisposed = true
+        (view.parent as? ViewGroup)?.removeView(view)
+        if (!rendererGone) view.stopLoading()
+        view.destroy()
+    }
 
     private fun clearance(url: String): String? =
         CookieManager.getInstance().getCookie(url)
@@ -138,16 +149,28 @@ class VerifyActivity : Activity() {
             settings.userAgentString = runCatching { Injekt.get<NetworkHelper>().defaultUserAgentProvider() }.getOrNull() ?: settings.userAgentString
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    if (::web.isInitialized && view === web && !webDisposed) {
+                        main.removeCallbacksAndMessages(null)
+                        disposeWebView(view, rendererGone = true)
+                        // End only the generation owned by this Activity. This
+                        // never marks a verification passed or closes a newer one.
+                        sessions.destroyed(verificationGeneration, this@VerifyActivity, System.currentTimeMillis())
+                        finish()
+                    }
+                    return true
+                }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    clearSince = 0L
+                    if (::web.isInitialized && !webDisposed && view === web) clearSince = 0L
                 }
 
                 override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, response: WebResourceResponse?) {
+                    if (!::web.isInitialized || webDisposed || view !== web) return
                     val status = response?.statusCode
                     if (request?.isForMainFrame == true && (status == 403 || status == 429 || status == 503)) sawChallenge = true
                 }
             }
-            loadUrl(url)
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -156,6 +179,8 @@ class VerifyActivity : Activity() {
             addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(web, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
+        // Attach and publish the owner before renderer callbacks can arrive.
+        web.loadUrl(url)
         scheduleWatch(generation)
     }
 
@@ -163,6 +188,10 @@ class VerifyActivity : Activity() {
         super.onNewIntent(intent)
         val url = intent.getStringExtra(EXTRA_URL).orEmpty()
         val generation = intent.getLongExtra(EXTRA_GENERATION, -1L)
+        if (webDisposed || isFinishing || isDestroyed) {
+            sessions.launchFailed(generation)
+            return
+        }
         if (!isSitePage(url) || !sessions.attach(generation, url, this, false)) return
         setIntent(intent)
         verificationGeneration = generation
@@ -188,7 +217,7 @@ class VerifyActivity : Activity() {
     // a stable page and a clearance cookie usable by OkHttp. Sites may redirect to a
     // different canonical domain before solving the challenge.
     private fun watch(generation: Long) {
-        if (isFinishing || isDestroyed || generation != verificationGeneration ||
+        if (webDisposed || isFinishing || isDestroyed || generation != verificationGeneration ||
             !sessions.isCurrent(generation, this)) return
         val pageTitle = web.title.orEmpty()
         val currentUrl = web.url.orEmpty()
@@ -216,10 +245,7 @@ class VerifyActivity : Activity() {
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
         CookieManager.getInstance().flush()
-        if (::web.isInitialized) {
-            web.stopLoading()
-            web.destroy()
-        }
+        if (::web.isInitialized) disposeWebView(web, rendererGone = false)
         sessions.destroyed(verificationGeneration, this, System.currentTimeMillis())
         super.onDestroy()
     }

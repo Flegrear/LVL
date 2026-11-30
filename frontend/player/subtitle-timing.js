@@ -52,14 +52,28 @@ export function cueNearPlaybackMs(track, playbackMs, toleranceMs = 1200) {
   return nearestDistance <= toleranceMs ? nearest : null;
 }
 
-export function getActiveCue(track, currentMs = state.currentMs) {
-  return indexedActiveSubtitleCue(track, currentMs);
+export function getActiveCue(track, currentMs = state.currentMs, readPass = null) {
+  return readPass ? readPass.active(track, currentMs) : indexedActiveSubtitleCue(track, currentMs);
 }
 
-export function comparisonCueForTrack(track, primaryTrack, primaryCue) {
-  const active = getActiveCue(track);
+export function withSubtitleCueReadPass(callback) {
+  return indexedActiveSubtitleCue.withReadPass(pass => callback({
+    active: track => getActiveCue(track, state.currentMs, pass),
+    comparison: (track, primaryTrack, primaryCue, knownActive) => {
+      // Even a known-active or no-primary result must respect the scope.
+      pass.assertOpen();
+      return comparisonCueForTrack(track, primaryTrack, primaryCue, knownActive, pass);
+    },
+  }));
+}
+
+export function comparisonCueForTrack(track, primaryTrack, primaryCue, knownActive = undefined, readPass = null) {
+  const active = knownActive === undefined ? getActiveCue(track, state.currentMs, readPass) : knownActive;
   if (active || !primaryTrack || !primaryCue || track.id === primaryTrack.id) return active;
   const primaryStart = cuePlaybackBounds(primaryCue, primaryTrack).startMs;
+  const indexed = (readPass || indexedActiveSubtitleCue).nearestStart(track, primaryStart, 2500);
+  if (indexed !== undefined) return indexed;
+  // Keep the exact historical scan for out-of-order or invalid intervals.
   let nearest = null;
   let nearestDistance = Infinity;
   for (const cue of track.cues || []) {

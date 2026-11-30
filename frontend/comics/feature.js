@@ -1,6 +1,8 @@
-// Comics, registered in frontend/features/registry.js. No sidebar
-// section: comics live in Home's top bar, the main Library (Comics filter and
-// "All"), Settings › Comics and title pages: a manga opens on its anime's title
+// Comics, registered in frontend/features/registry.js. Desktop keeps Comics
+// in Home's top bar, the main Library (Comics filter and "All"), Settings ›
+// Comics and title pages. Android adds a separate /comics four-section destination
+// that reuses the real saved Library and existing updates/provider/discovery APIs.
+// A manga opens on its anime's title
 // page with the Manga chip open, or on its own title page (/title?f=comics&item=…).
 // /comic?id=…&read=<file>&page=<n> is the reader, over whichever page opened it.
 import { toast } from "../ui/ui.js";
@@ -196,7 +198,9 @@ export function resumeExpectation(search = "") {
 const comicUrl = (id, read, at = null) => `?id=${encodeURIComponent(id)}${read ? `&read=${read}${at === null || at === undefined ? "" : `&page=${Number(at) || 0}`}` : ""}`;
 
 function openComic(ctx, id, options) {
-  openedFrom = ctx.viewActive("library") ? "library" : "home";
+  // Keep the dedicated Android Comics destination highlighted when a saved
+  // Collection card, Discover result or Updates entry opens its title/reader.
+  openedFrom = ctx.viewActive("library") ? "library" : ctx.viewActive("comics") ? "comics" : "home";
   return openComicTitle(ctx, id, options);
 }
 
@@ -755,8 +759,14 @@ function installEvents(ctx) {
     const control = event.target.closest("[data-comics-action]");
     if (control) {
       const action = control.dataset.comicsAction;
-      // Our own Home tab: goes through core's tab handling like a click would.
-      if (action === "browse") return document.querySelector("#home-tab-comics")?.click();
+      // Android's dedicated Comics route has Discover; desktop retains the
+      // original Home Comics tab and its existing search/browse controls.
+      if (action === "browse") {
+        if (document.documentElement.classList.contains("lvl-android")
+            && document.querySelector('.nav-btn[data-view="comics"]'))
+          return ctx.switchView("comics", { query: "?tab=discover" });
+        return document.querySelector("#home-tab-comics")?.click();
+      }
       if (action === "retry") return ctx.switchView(ctx.viewActive("comic") ? "comic" : ctx.viewActive("library") ? "library" : "home", { historyMode: "replace" });
       return undefined;
     }
@@ -777,10 +787,28 @@ function installEvents(ctx) {
   });
 }
 
+// The Android route is registered separately by the phone shell. Share the one
+// existing delegated Comics event handler; never install a competing listener.
+export { installEvents as installComicsEvents };
+
 export const comicsFeature = Object.freeze({
   id: "comics",
   styles: ["/frontend/comics/comics.css", "/frontend/reader/reader.css"],
-  translations: { es: COMICS_ES },
+  translations: { es: { ...COMICS_ES,
+    Collection: "Colección", Updates: "Actualizaciones", Discover: "Descubrir",
+    "Comics sections": "Secciones de cómics", Category: "Categoría",
+    Uncategorized: "Sin categoría", "New category": "Nueva categoría",
+    Create: "Crear", Rename: "Renombrar", Delete: "Eliminar",
+    "Confirm delete": "Confirmar eliminación", Save: "Guardar",
+    "Rename category": "Renombrar categoría", "Category for {title}": "Categoría de {title}",
+    "Categories are stored on this device only.": "Las categorías se guardan solo en este dispositivo.",
+    "Categories can't be changed on this device.": "No se pueden modificar categorías en este dispositivo.",
+    "Couldn't save categories on this device.": "No se pudieron guardar las categorías en este dispositivo.",
+    "Couldn't create a category on this device.": "No se pudo crear una categoría en este dispositivo.",
+    "Choose a unique category name.": "Elegí un nombre único para la categoría.",
+    "Deleting a category moves its comics to Uncategorized.": "Al eliminar una categoría, sus cómics pasan a Sin categoría.",
+    "No comics in this group.": "No hay cómics en este grupo.", Other: "Otros",
+  } },
   views: [{
     id: "comic", route: "/comic", label: "Comic", keepQuery: true, nav: false,
     navHighlight: () => openedFrom,

@@ -1,6 +1,6 @@
 // Settings › Storage: usage, limits and leftover downloads.
 import { bindTabs, confirmDialog } from "../ui/ui.js";
-import { clientFeatures, learningEnabled, settingsView, video } from "../../app.js";
+import { clientFeatures, learningEnabled, settingsView, state, video } from "../../app.js";
 import { $, setToolStatus } from "../app/dom.js";
 import { fetchJson, postJson } from "../app/http.js";
 import { renderSettingsTabs } from "./settings-page.js";
@@ -9,8 +9,12 @@ import {
   captureRemuxPreferenceIntent, remuxPreferenceIntentStillCurrent, restoreIndexedAfterRejectedRemuxPreference,
 } from "../player/player-core.js";
 import { evaluateFastSeekState } from "../player/fast-seek-state.js";
+import { playerBudgetControl, validPlayerBudgetGB } from "./storage-budget-control.js";
+import { playbackLoadRequestId, stopTorrentForStorageClear } from "../player/torrent-playback.js";
 
 let settingsStorageLoading = false;
+let currentPlayerBudget = { min: 0, max: 0, value: 0, disabled: true };
+let pendingStorageClearLease = null;
 
 function formatStorage(bytes) {
   const value = Math.max(0, Number(bytes) || 0);
@@ -30,8 +34,8 @@ function setStorageMeter(meter, usedBytes, limitBytes) {
 
 function updateStorageLimitSlider(slider) {
   if (!slider) return;
-  const min = Number(slider.min) || 2;
-  const max = Number(slider.max) || 1000;
+  const min = Number(slider.min);
+  const max = Number(slider.max);
   const value = Math.max(min, Math.min(max, Number(slider.value) || min));
   slider.style.setProperty("--storage-cap-percent", ((value - min) / Math.max(1, max - min) * 100).toFixed(2) + "%");
   slider.setAttribute("aria-valuetext", value + " GB maximum");
@@ -80,15 +84,22 @@ function paintStorageReport(report) {
           : "Fast seek is enabled, but this episode has no verified ready range at the current position. Ordinary seeking still works; Android cache space and source readiness may limit preparation.";
     }
   }
-  if (playerInput && document.activeElement !== playerInput) playerInput.value = toGB(report.limits.playerBytes);
+  currentPlayerBudget = playerBudgetControl(report);
+  const cap = currentPlayerBudget;
+  if (playerInput && (document.activeElement !== playerInput || !validPlayerBudgetGB(Number(playerInput.value), cap))) playerInput.value = String(cap.value);
   if (clipInput && document.activeElement !== clipInput) clipInput.value = toGB(report.limits.clipBytes);
-  if (playerInput) { playerInput.min = toGB(report.ranges.playerBytes.min); playerInput.max = toGB(report.ranges.playerBytes.max); }
+  if (playerInput) { playerInput.min = String(cap.min); playerInput.max = String(cap.max); playerInput.disabled = cap.disabled; }
   if (playerSlider) {
-    playerSlider.min = toGB(report.ranges.playerBytes.min);
-    playerSlider.max = toGB(report.ranges.playerBytes.max);
-    if (document.activeElement !== playerSlider) playerSlider.value = toGB(report.limits.playerBytes);
+    playerSlider.min = String(cap.min);
+    playerSlider.max = String(cap.max);
+    playerSlider.disabled = cap.disabled;
+    if (document.activeElement !== playerSlider || !validPlayerBudgetGB(Number(playerSlider.value), cap)) playerSlider.value = String(cap.value);
     updateStorageLimitSlider(playerSlider);
   }
+  const budgetNote = $("#storage-player-budget-note");
+  if (budgetNote) budgetNote.textContent = cap.disabled
+    ? "Not enough available storage. Free space before increasing the player budget."
+    : `Maximum available budget: ${cap.max} GB (up to 90% of available player storage). Torrent downloads and playback cache share this limit.`;
   if (clipInput) { clipInput.min = toGB(report.ranges.clipBytes.min); clipInput.max = toGB(report.ranges.clipBytes.max); }
   const videos = Number(report.player.videos) || 0;
   const playerUsage = $("#storage-player-usage");
@@ -125,15 +136,16 @@ function paintStorageRecommendations(report) {
   for (const [key, bytes, current, free] of rows) {
     const label = $(`#storage-${key}-rec`);
     const use = document.querySelector(`[data-storage-use="${key}"]`);
-    const same = Math.abs(Number(bytes) - Number(current)) < 0.01 * 1024 ** 3;
+    const safeBytes = key === "player" ? Math.min(Number(bytes), currentPlayerBudget.max * 1024 ** 3) : Number(bytes);
+    const same = Math.abs(safeBytes - Number(current)) < 0.01 * 1024 ** 3;
     const freeText = Number.isFinite(free) && free !== null ? `, ${formatStorage(free)} free on this drive` : "";
-    if (label) label.textContent = same ? `This is the recommended size${freeText}` : `Recommended: ${sizeText(bytes)}${freeText}`;
+    if (label) label.textContent = same ? `This is the recommended size${freeText}` : `Recommended: ${sizeText(safeBytes)}${freeText}`;
     if (use) {
-      use.hidden = same;
-      use.textContent = `Use ${sizeText(bytes)}`;
-      use.dataset.bytes = String(bytes);
+      use.hidden = same || (key === "player" && currentPlayerBudget.disabled);
+      use.textContent = `Use ${sizeText(safeBytes)}`;
+      use.dataset.bytes = String(safeBytes);
     }
-    document.querySelectorAll(`[data-storage-rec="${key}"]`).forEach((node) => { node.textContent = sizeText(bytes); });
+    document.querySelectorAll(`[data-storage-rec="${key}"]`).forEach((node) => { node.textContent = sizeText(safeBytes); });
   }
   const lines = Math.round((Number(recommended.linesPerGB) * Number(recommended.clipBytes)) / 1024 ** 3 / 1000) * 1000;
   document.querySelectorAll('[data-storage-rec="clip-lines"]').forEach((node) => { node.textContent = lines.toLocaleString("en-US"); });
@@ -164,6 +176,10 @@ export async function renderSettingsStorage({ report = null, mediaIntent = null 
 async function saveStorageLimits(changes, { mediaIntent = null, ownsChange = () => true } = {}) {
   const ownsResponse = () => ownsChange()
     && (!mediaIntent || remuxPreferenceIntentStillCurrent(mediaIntent));
+  if (changes.playerGB !== undefined && !validPlayerBudgetGB(changes.playerGB, currentPlayerBudget)) {
+    if (ownsResponse()) setToolStatus("#storage-status", "Player storage budget exceeds available space. Refresh Storage or free cached videos.", true);
+    return false;
+  }
   try {
     let report;
     try {
@@ -188,6 +204,7 @@ async function saveStorageLimits(changes, { mediaIntent = null, ownsChange = () 
     return true;
   } catch (error) {
     if (ownsResponse()) setToolStatus("#storage-status", error.message || "Couldn't save the limit", true);
+    if (changes.playerGB !== undefined && ownsResponse()) void renderSettingsStorage();
     return false;
   }
 }
@@ -202,7 +219,22 @@ export async function playerStorageLimit() {
   if (Date.now() - playerStorageLimitCache.at < 60_000 && playerStorageLimitCache.value) return playerStorageLimitCache.value;
   try {
     // Reading only limits avoids scanning every downloaded torrent on startup.
-    const report = await fetchJson("/api/storage/limits");
+    let report;
+    try {
+      report = await fetchJson("/api/storage/limits");
+    } catch (error) {
+      const status = Number(error?.httpStatus ?? error?.status);
+      const transientHttp = [429, 502, 503, 504].includes(status);
+      const networkFailure = error?.httpStatus == null && error?.status == null
+        && error?.name === "TypeError";
+      const android = typeof window !== "undefined"
+        && (Boolean(window.LvlAndroid) || /\bLVL-Android\//.test(window.navigator?.userAgent || ""));
+      // A transient cold-start failure must not leave an otherwise eligible
+      // Android remux on native HTTP for the entire playback. Try once more
+      // before selecting the source; an explicit server false is authoritative.
+      if (!android || (!transientHttp && !networkFailure)) throw error;
+      report = await fetchJson("/api/storage/limits", { signal: AbortSignal.timeout(2500) });
+    }
     // Missing/malformed Settings responses cannot authorize disk-backed
     // conversion or falsely paint any progressive section as seek-ready.
     remuxMseCacheAllowed = report?.limits?.remuxCacheEnabled === true;
@@ -223,8 +255,8 @@ export function wireStorageSettings() {
   });
   const limitChange = (input, key) => input?.addEventListener("change", () => {
     const value = Number(input.value);
-    if (!Number.isFinite(value) || value <= 0) {
-      setToolStatus("#storage-status", "Enter a size in GB", true);
+    if (!Number.isFinite(value) || (key === "playerGB" ? !validPlayerBudgetGB(value, currentPlayerBudget) : value <= 0)) {
+      setToolStatus("#storage-status", key === "playerGB" ? "Enter a size within the available player storage limit." : "Enter a size in GB", true);
       return;
     }
     void saveStorageLimits({ [key]: value });
@@ -292,21 +324,35 @@ export function wireStorageSettings() {
     void saveStorageLimits({ playerGB: Number(playerSlider.value) });
   });
   document.querySelectorAll("[data-storage-use]").forEach((button) => button.addEventListener("click", () => {
-    const gb = Math.round((Number(button.dataset.bytes) / 1024 ** 3) * 100) / 100;
+    const gb = Math.floor((Number(button.dataset.bytes) / 1024 ** 3) * 100) / 100;
     if (gb > 0) void saveStorageLimits({ [button.dataset.storageUse === "player" ? "playerGB" : "clipGB"]: gb });
   }));
   $("#storage-refresh")?.addEventListener("click", () => { void renderSettingsStorage(); });
   $("#storage-player-clear")?.addEventListener("click", async (event) => {
     const button = event.currentTarget;
     button.disabled = true;
+    let ownerLease = null;
     try {
-      const result = await postJson("/api/storage/clear-player", {});
+      const reviewedSource = state.currentSource;
+      const reviewedLoad = playbackLoadRequestId;
+      if (!(await confirmDialog({ title: "Clear downloaded videos?", text: "Stop the current torrent playback and remove its downloaded video and unused playback cache. Library entries and saved clips are kept. Downloads used by another playback remain protected.", confirmLabel: "Clear downloaded videos" }))) return;
+      if (reviewedSource !== state.currentSource || reviewedLoad !== playbackLoadRequestId) {
+        setToolStatus("#storage-status", "Playback changed. Confirm the clear again for the current selection.", true);
+        return;
+      }
+      ownerLease = stopTorrentForStorageClear() || pendingStorageClearLease;
+      pendingStorageClearLease = ownerLease;
+      const payload = { confirmClearDownloads: true, ownerLease };
+      const result = await postJson("/api/storage/clear-player", payload);
+      const freed = Number(result.freedBytes) || 0;
       paintStorageReport(result.report);
-      setToolStatus("#storage-status", result.freedBytes > 0
-        ? "Cleared " + formatStorage(result.freedBytes) + " of unused video downloads."
-        : "Nothing to clear.");
+      const remaining = Number(result.remainingBytes ?? result.report?.player?.usedBytes) || 0;
+      if (remaining === 0) pendingStorageClearLease = null;
+      setToolStatus("#storage-status", remaining > 0
+        ? "Cleared " + formatStorage(freed) + ". " + formatStorage(remaining) + " remains in use or could not be deleted."
+        : freed > 0 ? "Cleared " + formatStorage(freed) + " of downloaded videos." : "No downloaded videos remain.");
     } catch (error) {
-      setToolStatus("#storage-status", error.message || "Couldn't free space", true);
+      setToolStatus("#storage-status", error.message || "Couldn't clear downloaded videos", true);
     } finally {
       if (button.isConnected) button.disabled = false;
     }

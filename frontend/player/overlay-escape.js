@@ -6,6 +6,7 @@ import * as sharedOverlayHost from "../ui/overlay-host.js";
 
 export function createOverlayEscapeCoordinator({
   candidates, document: doc, window: win, registry = sharedOverlayHost,
+  isCandidateMutation = null,
 }) {
   if (typeof candidates !== "function" || !doc || !win)
     throw new TypeError("Overlay Escape coordinator requires a document and candidates");
@@ -130,8 +131,17 @@ export function createOverlayEscapeCoordinator({
     return true;
   };
   const onPointer = () => { if (!disposed) win.queueMicrotask?.(refresh); };
+  // Playback updates unrelated class/hidden attributes many times per second.
+  // An explicit host predicate can limit scans to attributes that actually
+  // affect its candidate list. Existing owners still need retirement even
+  // when a mutation removed the very selector that made them candidates.
+  const onMutation = records => {
+    if (disposed) return;
+    if (!isCandidateMutation || records.some(record => registered.has(record.target)
+      || order.includes(record.target) || isCandidateMutation(record))) refresh();
+  };
   const observer = typeof win.MutationObserver === "function"
-    ? new win.MutationObserver(refresh) : null;
+    ? new win.MutationObserver(onMutation) : null;
   if (observer && doc.body) {
     observer.observe(doc.body, { subtree: true, attributes: true,
       attributeFilter: ["hidden", "open", "class"] });

@@ -342,7 +342,7 @@ export function renderHome() {
   }
 }
 
-export async function loadHomeCatalog({ force = false, rotate = false } = {}) {
+export async function loadHomeCatalog({ force = false, rotate = false, skipFreshLibraryRecommendations = false } = {}) {
   if (homeCatalogLoadPromise) {
     if (force || rotate) {
       // Concurrent manual refreshes share one follow-up request. A request
@@ -374,7 +374,7 @@ export async function loadHomeCatalog({ force = false, rotate = false } = {}) {
   const fresh = state.homeLoaded && Date.now() - state.homeCatalogUpdatedAt < HOME_CATALOG_REFRESH_MS;
   if (fresh && !force) {
     if ($("#view-home")?.classList.contains("is-active")) renderHome();
-    if ($("#view-library")?.classList.contains("is-active")) renderLibraryRecommendations();
+    if (!skipFreshLibraryRecommendations && $("#view-library")?.classList.contains("is-active")) renderLibraryRecommendations();
     return;
   }
   if (!state.homeLoaded) {

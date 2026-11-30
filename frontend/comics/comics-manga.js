@@ -206,14 +206,26 @@ export function filesMarkup(files) {
 }
 
 // Manual matching: local titles pick an AniList entry; matched titles can be undone.
-export function matchMarkup(comic, files) {
+export function matchMarkup(comic, files, { saved = true, compact = false } = {}) {
+  const layout = compact ? " comic-match--hero" : "";
   if (comic.local) {
-    return `<section class="comic-block comic-match" aria-label="${escapeHtml(t("Match to AniList"))}"><h3 class="comic-block__title">${escapeHtml(t("Match to AniList"))}</h3>`
-      + `<form class="comics-search" data-comics-match><input class="ui-search__input" type="search" name="q" maxlength="100" value="${escapeHtml(comic.title)}" aria-label="${escapeHtml(t("Search comics"))}" />`
-      + buttonMarkup({ label: "Search", type: "submit", variant: "primary" }) + `</form><div class="comic-match__results"></div></section>`;
+    if (!saved) return `<p class="comic-match__gate" role="status">${escapeHtml(t("Add this comic to your Collection before matching it to AniList."))}</p>`;
+    const matched = comic.sourceOnly && Number.isSafeInteger(Number(comic.matchedAnilistId))
+      && Number(comic.matchedAnilistId) > 0 ? Number(comic.matchedAnilistId) : null;
+    const search = `<form class="comics-search" data-comics-match><input class="ui-search__input" type="search" name="q" maxlength="100" value="${escapeHtml(comic.title)}" aria-label="${escapeHtml(t("Search comics"))}" />`
+      + buttonMarkup({ label: "Search", type: "submit", variant: "primary" }) + `</form><div class="comic-match__results"></div>`;
+    if (matched) {
+      const matchedTitle = String(comic.matchedTitle || comic.matchedComic?.title || "").trim();
+      return `<section class="comic-block comic-match${layout}" aria-label="${escapeHtml(t("AniList match"))}">`
+      + `<div class="comic-match__current"><span>${escapeHtml(t("Matched to AniList"))}${matchedTitle ? ": " + escapeHtml(matchedTitle) : " #" + matched}</span>`
+      + buttonMarkup({ label: "Not this series", size: "sm", attrs: { "data-comics-unmatch": "" } })
+      + `</div><details class="comic-match__change"><summary>${escapeHtml(t("Change match"))}</summary>${search}</details></section>`;
+    }
+    return `<section class="comic-block comic-match${layout}" aria-label="${escapeHtml(t("Match to AniList"))}"><h3 class="comic-block__title">${escapeHtml(t("Match to AniList"))}</h3>`
+      + search + "</section>";
   }
   if (!files?.length) return "";
-  return `<div class="comic-block">${buttonMarkup({ label: "Not this series", size: "sm", attrs: { "data-comics-unmatch": "" } })}</div>`;
+  return saved ? `<div class="comic-block${compact ? " comic-match comic-match--hero" : ""}">${buttonMarkup({ label: "Not this series", size: "sm", attrs: { "data-comics-unmatch": "" } })}</div>` : "";
 }
 
 function matchResultsMarkup(items) {
@@ -275,11 +287,95 @@ export function comicAboutMarkup(comic, files = [], index = null) {
 }
 
 // The About area's controls: open a file, open a related anime, match a local title.
-export function bindComicAbout(container, current, ctx) {
+export function bindComicAbout(container, current, ctx, { onSourceMatched = () => {} } = {}) {
   if (container.dataset.comicsAbout) return;
   container.dataset.comicsAbout = "1";
+  let searchSerial = 0;
+  let searchController = null;
+  let sourceMatchPending = false;
+  // Proof for the explicit source-info choice: only a completed, current,
+  // non-stale AniList search returning zero items may show/activate it.
+  // The proof is session/UI-local, never saved into a route or Library.
+  let noMatchProof = null;
   // A page only for a resume point; without one the reader resumes the saved page itself.
   const open = (readerId, page) => ctx.switchView("comic", { query: `?id=${encodeURIComponent(current().id)}&read=${encodeURIComponent(readerId)}${Number(page) > 0 ? `&page=${Number(page)}` : ""}&back=1` });
+  const isSourceOnly = () => current().comic?.local === true && current().comic?.sourceOnly === true
+    && /^local-[0-9a-f]{12}$/.test(String(current().id || ""));
+  const canAddSourceInfo = () => Boolean(container.closest(".comic-detail-hero__match"))
+    && isSourceOnly() && Boolean(libraryEntry(current().id))
+    && current().comic?.sourceInfo !== true
+    && !(Number.isSafeInteger(Number(current().comic?.matchedAnilistId))
+      && Number(current().comic?.matchedAnilistId) > 0);
+  const changeSourceMatch = async (id, next, control) => {
+    if (sourceMatchPending || !libraryEntry(id) || !isSourceOnly()) return;
+    const startedAt = window.location.pathname + window.location.search;
+    const currentRoute = () => container.isConnected && current().id === id
+      && startedAt === window.location.pathname + window.location.search;
+    if (!currentRoute()) return;
+    sourceMatchPending = true;
+    noMatchProof = null;
+    searchController?.abort();
+    ++searchSerial;
+    control.disabled = true;
+    control.setAttribute("aria-busy", "true");
+    try {
+      // Only the user's explicit pick/unmatch calls the new local-ID route.
+      // The response is identity-checked in comicsApi.sourceMatch.
+      await comicsApi.sourceMatch(id, next);
+      if (!currentRoute()) return;
+      searchController?.abort();
+      ++searchSerial;
+      await onSourceMatched(id);
+    } catch (error) {
+      if (currentRoute()) toast(error?.message || t("Couldn't update this AniList match."));
+    } finally {
+      sourceMatchPending = false;
+      if (control.isConnected) { control.disabled = false; control.removeAttribute("aria-busy"); }
+    }
+  };
+  const addVerifiedSourceInfo = async (id, button) => {
+    const proof = noMatchProof;
+    const currentRoute = () => proof && container.isConnected && button.isConnected
+      && current().id === id && window.location.pathname + window.location.search === proof.route
+      && proof.serial === searchSerial && proof.results.contains(button)
+      && proof.form.isConnected && container.contains(proof.form)
+      && proof.form.querySelector('input[name="q"]')?.value.trim() === proof.draft;
+    if (sourceMatchPending || !canAddSourceInfo() || !currentRoute()) return;
+    sourceMatchPending = true;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    const status = button.parentElement?.querySelector("[data-comics-source-info-status]");
+    if (status) { status.textContent = t("Adding verified source information…"); status.setAttribute("role", "status"); }
+    try {
+      await comicsApi.sourceInfo(id);
+      const stillHere = currentRoute();
+      // A successful PUT must retire the old zero-result authority even if
+      // the user navigated away before the response. Never repeat it silently.
+      noMatchProof = null;
+      if (!stillHere) return;
+      searchController?.abort();
+      ++searchSerial;
+      // The existing same-ID refresh retires the old GET /work snapshot and
+      // refetches server-verified fields and the local LVL rating control.
+      try { await onSourceMatched(id); }
+      catch {
+        // The explicit source-info PUT already succeeded. Never present this
+        // as a failed save or retry an ambiguous write automatically.
+        if (container.isConnected && current().id === id
+          && window.location.pathname + window.location.search === proof.route)
+          toast(t("Source information was saved, but the title could not refresh."));
+      }
+    } catch (error) {
+      if (currentRoute()) {
+        const message = String(error?.message || t("Couldn't add source information."));
+        if (status) { status.textContent = message; status.setAttribute("role", "alert"); }
+        toast(message);
+      }
+    } finally {
+      sourceMatchPending = false;
+      if (button.isConnected) { button.disabled = false; button.removeAttribute("aria-busy"); }
+    }
+  };
   container.addEventListener("click", async (event) => {
     const { id } = current();
     if (!id) return undefined;
@@ -292,8 +388,13 @@ export function bindComicAbout(container, current, ctx) {
       anime.disabled = false;
       return undefined;
     }
+    const sourceInfo = event.target.closest("[data-comics-source-info]");
+    if (sourceInfo) return addVerifiedSourceInfo(id, sourceInfo);
     const pick = event.target.closest("[data-comics-match-pick]");
     if (pick) {
+      if (container.closest(".comic-detail-hero__match") && !libraryEntry(id))
+        return toast(t("Add this comic to your Collection before matching it to AniList."));
+      if (isSourceOnly()) return changeSourceMatch(id, Number(pick.dataset.comicsMatchPick), pick);
       pick.disabled = true;
       try {
         const { workId: target } = await comicsApi.rematch(id, Number(pick.dataset.comicsMatchPick));
@@ -302,6 +403,9 @@ export function bindComicAbout(container, current, ctx) {
       } catch (error) { pick.disabled = false; return toast(error.message); }
     }
     if (event.target.closest("[data-comics-unmatch]")) {
+      if (container.closest(".comic-detail-hero__match") && !libraryEntry(id))
+        return toast(t("Only a saved comic can be unmatched."));
+      if (isSourceOnly()) return changeSourceMatch(id, null, event.target.closest("[data-comics-unmatch]"));
       try {
         const { workId: target } = await comicsApi.rematch(id, null);
         await loadLibrary({ force: true });
@@ -310,16 +414,62 @@ export function bindComicAbout(container, current, ctx) {
     }
     return undefined;
   });
+  container.addEventListener("input", (event) => {
+    if (!event.target.matches('[data-comics-match] input[name="q"]')) return;
+    // Typing while a search is pending immediately retires its no-match
+    // authority; its eventual reply must not create a misleading Add action.
+    noMatchProof = null;
+    ++searchSerial;
+    searchController?.abort();
+    const results = event.target.closest(".comic-match")?.querySelector(".comic-match__results");
+    if (results) results.replaceChildren();
+  });
   container.addEventListener("submit", async (event) => {
     if (!event.target.matches("[data-comics-match]")) return;
     event.preventDefault();
-    const results = container.querySelector(".comic-match__results");
+    if (container.closest(".comic-detail-hero__match") && !libraryEntry(current().id))
+      return toast(t("Save this comic before matching it to AniList."));
+    if (sourceMatchPending) return;
+    searchController?.abort();
+    noMatchProof = null;
+    const controller = new AbortController();
+    searchController = controller;
+    const serial = ++searchSerial;
+    const workId = current().id;
+    const form = event.target;
+    const results = form.closest(".comic-match")?.querySelector(".comic-match__results");
+    if (!results) return;
+    const draft = form.querySelector('input[name="q"]')?.value.trim() || "";
+    const query = draft || current().comic?.title || "";
+    const route = window.location.pathname + window.location.search;
+    const stillCurrent = () => !controller.signal.aborted && serial === searchSerial
+      && current().id === workId && container.contains(form) && results.isConnected
+      && window.location.pathname + window.location.search === route
+      && form.querySelector('input[name="q"]')?.value.trim() === draft;
     results.innerHTML = `<div class="ui-skeleton comic-volumes__loading"></div>`;
     try {
-      const { items } = await comicsApi.search({ q: event.target.q.value.trim() || current().comic?.title || "" });
-      results.innerHTML = matchResultsMarkup(items || []);
+      const reply = await comicsApi.search({ q: query }, { signal: controller.signal });
+      if (!stillCurrent()) return;
+      // HTTP-success alone is insufficient: a soft error/rate limit, missing
+      // items, or stale cache is not proof that AniList has no matches.
+      if (!Array.isArray(reply?.items) || reply?.error || (reply?.status && reply.status !== "ok"))
+        throw Error(String(reply?.error || t("AniList search is unavailable. Try again.")));
+      const items = reply.items;
+      results.innerHTML = matchResultsMarkup(items);
+      if (!items.length && !reply.stale && !reply.hasNextPage && !reply.partial
+        && !reply.incomplete && !reply.rateLimited && !reply.retryAfter && canAddSourceInfo()) {
+        noMatchProof = { workId, draft, query, route, serial, form, results };
+        const action = document.createElement("div");
+        action.className = "comic-match__source-info";
+        action.innerHTML = buttonMarkup({ label: "Add info from source", size: "sm",
+          variant: "secondary", attrs: { "data-comics-source-info": "" } })
+          + '<p data-comics-source-info-status role="status" aria-live="polite"></p>';
+        results.append(action);
+      }
       refreshImages(results);
-    } catch (error) { results.innerHTML = emptyMarkup({ icon: "alert", title: error.message, compact: true, i18n: false }); }
+    } catch (error) {
+      if (stillCurrent()) results.innerHTML = emptyMarkup({ icon: "alert", title: error.message, compact: true, i18n: false });
+    }
   });
 }
 

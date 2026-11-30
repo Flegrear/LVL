@@ -35,7 +35,7 @@ export function createPhoneLoadingState() {
 
 // Do not use two buttons/inputs to conduct two searches: all phone entry points
 // click the existing Home/section trigger, so app.js owns search, results,
-// aborts and keyboard navigation. Reopening restores only the draft query.
+// aborts and keyboard navigation. Reopening restores only this media's draft.
 export function startPhoneShell(win = globalThis.window) {
   const doc = win?.document;
   const bell = doc?.getElementById?.("sidebar-notifications");
@@ -59,8 +59,8 @@ export function startPhoneShell(win = globalThis.window) {
   button.setAttribute("data-i18n-aria-label", "Search titles");
   button.setAttribute("aria-controls", "catalog-search-panel");
   button.setAttribute("aria-expanded", "false");
-  let savedQuery = input.value || "";
-  let restored = false;
+  const drafts = new Map([["video", input.value || ""], ["comics", ""]]);
+  const activeKind = () => input.dataset.catalogSearchKind === "comics" ? "comics" : "video";
   let disposed = false;
   let restoreEpoch = 0;
 
@@ -82,11 +82,11 @@ export function startPhoneShell(win = globalThis.window) {
     if (bell.parentElement !== actions || bell.nextElementSibling !== pivot) actions.insertBefore(bell, pivot);
   };
 
-  const restoreDraft = (draft = savedQuery) => {
-    if (disposed || !isPhone() || shell.hidden) return;
+  const restoreDraft = (kind, draft) => {
+    if (disposed || !isPhone() || shell.hidden || activeKind() !== kind) return;
     button.setAttribute("aria-expanded", "true");
     // A newer user edit wins over an older scheduled search reopening.
-    if (savedQuery !== draft) return;
+    if (drafts.get(kind) !== draft) return;
     if (draft && input.value !== draft) {
       input.value = draft;
       // The existing input listener refreshes the existing result list/cache.
@@ -94,39 +94,34 @@ export function startPhoneShell(win = globalThis.window) {
       input.dispatchEvent(new win.Event("input", { bubbles: true }));
     }
   };
-  const requestRestore = (draft = savedQuery) => {
-    if (restored) return;
-    restored = true;
+  const requestRestore = (kind = activeKind()) => {
+    const draft = drafts.get(kind) || "";
     const epoch = ++restoreEpoch;
     // app.js clears the input synchronously when its trigger first opens it.
-    // Restore on the next microtask after that existing handler runs.
+    // Restore on the next microtask, but never across media or a newer edit.
     win.queueMicrotask(() => {
       if (epoch !== restoreEpoch || disposed) return;
-      restored = false;
-      restoreDraft(draft);
+      restoreDraft(kind, draft);
     });
   };
 
   const onSearch = () => {
     if (!isPhone()) return;
-    // Take the draft BEFORE clicking the original trigger, which can clear its
-    // existing input as part of the app's search lifetime handoff.
-    const draft = savedQuery || input.value;
+    // Preserve the outgoing medium before the existing trigger changes the
+    // single form's labels and clears its field.
+    drafts.set(activeKind(), input.value);
     place();
+    // This click remains synchronous within the genuine tap/click handler:
+    // do not defer focus to a timer (Android IME requires user activation).
     doc.getElementById(activeHome(doc) ? "home-search-title" : "section-search-title")?.click();
-    if (draft) savedQuery = draft;
-    requestRestore(draft);
+    requestRestore(activeKind());
+    if (!shell.hidden) input.focus({ preventScroll: true });
   };
   const onInput = () => {
     if (!isPhone()) return;
-    // A genuine edit arriving before a queued restore must win. In contrast,
-    // the original search trigger's synchronous clear happens inside onSearch
-    // and its pre-click draft snapshot is reinstated immediately afterward.
-    savedQuery = input.value;
-    if (restored) {
-      ++restoreEpoch;
-      restored = false;
-    }
+    drafts.set(activeKind(), input.value);
+    // Genuine typing and IME composition always outrank an old restore.
+    ++restoreEpoch;
   };
   const onKey = (event) => {
     if (!isPhone() || event.key !== "Escape" || shell.hidden) return;
@@ -140,7 +135,7 @@ export function startPhoneShell(win = globalThis.window) {
   };
   const onShellChange = () => {
     button.setAttribute("aria-expanded", String(isPhone() && !shell.hidden));
-    if (!shell.hidden) requestRestore();
+    if (!shell.hidden) requestRestore(activeKind());
   };
 
   button.addEventListener("click", onSearch);
@@ -157,11 +152,10 @@ export function startPhoneShell(win = globalThis.window) {
   return {
     place,
     search: button,
-    get query() { return savedQuery; },
+    get query() { return drafts.get(activeKind()) || ""; },
     destroy() {
       disposed = true;
       restoreEpoch++;
-      restored = false;
       button.remove();
       root.classList.remove("phone-shell-active");
       if (bell.parentElement !== origin) origin.insertBefore(bell, originalNext?.parentElement === origin ? originalNext : null);

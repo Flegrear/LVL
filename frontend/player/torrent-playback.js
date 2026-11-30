@@ -1,18 +1,21 @@
 // Opening torrents and local files, and choosing their video files.
 import { emptyMarkup, escapeHtml, icon, metaMarkup, toast } from "../ui/ui.js";
-import { waitForStartupMediaProbe } from "./media-startup.js";
-import { selectBrowserPlaybackWithCapabilities } from "./browser-media.js";
+import { waitForStartupMediaProbe, startupMediaProbeBudget, requestStartupMediaProbe } from "./media-startup.js";
+import { isDeviceOutOfStorage } from "./storage-recovery.js";
+import { sourceStartupFailureDetail } from "./stream-status.js";
+import { bindVideoQualityIntent, capturedVideoQuality, isVideoQualityIntent, originalDirectStreamUrl } from "./video-quality-intent.js";
+import { automaticVideoHdrRisk, browserPlaybackBlockDetail, createPlaybackAdmissionObservation, selectBrowserPlaybackWithCapabilities } from "./browser-media.js";
 import { formatBytes, frame, playbackMetrics, popupPlayer, state, TITLE_STATUS, video } from "../../app.js";
 import { $, setToolStatus } from "../app/dom.js";
 import { fetchJson, postJson } from "../app/http.js";
 import { rememberWatchSelection, switchView, viewActive } from "../app/navigation.js";
-import { mayShareTorrentResource, playbackIntentOwner, playbackSessionReservationOwner } from "./playback-intent.js";
+import { mayShareTorrentResource, playbackIntentOwner, playbackSessionReservationOwner, torrentResourceKey } from "./playback-intent.js";
 import { playerStorageLimit } from "../settings/storage-settings.js";
 import {
-  absolutePlaybackSeconds, beginSourceTransition, cancelTranscodeStart, changeRecoverySource,
+  absolutePlaybackSeconds, beginSourceTransition, blockCurrentVideoRoute, cancelTranscodeStart, changeRecoverySource,
   clearBufferingTimer, openTranscodeAt, recoveryBusy, resetRecoveryDisplay, restartTranscodeAt,
-  revealPlayerControls, setMediaSource, setPlayerLoading, setPlayerLoadingTitle, startTransferStats,
-  stopTransferStats, updateCompatControls, updateTransferStats,
+  revealPlayerControls, setMediaSource, setPlayerLoading, setPlayerLoadingTitle, showPlayerStorageRecovery, showPlayerSourceRecovery, startTransferStats,
+  stopTransferStats, suspendWatchForSettings, updateCompatControls, updateTransferStats,
 } from "./player-core.js";
 import {
   applyLanguagePreferencesToTracks, cleanMediaTitle, episodeIdentity, normalizeCollectionTitle,
@@ -40,13 +43,21 @@ import { libraryChapterName, renderLibrary, updateLibrarySummary } from "../libr
 import { renderHome } from "../home/home-page.js";
 import { buttonText, catalogSeriesKey, librarySourceMetaFromStream, setButtonText } from "../catalog/catalog-search.js";
 
-export function stopPlaybackIfHiddenAfterNavigation(destination) {
-  if (destination === "watch" || !viewActive("watch")) return;
+export function stopPlaybackIfHiddenAfterNavigation(destination, {
+  preserveSettingsPlayback = false, retiringSettingsPlayback = false,
+} = {}) {
+  if (destination === "watch" || (!viewActive("watch") && !retiringSettingsPlayback)) return;
   // A source may still be resolving when Home is opened. The popup decision
   // was made before media could play: never let that old request start hidden
   // audio later unless an actual floating/PiP surface remains active.
   if ($("#view-watch")?.classList.contains("is-floating") || floatingDesktopWindow || (typeof popupPlayer !== "undefined" && popupPlayer.open)
     || floatingDesktopPending || document.pictureInPictureElement === video) return;
+  if (preserveSettingsPlayback && destination === "settings" && suspendWatchForSettings()) {
+    // Leave the settled decoder and its exact lease/load generation intact.
+    // A hidden Watch must still stop refreshing its server TTL.
+    stopTransferStats();
+    return true;
+  }
   playbackLoadRequestId += 1;
   retireEmbeddedSubtitleImports("Watch hidden without floating playback");
   retireWebSubtitleImports({ closeDialog: true });
@@ -105,6 +116,32 @@ export function partitionTorrentVideos(files) {
 // Keep the intended title/episode visible in the normal split Watch layout
 // while torrent discovery and media probing are still in progress.
 export let watchPendingSelection = null;
+
+// Explicit Settings clear only. Retire this page's exact torrent owner before
+// the backend is asked to remove its download; do not release a newer source.
+export function stopTorrentForStorageClear() {
+  const source = state.currentSource;
+  if (source?.kind !== "torrent") return null;
+  const claim = claimPlaybackIntent("storage-clear");
+  if (!claim) return null;
+  dismissPopupPlayer();
+  cancelPhoneTimelineScrub();
+  retireEmbeddedSubtitleImports("clear downloaded videos");
+  watchPendingSelection = null;
+  stopTransferStats();
+  clearBufferingTimer();
+  resetRecoveryDisplay();
+  state.currentSource = { kind: "idle", title: "No video loaded", sourceTag: "No source loaded", libraryId: null, fileIndex: null };
+  state.currentMediaProbe = null;
+  video.__lvlSourceOwner = null;
+  changeRecoverySource(playbackLoadRequestId);
+  resetAudioSync();
+  setMediaSource({ src: "", title: "No video loaded", status: "NO SOURCE LOADED", mode: "idle" });
+  updateTransferStats();
+  renderWatchChapters();
+  playbackIntentOwner.settle(claim.intent, "accepted");
+  return source.sessionLease || null;
+}
 
 export async function releaseTorrentSession(lease, magnet = null, fromRetirement = false) {
   // A session ID alone has no deletion authority. A stale callback must never
@@ -238,7 +275,7 @@ function torrentFileIdentity(entry, file, collectionTitle) {
   return { episode: episodeIdentity(file?.name || ""), sourceTag: sourceTagFor(file, collectionTitle) };
 }
 
-function setCurrentTorrentSource(session, file) {
+function setCurrentTorrentSource(session, file, qualityIntent) {
   cancelPhoneTimelineScrub();
   // Theater is a temporary viewing choice, not the default for a new chapter.
   setWatchTheaterMode(false);
@@ -252,6 +289,8 @@ function setCurrentTorrentSource(session, file) {
   const { episode, sourceTag } = torrentFileIdentity(entry, file, collectionTitle);
   state.currentSource = {
     kind: "torrent",
+    videoQualityIntent: qualityIntent,
+    videoQualityAdmitted: qualityIntent === "auto",
     magnet: entry?.magnet || (session.infoHash ? `magnet:?xt=urn:btih:${session.infoHash}` : ""),
     infoHash: libraryId,
     title: collectionTitle,
@@ -260,6 +299,7 @@ function setCurrentTorrentSource(session, file) {
     libraryId: entry?.id || libraryId,
     fileIndex: file.index,
     fileName: file.name,
+    fileLength: file.length,
     episode,
     aliases: Array.isArray(entry?.aliases) ? entry.aliases : [],
     sessionId: session.id,
@@ -267,6 +307,8 @@ function setCurrentTorrentSource(session, file) {
     catalogId: entry?.catalogId || "",
     catalogType: entry?.catalogType || "",
   };
+  // An explicit selection must never inherit an old source's transcode URL.
+  if (qualityIntent !== "auto") state.transcodeContext = null;
   // Stable per media file even when a transcode seek reopens the decoder.
   video.__lvlSourceOwner = `torrent:${libraryId}:${file.index}`;
   rememberWatchSelection(state.currentSource.libraryId, file.index);
@@ -343,18 +385,21 @@ export function observePlaybackMetadataSession(reservation, session) {
 // Genuine selections claim synchronously, before their first fetch. Nested
 // catalog/Library starts inherit the exact parent token, but keep their own
 // numeric request generation for existing async media and recovery checks.
-export function claimPlaybackIntent(kind, { parentIntent = null, magnet = null } = {}) {
-  if (parentIntent !== null && !playbackIntentOwner.canContinue(parentIntent)) return null;
+export function claimPlaybackIntent(kind, { parentIntent = null, magnet = null, qualityIntent = null } = {}) {
+  if (parentIntent !== null && (!playbackIntentOwner.canContinue(parentIntent) || !capturedVideoQuality(parentIntent))) return null;
+  if (parentIntent === null && qualityIntent !== null && !isVideoQualityIntent(qualityIntent)) return null;
   // A new source/load intent retires all outstanding exact ZIP member picks
   // and their HTTP requests before any old response can be installed.
   retireWebSubtitleImports({ closeDialog: true });
   const intent = parentIntent || playbackIntentOwner.begin(kind);
+  if (!bindVideoQualityIntent(intent, parentIntent, qualityIntent)) return null;
   // Publish B's metadata reservation BEFORE aborting A. Even if B's POST is
   // not yet answered, it may reuse exactly the fresh session A would delete.
   const metadataReservation = ["library", "catalog", "catalog-source", "neighbor"].includes(kind)
     ? playbackSessionReservationOwner.begin(intent, magnet) : null;
   playbackSessionReservationOwner.retireStale((token) => playbackIntentOwner.owns(token));
   const requestId = ++playbackLoadRequestId;
+  if (typeof clearNativeWatchSelection === "function") clearNativeWatchSelection();
   libraryPlaybackResolveController?.abort("another playback selection started");
   libraryPlaybackResolveController = null;
   libraryPlaybackPendingMagnet = "";
@@ -391,12 +436,23 @@ function flushAbandonedLibrarySessions() {
   return Promise.allSettled(pendingReleases);
 }
 
+function retireDetachedOutgoingTorrentLease(previousLease, incomingLease, detached) {
+  const android = Boolean(window.LvlAndroid) || /\bLVL-Android\//.test(window.navigator?.userAgent || "");
+  if (!android || !detached || !previousLease || previousLease === incomingLease
+      || state.currentSource?.sessionLease === previousLease) return;
+  // Existing consumer/reservation checks and exact DELETE retry own release.
+  // A rejected preflight after the source was replaced cannot leak the old lease.
+  void releaseTorrentSession(previousLease);
+}
+
 async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = null, parentIntent = null, shouldAutoPlay = () => true } = {}) {
   const directRoot = requestId === null;
   const claim = directRoot ? claimPlaybackIntent("direct")
     : parentIntent && playbackIntentOwner.canContinue(parentIntent) ? { intent: parentIntent, requestId } : null;
   if (!claim) return false; // A supplied stale parent may never claim a new root.
   const intent = claim.intent;
+  const qualityIntent = capturedVideoQuality(intent);
+  if (!qualityIntent) return false;
   const loadId = claim.requestId;
   const finishPreflight = (result) => {
     if (directRoot) playbackIntentOwner.settle(intent, result ? "accepted" : "failed");
@@ -441,13 +497,19 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
   }
   const previousSessionLease = state.currentSource?.kind === "torrent" ? state.currentSource.sessionLease : null;
   let directAccepted = false;
+  let outgoingDetached = false;
   try {
   try {
     beginSourceTransition();
-    setCurrentTorrentSource(session, file);
+    outgoingDetached = true;
+    setCurrentTorrentSource(session, file, qualityIntent);
   } finally {
     clearDirectSelection();
+    retireDetachedOutgoingTorrentLease(previousSessionLease, session.sessionLease, outgoingDetached);
   }
+  const selectedSource = state.currentSource;
+  const sourceCurrent = () => state.currentSource === selectedSource && loadId === playbackLoadRequestId
+    && state.currentSource?.sessionId === session.id && Number(state.currentSource?.fileIndex) === Number(file.index);
   $("#magnet-dialog")?.close();
   switchView("watch");
   renderWatchChapters();
@@ -465,15 +527,24 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
   ].filter(Boolean).join(" ");
   const filenameNeedsAudioTranscode = releaseNeedsAudioTranscode(audioReleaseHint);
   let probedMedia = null;
-  const metadataUrl = file.metadataUrl || `/api/torrents/${encodeURIComponent(session.id)}/files/${file.index}/metadata`;
-  const metadataRequest = fetchJson(metadataUrl);
+  const exactMetadataUrl = `/api/torrents/${encodeURIComponent(session.id)}/files/${file.index}/metadata`;
+  const originalMetadataQuery = new URLSearchParams({ video: "copy" });
+  if (qualityIntent === "original" && selectedSource.sessionLease?.leaseToken && selectedSource.sessionLease?.incarnation) {
+    originalMetadataQuery.set("lease", selectedSource.sessionLease.leaseToken);
+    originalMetadataQuery.set("incarnation", selectedSource.sessionLease.incarnation);
+  }
+  const metadataUrl = qualityIntent === "original" ? exactMetadataUrl+"?"+originalMetadataQuery : file.metadataUrl || exactMetadataUrl;
+  const metadataRequest = requestStartupMediaProbe(
+    signal => fetchJson(metadataUrl, { signal }), { isCurrent: sourceCurrent });
   setPlayerLoading(Math.max(68, state.loadingProgress), "Reading media");
   try {
     // Without video conversion, wait longer for codec details so an unknown
     // format does not immediately select an unavailable encoder.
     const canConvertVideo = serverCanConvertVideo();
-    probedMedia = await waitForStartupMediaProbe(metadataRequest, canConvertVideo ? undefined : { timeoutMs: 15_000 });
-    if (loadId !== playbackLoadRequestId || state.currentSource?.sessionId !== session.id || Number(state.currentSource?.fileIndex) !== Number(file.index)) return false;
+    probedMedia = await waitForStartupMediaProbe(metadataRequest, { timeoutMs: startupMediaProbeBudget({
+      file, qualityIntent, canConvert: canConvertVideo, canPlayType: mime => video.canPlayType(mime),
+    }) });
+    if (!sourceCurrent()) return false;
     if (probedMedia) {
       state.currentMediaProbe = probedMedia;
       state.selectedAudioTrack = preferredAudioTrackIndex(probedMedia);
@@ -495,26 +566,76 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
   } catch (error) {
     console.warn("Could not read media metadata before playback startup:", error);
   }
-  const playbackDecision = await selectBrowserPlaybackWithCapabilities({
+  if (!sourceCurrent()) return false;
+  const recordAdmission = (stage, observation, decision) => {
+    if (!sourceCurrent()) return;
+    const receipt = observation.receipt(decision);
+    selectedSource.videoAdmissionDiagnostics ??= {};
+    selectedSource.videoAdmissionDiagnostics[stage] = { ...receipt, owner: {
+      sessionId: selectedSource.sessionId, infoHash: selectedSource.infoHash, fileIndex: selectedSource.fileIndex,
+      loadId, generation: video.__lvlLoadGeneration ?? null, selectedAudioTrack: state.selectedAudioTrack
+    } };
+  };
+  const startupAudio=state.selectedAudioTrack, startupAudioMode=audioOutputMode;
+  const startupObservation = createPlaybackAdmissionObservation({
     file, media: probedMedia, canPlayType: (mime) => video.canPlayType(mime),
     audioTrackOrder: state.selectedAudioTrack, audioMode: audioOutputMode,
     decodingInfo: window.navigator?.mediaCapabilities?.decodingInfo?.bind(window.navigator.mediaCapabilities),
-    canConvert: serverCanConvertVideo(),
+    canConvert: serverCanConvertVideo(), qualityIntent, originalDirectAvailable: Boolean(probedMedia?.originalDirectAdmission),
   });
-  if (loadId !== playbackLoadRequestId || state.currentSource?.sessionId !== session.id || Number(state.currentSource?.fileIndex) !== Number(file.index)) return false;
-  // The fallback conversion exists for HEVC/HDR files when the OS lacks the
-  // decoder; native play is preferable when Edge advertises compatible support.
+  const playbackDecision = await selectBrowserPlaybackWithCapabilities(startupObservation.options);
+  if (!sourceCurrent() || state.selectedAudioTrack!==startupAudio || audioOutputMode!==startupAudioMode) return false;
+  recordAdmission("startup", startupObservation, playbackDecision);
+  // Route selection uses actual Chromium capabilities, not browser branding.
+  if (playbackDecision.mode === "blocked") {
+    selectedSource.videoQualityAdmitted = false;
+    selectedSource.videoQualityRefusalReason = playbackDecision.reason;
+    selectedSource.videoQualityRefusalSourceReason = playbackDecision.sourceReason || null;
+    playbackMetrics?.selection({ playbackMode: "blocked",
+      playbackReason: playbackDecision.sourceReason || playbackDecision.reason });
+    if (previousSessionLease && previousSessionLease !== session.sessionLease)
+      void releaseTorrentSession(previousSessionLease);
+    setPlayerLoading(100, qualityIntent === "original" ? "Original video unavailable" : "Compatibility playback unavailable",
+      browserPlaybackBlockDetail(playbackDecision, { qualityIntent, canConvert: serverCanConvertVideo() }), { error: true });
+    return false;
+  }
   const needsTranscode = !playbackDecision.direct || (filenameNeedsAudioTranscode && !probedMedia);
   if (!serverCanConvertVideo() && needsTranscode && !playbackDecision.copyVideo) {
+    selectedSource.videoQualityAdmitted = false;
     setPlayerLoading(100, "This video can't play here yet",
       "Its video format needs converting, which LVL on this device can't do yet. Try another source.", { error: true });
     return false;
   }
+  if (qualityIntent === "auto" && needsTranscode && !playbackDecision.copyVideo) {
+    toast(!probedMedia?.video?.codec
+      ? "Original video format is not yet verified. Starting compatibility playback."
+      : "Using compatibility video conversion for this source.",
+    { timeout: 5500 });
+  }
   if (typeof playbackMetrics !== "undefined") playbackMetrics?.selection({ playbackMode: needsTranscode ? (playbackDecision.mode === "remux" ? "remux" : "transcode") : "direct",
     playbackReason: filenameNeedsAudioTranscode && !probedMedia ? "audio-unknown" : playbackDecision.reason });
   const action = needsTranscode ? "transcode" : "stream";
-  const baseUrl = `/api/torrents/${encodeURIComponent(session.id)}/files/${file.index}/${action}`;
-  state.transcodeContext = needsTranscode ? { baseUrl, sessionId: session.id, fileIndex: file.index, audioIndex: state.selectedAudioTrack, copyVideo: playbackDecision.mode === "remux" } : null;
+  const baseUrl = !needsTranscode && qualityIntent==="original"
+    ? originalDirectStreamUrl(selectedSource,probedMedia?.originalDirectAdmission)
+    : `/api/torrents/${encodeURIComponent(session.id)}/files/${file.index}/${action}`;
+  if (!baseUrl) {
+    selectedSource.videoQualityAdmitted = false;
+    if (previousSessionLease && previousSessionLease !== session.sessionLease)
+      void releaseTorrentSession(previousSessionLease);
+    setPlayerLoading(100,"Original video unavailable","Original direct source identity is not available. Retry this source.",{error:true});
+    return false;
+  }
+  if (!needsTranscode && qualityIntent==="original") selectedSource.originalDirectAdmission=probedMedia.originalDirectAdmission;
+  state.currentSource.videoQualityAdmitted = true;
+  state.transcodeContext = needsTranscode ? { baseUrl, sessionId: session.id, fileIndex: file.index, audioIndex: state.selectedAudioTrack,
+    copyVideo: playbackDecision.mode === "remux",
+    ...(qualityIntent === "h264" || playbackDecision.reason === "auto-h264-codec" ? { forceH264: true } : {}) } : null;
+  // Android may time out waiting for FFprobe and start original-copy native
+  // playback before its H.264 SDR metadata arrives. Only that unprobed remux
+  // startup may be reconsidered; never change desktop or an explicit fallback.
+  const lateAndroidCopy = !probedMedia && needsTranscode && playbackDecision.mode === "remux"
+    && (Boolean(window.LvlAndroid) || /\bLVL-Android\//.test(window.navigator?.userAgent || ""));
+  const lateCopyRefinement = lateAndroidCopy ? {} : null;
   const episode = torrentFileIdentity(currentEntry, file, state.currentSource.title).episode;
   let durationMs = Number(file.durationMs) || state.mediaDurationMs || 0;
   state.transcodeBaseOffsetSeconds = needsTranscode ? Math.max(0, Number(startAtSeconds) || 0) : 0;
@@ -529,8 +650,10 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
     startAtSeconds,
   };
   if (needsTranscode) {
-    const opened = await openTranscodeAt(startAtSeconds, { wasPlaying: shouldAutoPlay(), initialize: sourceOptions });
-    if (!opened || loadId !== playbackLoadRequestId) return false;
+    const opened = await openTranscodeAt(startAtSeconds, {
+      wasPlaying: shouldAutoPlay(), initialize: sourceOptions, lateCopyRefinement,
+    });
+    if (!opened || !sourceCurrent()) return false;
     if (!shouldAutoPlay()) {
       if (state.pendingSeek) state.pendingSeek.wasPlaying = false;
       video.pause();
@@ -543,45 +666,44 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
   if (previousSessionLease && previousSessionLease !== session.sessionLease)
     void releaseTorrentSession(previousSessionLease);
   if (!needsTranscode && shouldAutoPlay()) {
+    const directSrc = video.src, directGeneration = video.__lvlLoadGeneration;
+    const ownsDirectDecoder = () => sourceCurrent() && state.currentSource.videoQualityAdmitted
+      && video.dataset.mode === "torrent-direct" && state.transcodeContext === null
+      && video.src === directSrc && video.__lvlLoadGeneration === directGeneration;
     void video.play().then(() => {
       // Play promises can settle after the user paused a still-loading B.
       // Its source/load identity must also still be the one we installed.
-      if (!shouldAutoPlay() && loadId === playbackLoadRequestId
-        && state.currentSource?.sessionId === session.id) video.pause();
+      if (!shouldAutoPlay() && ownsDirectDecoder()) video.pause();
     }).catch((error) => {
       if (error?.name !== "NotAllowedError" || video.muted
-        || loadId !== playbackLoadRequestId || state.currentSource?.sessionId !== session.id
-        || video.dataset.mode !== "torrent-direct" || !shouldAutoPlay()) return;
+        || !ownsDirectDecoder() || !shouldAutoPlay()) return;
       // Same browser policy, but the direct torrent path has no FFmpeg attempt.
       video.muted = true;
       updateCompatControls();
       void video.play().then(() => {
-        if (!shouldAutoPlay() && loadId === playbackLoadRequestId
-          && state.currentSource?.sessionId === session.id) video.pause();
-        if (loadId === playbackLoadRequestId && shouldAutoPlay())
+        if (!shouldAutoPlay() && ownsDirectDecoder()) video.pause();
+        if (ownsDirectDecoder() && shouldAutoPlay())
           toast("Your browser blocked automatic sound. Video is playing muted; use the speaker control to enable audio.", { timeout: 5500 });
       }).catch(() => {});
     });
   } else if (!needsTranscode) video.pause();
   window.setTimeout(async () => {
+    let retainedForNativeStart = false;
     try {
       // Reuse the still-running probe rather than starting another 20s FFprobe
       // simply because the foreground grace period elapsed.
-      const media = probedMedia || await metadataRequest.catch(() => fetchJson(metadataUrl));
-      if (loadId !== playbackLoadRequestId || state.currentSource?.sessionId !== session.id || Number(state.currentSource?.fileIndex) !== Number(file.index)) return;
+      const media = probedMedia || await metadataRequest;
+      if (!media || !sourceCurrent() || state.currentMediaProbe && state.currentMediaProbe!==media) return;
       state.currentMediaProbe = media;
       const subtitlePosition = typeof embeddedSubtitleProbePosition === "function"
         ? embeddedSubtitleProbePosition(startAtSeconds) : startAtSeconds;
       enableDefaultEmbeddedSubtitles(media, subtitlePosition,
         { urgent: subtitlePosition >= 12 });
-      if (!probedMedia && state.selectedAudioTrack === 0) {
-        const wantedIndex = preferredAudioTrackIndex(media);
-        if (wantedIndex > 0) await switchAudioTrack(wantedIndex);
-      }
-      // A pending audio-track switch can yield while the user changes titles.
-      // Never let late metadata from source A replace B's duration/skip marks.
-      if (loadId !== playbackLoadRequestId || state.currentSource?.sessionId !== session.id
-        || Number(state.currentSource?.fileIndex) !== Number(file.index)) return;
+      // Resolve the video route before an automatic audio change can replace
+      // the direct decoder with a different and potentially invalid route.
+      const wantedIndex = !probedMedia && state.selectedAudioTrack === 0
+        ? preferredAudioTrackIndex(media) : state.selectedAudioTrack;
+      if (!sourceCurrent()) return;
       renderSubtitleStyleControls();
       const resolvedDurationMs = Number(media.durationMs) || Math.round(Number(media.durationSeconds || 0) * 1000);
       if (resolvedDurationMs) {
@@ -592,32 +714,99 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
       }
       refreshEpisodeSkipOptions();
       renderPlayerAudioMenu();
-      if (!probedMedia && video.dataset.mode === "transcode" && state.transcodeContext && !state.transcodeContext.copyVideo && !state.transcodeContext.forceH264) {
-        const refined = await selectBrowserPlaybackWithCapabilities({
+      const captureDecisionOwner=()=>({context:state.transcodeContext,track:state.selectedAudioTrack,mode:audioOutputMode,
+        copy:state.transcodeContext?.copyVideo,force:state.transcodeContext?.forceH264,audioIndex:state.transcodeContext?.audioIndex,
+        generation:video.__lvlLoadGeneration,src:video.src,currentSrc:video.currentSrc,
+        seek:state.pendingSeek,media:state.currentMediaProbe,route:video.dataset.mode});
+      const decisionCurrent=owner=>sourceCurrent() && Object.entries(captureDecisionOwner()).every(([key,value])=>owner[key]===value);
+      if (!probedMedia && video.dataset.mode === "transcode" && state.transcodeContext) {
+        const owner=captureDecisionOwner();
+        const observation = createPlaybackAdmissionObservation({
           file, media, canPlayType: (mime) => video.canPlayType(mime),
           audioTrackOrder: state.selectedAudioTrack, audioMode: audioOutputMode,
           decodingInfo: window.navigator?.mediaCapabilities?.decodingInfo?.bind(window.navigator.mediaCapabilities),
+          canConvert: serverCanConvertVideo(), qualityIntent, originalDirectAvailable: Boolean(media?.originalDirectAdmission),
         });
-        if (loadId !== playbackLoadRequestId || state.currentSource?.sessionId !== session.id || Number(state.currentSource?.fileIndex) !== Number(file.index)) return;
-        if (refined.mode === "remux") {
-          // Metadata arrived after initial playback began: restore the full
-          // HEVC/HDR bitstream rather than continuing an avoidable conversion.
-          state.transcodeContext.copyVideo = true;
-          await restartTranscodeAt(absolutePlaybackSeconds(), { wasPlaying: !video.paused });
+        const refined = await selectBrowserPlaybackWithCapabilities(observation.options);
+        if (!decisionCurrent(owner)) return;
+        recordAdmission("lateTranscode", observation, refined);
+        if (refined.mode === "blocked" || (qualityIntent === "auto" && state.transcodeContext.forceH264
+          && (automaticVideoHdrRisk(media) || !serverCanConvertVideo()))) {
+          blockCurrentVideoRoute(selectedSource,
+            "The verified source cannot use the requested video route on this device. Retry or choose another source.");
+          return;
+        }
+        if (qualityIntent === "auto" && refined.mode === "transcode" && state.transcodeContext.copyVideo) {
+          if (state.pendingSeek || video.seeking) {
+            blockCurrentVideoRoute(selectedSource, "The verified format needs a different video route. Retry this source.");
+            return;
+          }
+          const needsNewDecoder = state.transcodeContext.copyVideo === true;
+          state.transcodeContext.copyVideo = false;
+          state.transcodeContext.forceH264 = true;
+          if (needsNewDecoder) await restartTranscodeAt(absolutePlaybackSeconds(), { wasPlaying: !video.paused });
+        }
+        if (!sourceCurrent()) return;
+        if (refined.copyVideo && !state.transcodeContext.forceH264) {
+          if (!state.transcodeContext.copyVideo) {
+            // Preserve the existing late-probe correction for a conversion.
+            // Never replace an explicit pending seek with a late startup
+            // refinement. Future selection/Retry uses the now-known metadata.
+            if (state.pendingSeek || video.seeking) {
+              if (qualityIntent === "auto" && automaticVideoHdrRisk(media))
+                blockCurrentVideoRoute(selectedSource, "The verified HDR format requires an original video route. Retry this source.");
+              return;
+            }
+            state.transcodeContext.copyVideo = true;
+            const opened = await restartTranscodeAt(absolutePlaybackSeconds(), { wasPlaying: !video.paused });
+            if (!sourceCurrent()) return;
+            if (opened === false && qualityIntent === "auto" && automaticVideoHdrRisk(media)) {
+              blockCurrentVideoRoute(selectedSource, "The verified HDR format requires an original video route. Retry this source.");
+              return;
+            }
+          } else {
+            // The current original-copy decoder was native only because its
+            // probe missed startup. The installed attempt holds this until
+            // its own successful complete() boundary, if still current.
+            retainedForNativeStart = lateCopyRefinement?.refine?.(media) === true;
+          }
         }
       }
+      if (!sourceCurrent()) return;
       if (video.dataset.mode === "torrent-direct") {
-        const refined = await selectBrowserPlaybackWithCapabilities({
+        const owner=captureDecisionOwner();
+        const observation = createPlaybackAdmissionObservation({
           file, media, canPlayType: (mime) => video.canPlayType(mime),
-          audioTrackOrder: state.selectedAudioTrack, audioMode: audioOutputMode,
+          audioTrackOrder: wantedIndex, audioMode: audioOutputMode,
           decodingInfo: window.navigator?.mediaCapabilities?.decodingInfo?.bind(window.navigator.mediaCapabilities),
+          canConvert: serverCanConvertVideo(), qualityIntent, originalDirectAvailable: Boolean(media?.originalDirectAdmission),
         });
-        if (loadId !== playbackLoadRequestId || state.currentSource?.sessionId !== session.id || Number(state.currentSource?.fileIndex) !== Number(file.index)) return;
-        if (!refined.direct) await switchAudioTrack(state.selectedAudioTrack, { force: true });
+        const refined = await selectBrowserPlaybackWithCapabilities(observation.options);
+        if (!decisionCurrent(owner)) return;
+        recordAdmission("lateDirect", observation, refined);
+        if (refined.mode === "blocked" || (!refined.copyVideo && !serverCanConvertVideo())) {
+          blockCurrentVideoRoute(selectedSource, "The current format cannot use a verified playback route on this device.");
+          return;
+        }
+        if (!refined.direct) {
+          const installed = await switchAudioTrack(wantedIndex, { force: true, refineVideoRoute: true,
+            forceCompatibilityVideo: refined.mode === "transcode" && qualityIntent === "auto" });
+          if (!installed && decisionCurrent(owner)) {
+            blockCurrentVideoRoute(selectedSource, "The verified video route could not be opened. Retry this source.");
+            return;
+          }
+        }
+      } else if (!probedMedia && sourceCurrent() && !state.pendingSeek && !video.seeking
+        && state.selectedAudioTrack === 0 && wantedIndex > 0) {
+        await switchAudioTrack(wantedIndex);
       }
       updateCompatControls();
     } catch (error) {
       console.warn("Could not read media metadata after playback startup:", error);
+    } finally {
+      // The exact initial native attempt may still be priming when metadata
+      // resolves; its own complete()/failure boundary now owns retirement.
+      if (!retainedForNativeStart) lateCopyRefinement?.cancel?.();
     }
   }, probedMedia ? 0 : 450);
   directAccepted = true;
@@ -658,7 +847,7 @@ function preparePlayerForLibraryLoad(entry, episode, { resumeAtSeconds = 0, onPr
   return pendingSelection;
 }
 
-export async function resolveTorrentMagnet(magnet, onProgress, { timeoutMs = 0, preferredFileIndex = null, signal, releaseOnFailure = true, onSession } = {}) {
+export async function resolveTorrentMagnet(magnet, onProgress, { timeoutMs = 0, preferredFileIndex = null, signal, releaseOnFailure = true, onSession, waitForPeers = false } = {}) {
   signal?.throwIfAborted();
   // The ID exists before the POST, independently of the backend's opaque
   // per-borrower token. If navigation aborts a response body after the server
@@ -729,12 +918,22 @@ export async function resolveTorrentMagnet(magnet, onProgress, { timeoutMs = 0, 
     observerCompleted = Boolean(onSession);
     signal?.throwIfAborted();
     const startedAt = Date.now();
+    let timeoutStart = startedAt;
+    let waitingForPeerData = false;
     // Sessions restored from disk usually need little more than an initial poll.
     let polls = 0;
     while (session.state !== "ready" && session.state !== "error") {
       onProgress?.(session, Math.floor((Date.now() - startedAt) / 1000));
-      if (timeoutMs > 0 && Date.now() - startedAt >= timeoutMs)
-        throw new Error("Torrent metadata timed out. Trying another source may work.");
+      // A user-owned, cancellable Play can continue waiting for metadata from
+      // peers. Once peers arrive, allow a fresh bounded metadata-read interval.
+      // Import operations and automated recovery retain their original limit.
+      const waitingForPeersNow = Boolean(waitForPeers && signal && session.numPeers === 0
+        && (session.state === "resolving" || session.state === "resolving-slow"));
+      if (waitingForPeersNow || waitingForPeerData) timeoutStart = Date.now();
+      waitingForPeerData = waitingForPeersNow;
+      if (timeoutMs > 0 && Date.now() - timeoutStart >= timeoutMs)
+        throw Object.assign(new Error("Torrent metadata timed out. Trying another source may work."),
+          { code: "metadata_timeout", lastPeerCount: Number.isSafeInteger(session.numPeers) ? session.numPeers : null });
       const delay = polls === 0 ? 150 : polls === 1 ? 400 : 1500;
       polls += 1;
       await new Promise((resolve, reject) => {
@@ -746,8 +945,11 @@ export async function resolveTorrentMagnet(magnet, onProgress, { timeoutMs = 0, 
       session = await fetchJson(`/api/torrents/${encodeURIComponent(session.id)}`, { signal });
       if (acquiredLease) session.sessionLease = acquiredLease;
     }
-    if (session.state === "error")
-      throw new Error(session.error || "Torrent metadata could not be resolved.");
+    if (session.state === "error") {
+      const error = new Error(session.error || "Torrent metadata could not be resolved.");
+      if (isDeviceOutOfStorage(session)) error.code = "device_out_of_storage";
+      throw error;
+    }
     return session;
   } catch (error) {
     // The observer/caller handles a failed acquisition only when it actually
@@ -758,43 +960,184 @@ export async function resolveTorrentMagnet(magnet, onProgress, { timeoutMs = 0, 
   }
 }
 
+// A Library selection names a saved torrent file, not an arbitrary file in the
+// newly resolved manifest. Legacy decimal-string indices remain supported;
+// null/empty/boolean values must never resolve to file zero by coercion.
+function savedPlaybackFileIndex(value) {
+  if (typeof value === "string" && /^(?:0|[1-9]\d*)$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function captureSavedPlaybackSelection(library, libraryId, fileIndex) {
+  const index = savedPlaybackFileIndex(fileIndex);
+  if (index === null || typeof libraryId !== "string" || !libraryId || !Array.isArray(library)) return null;
+  const entries = library.filter(item => item?.id === libraryId);
+  if (entries.length !== 1) return null;
+  const entry = entries[0];
+  if (typeof entry.magnet !== "string" || !entry.magnet || !Array.isArray(entry.episodes)) return null;
+  if (Array.isArray(entry.chapterFileIndexes)
+    && !entry.chapterFileIndexes.some(value => savedPlaybackFileIndex(value) === index)) return null;
+  const episodes = entry.episodes.filter(item => savedPlaybackFileIndex(item?.fileIndex) === index);
+  if (episodes.length !== 1) return null;
+  const episode = episodes[0];
+  const entryHash = /^[a-f0-9]{40}$/i.test(entry.id) ? entry.id.toLowerCase() : null;
+  const magnetKey = torrentResourceKey(entry.magnet);
+  const magnetHash = /^[a-f0-9]{40}$/.test(magnetKey || "") ? magnetKey : null;
+  if (!magnetKey || (!entryHash && !magnetHash) || (entryHash && magnetHash && entryHash !== magnetHash)) return null;
+  // Older saved rows may have no byte length; do not invent one. A present
+  // value must be an exact positive safe integer (including legacy strings).
+  const length = episode.length == null ? null : savedPlaybackFileIndex(episode.length);
+  if (episode.length != null && !(length > 0)) return null;
+  return { entry, episode, pin: Object.freeze({ libraryId, index, magnet: entry.magnet,
+    infoHash: entryHash || magnetHash, name: episode.name ?? null, length,
+    catalogId: entry.catalogId ?? null, catalogType: entry.catalogType ?? null,
+    seriesKey: entry.seriesKey ?? null, chapterCode: episode.code ?? null,
+    labelCode: entry.chapterLabels?.[String(index)]?.code ?? null }) };
+}
+
+function currentSavedPlaybackSelection(library, pin) {
+  const current = captureSavedPlaybackSelection(library, pin.libraryId, pin.index);
+  return current && Object.keys(pin).every(key => pin[key] === current.pin[key]) ? current : null;
+}
+
+// Native restart receipts carry exact row identity, never a magnet, URL, or
+// lease. Keep the last selected position in Activity memory even if disk writes
+// are unavailable. The next document must revalidate against hydrated Library.
+let nativeWatchSelection = null;
+const nativeRecoveryKeys = ["libraryId", "index", "infoHash", "name", "length",
+  "catalogId", "catalogType", "seriesKey", "chapterCode", "labelCode"];
+function nativeWatchReceipt(pin, quality, position) {
+  if (!pin || !["auto", "original", "h264"].includes(quality)
+    || !Number.isFinite(position) || position < 0) return null;
+  const receipt = Object.fromEntries(nativeRecoveryKeys.map(key => [key, pin[key]]));
+  return { ...receipt, quality, position };
+}
+function sendNativeWatchReceipt(receipt) {
+  if (typeof window === "undefined" || !window.LvlAndroid?.watchRecovery) return;
+  try { window.LvlAndroid.watchRecovery(receipt ? JSON.stringify(receipt) : ""); } catch {}
+}
+export function clearNativeWatchSelection() {
+  nativeWatchSelection = null;
+  sendNativeWatchReceipt(null);
+}
+function publishNativeWatchSelection(pin, quality, position, loadId) {
+  if (typeof window === "undefined" || !window.LvlAndroid?.watchRecovery) return;
+  const receipt = nativeWatchReceipt(pin, quality, Math.max(0, Number(position) || 0));
+  nativeWatchSelection = receipt ? { receipt, loadId, sentAt: Date.now() } : null;
+  sendNativeWatchReceipt(receipt);
+}
+export function updateNativeWatchPosition(position, { force = false } = {}) {
+  const active = nativeWatchSelection;
+  const source = state.currentSource;
+  if (!active || active.loadId !== playbackLoadRequestId || watchPendingSelection
+    || !viewActive("watch") || state.pendingSeek || source?.kind !== "torrent"
+    || video.readyState < 2 || frame.classList.contains("source-transition")
+    || source.libraryId !== active.receipt.libraryId || source.fileIndex !== active.receipt.index
+    || !Number.isFinite(position) || position < 0) return;
+  const now = Date.now();
+  if (!force && now - active.sentAt < 2000) return;
+  active.sentAt = now;
+  active.receipt = { ...active.receipt, position };
+  sendNativeWatchReceipt(active.receipt);
+}
+export function currentTorrentRetry(source, position, quality) {
+  const selected = captureSavedPlaybackSelection(state.library, source?.libraryId, source?.fileIndex);
+  if (!selected || source?.kind !== "torrent" || selected.pin.infoHash !== source.infoHash
+    || selected.pin.name !== source.fileName) return () => false;
+  const { pin } = selected;
+  return () => {
+    if (!currentSavedPlaybackSelection(state.library, pin)) return false;
+    return playLibraryEpisode(pin.libraryId, pin.index, { resumeAtSeconds: position, qualityIntent: quality });
+  };
+}
+function exactNativeWatchSelection(library, receipt) {
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)
+    || Object.keys(receipt).length !== nativeRecoveryKeys.length + 2
+    || !["auto", "original", "h264"].includes(receipt.quality)
+    || !Number.isFinite(receipt.position) || receipt.position < 0) return null;
+  const current = captureSavedPlaybackSelection(library, receipt.libraryId, receipt.index);
+  return current && nativeRecoveryKeys.every(key => receipt[key] === current.pin[key]) ? current : null;
+}
+export function restoreNativeWatchRecovery(receipt) {
+  const selected = exactNativeWatchSelection(state.library, receipt);
+  if (!selected) {
+    setPlayerLoading(100, "Playback interrupted", "The exact saved source is no longer available. Choose it again in Library.", { error: true });
+    return false;
+  }
+  const { entry, episode, pin } = selected;
+  preparePlayerForLibraryLoad(entry, episode, { resumeAtSeconds: receipt.position });
+  // The selection is shown, not acquired. Native Retry repaired the server;
+  // a separate user click authorizes reopening this exact video.
+  publishNativeWatchSelection(pin, receipt.quality, receipt.position, playbackLoadRequestId);
+  showPlayerSourceRecovery(() => {
+    if (!exactNativeWatchSelection(state.library, receipt)) return false;
+    return playLibraryEpisode(pin.libraryId, pin.index, {
+      resumeAtSeconds: receipt.position, qualityIntent: receipt.quality,
+    });
+  }, "The server restarted. Retry this video to resume playback.");
+  return true;
+}
+
+function resolveSavedPlaybackSelection(library, pin, session, acquiredLease) {
+  const current = currentSavedPlaybackSelection(library, pin);
+  if (!current || !acquiredLease || session?.sessionLease !== acquiredLease || session.id !== acquiredLease.id) return null;
+  if (session?.state !== "ready" || !Array.isArray(session.files)
+    || (pin.infoHash && (typeof session.infoHash !== "string" || session.infoHash.toLowerCase() !== pin.infoHash))) return null;
+  const files = session.files.filter(item => savedPlaybackFileIndex(item?.index) === pin.index);
+  if (files.length !== 1) return null;
+  const file = files[0];
+  if (file.index !== pin.index || file.video !== true || typeof file.name !== "string" || !file.name
+    || !Number.isSafeInteger(file.length) || file.length <= 0
+    || (pin.name !== null && pin.name !== file.name)
+    || (pin.length !== null && pin.length !== file.length)) return null;
+  return { entry: current.entry, file };
+}
+
 export async function playLibraryEpisode(libraryId, fileIndex, {
   resumeAtSeconds = 0, onLoadRequest = null, onIntentStarted = null,
-  parentIntent = null, shouldAutoPlay = null,
+  parentIntent = null, shouldAutoPlay = null, qualityIntent = null,
 } = {}) {
-  const entry = libraryEntryById(libraryId);
-  if (!entry?.magnet) return false;
-  const claim = claimPlaybackIntent("library", { parentIntent, magnet: entry.magnet });
+  const selection = captureSavedPlaybackSelection(state.library, libraryId, fileIndex);
+  if (!selection) return false;
+  const { pin } = selection;
+  const claim = claimPlaybackIntent("library", { parentIntent, magnet: pin.magnet, qualityIntent });
   if (!claim) return false;
   const { intent, requestId: loadId, root } = claim;
   const controller = new AbortController();
   libraryPlaybackResolveController = controller;
-  libraryPlaybackPendingMagnet = entry.magnet;
+  libraryPlaybackPendingMagnet = pin.magnet;
   // A Library intent supersedes a direct selection even if its storage check
   // never settles. Install B's controller first so cleanup waits for B's POST.
   flushAbandonedLibrarySessions();
   let reservedSession = null;
   let playAccepted = false;
-  const buttonSource = entry.episodes?.find((episode) => Number(episode.fileIndex) === Number(fileIndex));
   let pendingSelection = null;
   try {
     // Capture the exact owner before prepare reenters switchView("watch").
     // Callback and preparation errors must also reach the root's finally.
     onIntentStarted?.(intent);
     onLoadRequest?.(loadId);
-    pendingSelection = preparePlayerForLibraryLoad(entry, buttonSource, {
+    if (loadId !== playbackLoadRequestId || !playbackIntentOwner.canContinue(intent) || controller.signal.aborted) return false;
+    const beforePrepare = currentSavedPlaybackSelection(state.library, pin);
+    if (!beforePrepare) throw new Error("The saved video changed. Choose it again in Library.");
+    pendingSelection = preparePlayerForLibraryLoad(beforePrepare.entry, beforePrepare.episode, {
       resumeAtSeconds, onPrepared: (selection) => { pendingSelection = selection; },
     });
-    $("#media-status").textContent = `LIBRARY - RESOLVING ${buttonSource?.code || "VIDEO"}`;
-    const session = await resolveTorrentMagnet(entry.magnet, (current, elapsed) => {
+    // Preparation and callbacks can synchronously replace the selected row or
+    // its intent. Do not dispatch a POST after either authority was retired.
+    if (loadId !== playbackLoadRequestId || !playbackIntentOwner.canContinue(intent) || controller.signal.aborted) return false;
+    if (!currentSavedPlaybackSelection(state.library, pin)) throw new Error("The saved video changed. Choose it again in Library.");
+    publishNativeWatchSelection(pin, capturedVideoQuality(intent), resumeAtSeconds, loadId);
+    $("#media-status").textContent = `LIBRARY - RESOLVING ${beforePrepare.episode?.code || "VIDEO"}`;
+    const session = await resolveTorrentMagnet(pin.magnet, (current, elapsed) => {
       if (loadId !== playbackLoadRequestId || !playbackIntentOwner.canContinue(intent)) return;
       const peerBoost = current.numPeers ? 16 : 0;
       const slowPenalty = current.state === "resolving-slow" ? 4 : 0;
       const percent = Math.min(58, 10 + peerBoost + Math.min(32, elapsed * 4) - slowPenalty);
-      setPlayerLoading(percent, current.numPeers ? "Reading source" : "Finding peers", current.numPeers
-        ? `${current.numPeers} peer${current.numPeers === 1 ? "" : "s"}`
-        : "");
-    }, { preferredFileIndex: Number.isInteger(fileIndex) ? fileIndex : null, timeoutMs: recoveryBusy ? 25_000 : 60_000,
+      const peersKnown = Number.isSafeInteger(current.numPeers) && current.numPeers >= 0;
+      setPlayerLoading(percent, peersKnown && current.numPeers === 0 ? "Waiting for torrent data" : "Reading source",
+        peersKnown && current.numPeers > 0 ? `${current.numPeers} connected peer${current.numPeers === 1 ? "" : "s"}` : "");
+    }, { preferredFileIndex: pin.index, timeoutMs: recoveryBusy ? 25_000 : 60_000, waitForPeers: !recoveryBusy,
       // This caller owns cleanup in finally, AFTER its reservation retires.
       // The resolver cannot DELETE while a replacement's POST is still unknown.
       signal: controller.signal, releaseOnFailure: false, onSession: (session) => {
@@ -804,21 +1147,25 @@ export async function playLibraryEpisode(libraryId, fileIndex, {
         controller.sessionLease = session.sessionLease;
         if (libraryPlaybackResolveController === controller) flushAbandonedLibrarySessions();
       } });
-    if (loadId !== playbackLoadRequestId || !playbackIntentOwner.canContinue(intent)) return false;
+    if (loadId !== playbackLoadRequestId || !playbackIntentOwner.canContinue(intent) || controller.signal.aborted) return false;
+    const resolved = resolveSavedPlaybackSelection(state.library, pin, session, reservedSession?.sessionLease);
+    if (!resolved) throw new Error("The saved video no longer matches the resolved source. Choose it again in Library.");
+    const { entry: currentEntry, file } = resolved;
     setPlayerLoading(62, "Source ready");
-    upsertLibrarySession(session, entry.magnet, {
-      seriesKeyOverride: entry.seriesKey,
-      displayTitleOverride: entry.displayTitle || entry.title,
-      coverUrlOverride: entry.coverUrl || "",
-      catalogId: entry.catalogId || "",
-      catalogType: entry.catalogType || "",
-      sourceMeta: entry.sourceMeta || null,
-      aliases: entry.aliases || [],
+    const refreshed = upsertLibrarySession(session, pin.magnet, {
+      seriesKeyOverride: currentEntry.seriesKey,
+      displayTitleOverride: currentEntry.displayTitle || currentEntry.title,
+      coverUrlOverride: currentEntry.coverUrl || "",
+      catalogId: currentEntry.catalogId || "",
+      catalogType: currentEntry.catalogType || "",
+      sourceMeta: currentEntry.sourceMeta || null,
+      aliases: currentEntry.aliases || [],
     });
-    // A selected torrent file index is a stable byte owner. A same-name file
-    // at another index is not authorization to play different media.
-    const file = session.files.find((item) => Number(item.index) === Number(fileIndex));
-    if (!file) throw new Error("That file is no longer present in this torrent.");
+    if (!refreshed) throw new Error("The saved source could not be refreshed. Choose it again in Library.");
+    const updated = captureSavedPlaybackSelection(state.library, pin.libraryId, pin.index);
+    if (updated?.pin.infoHash === pin.infoHash && updated.pin.name === file.name
+      && updated.pin.length === file.length && loadId === playbackLoadRequestId)
+      publishNativeWatchSelection(updated.pin, capturedVideoQuality(intent), resumeAtSeconds, loadId);
     const played = await playTorrentFile(session, file, {
       startAtSeconds: resumeAtSeconds, requestId: loadId, parentIntent: intent,
       shouldAutoPlay: () => typeof shouldAutoPlay === "function" ? Boolean(shouldAutoPlay(loadId)) : true,
@@ -829,7 +1176,13 @@ export async function playLibraryEpisode(libraryId, fileIndex, {
   } catch (error) {
     if (loadId !== playbackLoadRequestId || !playbackIntentOwner.canContinue(intent) || controller.signal.aborted) return false;
     $("#media-status").textContent = "Couldn't open this source";
-    setPlayerLoading(100, "Couldn't open this source", error.message || "", { error: true });
+    const retryQuality = capturedVideoQuality(intent);
+    const retrySelection = () => {
+      if (!retryQuality || !currentSavedPlaybackSelection(state.library, pin)) return false;
+      return playLibraryEpisode(pin.libraryId, pin.index, { resumeAtSeconds, qualityIntent: retryQuality });
+    };
+    if (isDeviceOutOfStorage(error)) showPlayerStorageRecovery(retrySelection, { requiredFileBytes: pin.length });
+    else showPlayerSourceRecovery(retrySelection, sourceStartupFailureDetail(error));
     console.error(error);
     return false;
   } finally {

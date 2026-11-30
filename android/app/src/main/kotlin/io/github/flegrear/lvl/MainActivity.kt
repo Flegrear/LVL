@@ -31,6 +31,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -56,6 +57,9 @@ class MainActivity : Activity() {
         private const val REQUEST_FILES = 41
         private const val REQUEST_SIGN_IN = 42
         private const val LAST_SIGN_IN_REQUEST = 0x7fff
+        private const val RECOVERY_TIMEOUT_MS = 30_000L
+        private const val STATE_WATCH_RECOVERY = "lvl.watchRecovery"
+        private const val STATE_WATCH_PAYLOAD = "lvl.watchRecoveryPayload"
 
         /** True while LVL is on screen (Android then lets it open the update confirmation). */
         @Volatile var visible = false
@@ -66,10 +70,11 @@ class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val chrome = LvlChromeClient()
     private lateinit var root: FrameLayout
-    private lateinit var web: WebView
+    private var web: WebView? = null
     private lateinit var statusBox: ScrollView
     private lateinit var status: TextView
     private lateinit var retryStartupButton: Button
+    private lateinit var clearVideosRetryButton: Button
     private lateinit var controls: PlaybackControls
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -100,9 +105,33 @@ class MainActivity : Activity() {
     private var pendingSignInChild: ServerService.Child? = null
     private var pendingSignInGeneration = 0
     private var failedMainFrameUrl: String? = null
+    // No app-owned disk writes, bearer or magnet. Android may preserve this
+    // bounded receipt in its saved Activity state during recreation.
+    private val watchRecovery = WatchRecoveryState(WatchRecoveryPayload::validate)
     private var lastFailedMainFrameUrl: String? = null
     private var lastMainFrameFailureAt = 0L
     private var failedMainFrameRetries = 0
+    private var awaitingPageCommit = false
+    // Progress/URL can still describe a prior document after a new load starts.
+    // Match the active view, generation and observed route before accepting a
+    // commit. WebViewClient provides no request ID for concurrent same-URL loads.
+    private data class MainFrameAttempt(
+        val view: WebView, val generation: Int, val id: Long,
+        var route: String?, var started: Boolean = false,
+    )
+    private data class CommittedMainFrame(
+        val view: WebView, val generation: Int, val id: Long, val route: String,
+    )
+    private var mainFrameAttemptId = 0L
+    private var pendingMainFrame: MainFrameAttempt? = null
+    private var committedMainFrame: CommittedMainFrame? = null
+    private var recoveryDeadlineArmed = false
+    private val recoveryDeadline = Runnable {
+        if (!isDestroyed && !isFinishing) {
+            Log.w("LVL-Connection", "event=recovery_timeout phase=$latestHealthPhase")
+            showStartupFailure(R.string.reconnect_failed)
+        }
+    }
 
     private fun startup(event: String) {
         Log.i("LVL-Startup", "event=$event t_ms=${SystemClock.elapsedRealtime()}")
@@ -133,44 +162,16 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState?.getBoolean(STATE_WATCH_RECOVERY, false) == true) {
+            watchRecovery.restore(WatchRecoveryState.Snapshot(savedInstanceState.getString(STATE_WATCH_PAYLOAD)))
+        }
         startup("activity_on_create")
         // Queue the service before creating WebView, which can be expensive on a cold process.
         ServerService.start(this)
         startup("service_launch_requested")
-        WebView.setWebContentsDebuggingEnabled((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
         controls = PlaybackControls(this) { command, value -> sendMedia(command, value) }
 
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        // AndroidX may deliver a WebMessage on a different thread. Keep all
-        // Activity state on its UI thread, and recheck the current lease after
-        // the post so a queued action cannot outlive revoked authority.
-        val nativeOperations = WebBridge(this,
-            { playback -> runOnUiThread { if (currentlyAuthenticated()) onPlayback(playback) } },
-            { runOnUiThread { if (currentlyAuthenticated()) enterPictureInPicture() } },
-            { enabled -> runOnUiThread { if (currentlyAuthenticated()) setAppFullscreen(enabled) } },
-            { enabled -> runOnUiThread { if (currentlyAuthenticated()) setReaderImmersive(enabled) } },
-        )
-        web = WebView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            settings.allowFileAccess = false
-            settings.allowContentAccess = false
-            settings.userAgentString = settings.userAgentString + " LVL-Android/" +
-                packageManager.getPackageInfo(packageName, 0).versionName
-            webViewClient = LvlWebViewClient()
-            webChromeClient = chrome
-            nativeBridgeSupported = TrustedWebBridge.install(this, base,
-                authorized = {
-                    serverReady && navigationStarted && currentlyAuthenticated()
-                },
-                dispatch = { action, args -> nativeOperations.dispatch(action, args) },
-            )
-            setDownloadListener { url, _, contentDisposition, mimeType, _ -> download(url, contentDisposition, mimeType) }
-            visibility = View.INVISIBLE
-        }
-        startup("webview_created")
         status = TextView(this).apply {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -183,6 +184,11 @@ class MainActivity : Activity() {
             text = getString(R.string.retry_start)
             visibility = View.GONE
             setOnClickListener { retryStartup() }
+        }
+        clearVideosRetryButton = Button(this).apply {
+            text = getString(R.string.clear_videos_retry)
+            visibility = View.GONE
+            setOnClickListener { retryStartup(clearCachedVideos = true) }
         }
         val startupLogo = ImageView(this).apply {
             setImageResource(R.drawable.ic_lvl_mark)
@@ -199,12 +205,12 @@ class MainActivity : Activity() {
             })
             addView(status, LinearLayout.LayoutParams(MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(retryStartupButton, LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(clearVideosRetryButton, LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         statusBox = ScrollView(this).apply {
             isFillViewport = true
             addView(startupPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
-        root.addView(web, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(statusBox, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(root)
 
@@ -233,17 +239,123 @@ class MainActivity : Activity() {
             Context.RECEIVER_NOT_EXPORTED,
         )
 
-        if (!nativeBridgeSupported) {
-            status.text = "This Android WebView lacks the secure message channel LVL requires. Update Android System WebView."
-            retryStartupButton.visibility = View.GONE
+        // WebView itself needs disk space. Keep the native recovery screen usable
+        // even when Chromium cannot initialize on the full data partition.
+        if (storageRecoveryNeeded()) {
+            showStartupFailure()
             return
         }
+        if (!prepareWebView()) return
         // Clear a prior Android process's HttpOnly cookie before any navigation.
         // The initial proof request itself contains no LVL bearer.
         clearLocalCookieForStartup()
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(): WebView {
+        val browser = WebView(this)
+        // A queued bridge action from a replaced WebView no longer has authority.
+        val authorized = { web === browser && serverReady && navigationStarted && currentlyAuthenticated() }
+        val nativeOperations = WebBridge(this,
+            { playback -> runOnUiThread { if (authorized()) onPlayback(playback) } },
+            { runOnUiThread { if (authorized()) enterPictureInPicture() } },
+            { enabled -> runOnUiThread { if (authorized()) setAppFullscreen(enabled) } },
+            { enabled -> runOnUiThread { if (authorized()) setReaderImmersive(enabled) } },
+        )
+        browser.apply {
+            setBackgroundColor(Color.BLACK)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.userAgentString = settings.userAgentString + " LVL-Android/" +
+                packageManager.getPackageInfo(packageName, 0).versionName
+            webViewClient = LvlWebViewClient()
+            webChromeClient = chrome
+            nativeBridgeSupported = TrustedWebBridge.install(this, base,
+                authorized = authorized,
+                dispatch = { action, args ->
+                    if (action == "watchRecovery") {
+                        if (args.length() == 1 && args.opt(0) is String && authorized()) {
+                            val current = Uri.parse(browser.url.orEmpty())
+                            if (isLocalUri(current)) watchRecovery.receive(args.getString(0), current.path)
+                        }
+                    } else nativeOperations.dispatch(action, args)
+                },
+            )
+            setDownloadListener { url, _, contentDisposition, mimeType, _ -> download(url, contentDisposition, mimeType) }
+            visibility = View.INVISIBLE
+        }
+        startup("webview_created")
+        return browser
+    }
+
+    private fun disposeWebView() {
+        val browser = web ?: return
+        web = null
+        invalidateMainFrame()
+        fileCallback = null
+        customViewCallback = null
+        chrome.onHideCustomView()
+        setAppFullscreen(false)
+        setReaderImmersive(false)
+        onPlayback(Playback())
+        root.removeView(browser)
+        browser.destroy()
+    }
+
+    private fun storageRecoveryNeeded(): Boolean =
+        ServerService.storageFailure != null || StorageRecovery.isLow(filesDir)
+
+    private fun prepareWebView(): Boolean {
+        if (storageRecoveryNeeded()) {
+            showStartupFailure()
+            return false
+        }
+        val browser = try {
+            WebView.setWebContentsDebuggingEnabled((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+            createWebView()
+        } catch (error: RuntimeException) {
+            Log.w("LVL-Connection", "Couldn't create WebView", error)
+            showStartupFailure(R.string.webview_failed)
+            return false
+        }
+        web = browser
+        root.addView(browser, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        return checkNativeBridge()
+    }
+
+    private fun checkNativeBridge(): Boolean {
+        if (nativeBridgeSupported) return true
+        status.text = "This Android WebView lacks the secure message channel LVL requires. Update Android System WebView."
+        retryStartupButton.visibility = View.GONE
+        clearVideosRetryButton.visibility = View.GONE
+        return false
+    }
+
+    private fun armRecoveryDeadline() {
+        if (recoveryDeadlineArmed) return
+        recoveryDeadlineArmed = true
+        main.postDelayed(recoveryDeadline, RECOVERY_TIMEOUT_MS)
+    }
+
+    private fun cancelRecoveryDeadline() {
+        main.removeCallbacks(recoveryDeadline)
+        recoveryDeadlineArmed = false
+    }
+
+    private fun showReconnectScreen() {
+        web?.visibility = View.INVISIBLE
+        statusBox.visibility = View.VISIBLE
+        status.setText(R.string.reconnecting)
+        retryStartupButton.visibility = View.GONE
+        clearVideosRetryButton.visibility = View.GONE
+        armRecoveryDeadline()
+    }
+
     private fun clearLocalCookieForStartup() {
+        armRecoveryDeadline()
         val mutation = ++cookieMutation
         CookieManager.getInstance().setCookie(
             base, "lvl_access=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
@@ -253,6 +365,7 @@ class MainActivity : Activity() {
                 cookieFailed = true
                 showStartupFailure()
             } else {
+                cancelRecoveryDeadline()
                 waitForServer()
             }
         }
@@ -279,6 +392,41 @@ class MainActivity : Activity() {
             var lastDiagnosticAt = 0L
             var lastDiagnosticKind = ""
             var priorProbeFailed = false
+            data class UiHealthSample(
+                val decision: ActiveConnectionHealth.Decision,
+                val queuedAt: Long,
+                val changed: Boolean,
+            )
+            val uiWork = LatestHealthUiWork<UiHealthSample>()
+            fun publishUi(decision: ActiveConnectionHealth.Decision, changed: Boolean) {
+                if (!uiWork.offer(UiHealthSample(decision, SystemClock.elapsedRealtime(), changed))) return
+                val postedAt = SystemClock.elapsedRealtime()
+                main.post {
+                    val work = uiWork.take() ?: return@post
+                    val eligible = generation == waitGeneration && authenticatedChild === child &&
+                        !isDestroyed && !isFinishing
+                    if (eligible) {
+                        val mainDelay = SystemClock.elapsedRealtime() - postedAt
+                        if (mainDelay >= 1_000L)
+                            Log.w("LVL-Connection", "phase=${work.decision.name} main_delay_ms=$mainDelay")
+                        when (work.decision) {
+                            ActiveConnectionHealth.Decision.WAITING ->
+                                suspendAuthenticatedPage(child, generation, showOverlay = false)
+                            ActiveConnectionHealth.Decision.SUSPEND ->
+                                suspendAuthenticatedPage(child, generation, showOverlay = true)
+                            ActiveConnectionHealth.Decision.TERMINAL -> showStartupFailure()
+                            ActiveConnectionHealth.Decision.RESTORED -> {
+                                if (!cookieReady && !cookiePending && !cookieFailed)
+                                    installAuthenticatedCookie(child)
+                                maybeNavigate()
+                                retryFailedMainFrame(child)
+                                maybeRevealWeb()
+                            }
+                        }
+                    }
+                    if (work.changed) debugUiTransition(work.decision.name, work.queuedAt, generation, eligible)
+                }
+            }
             val observer: ((ServerIdentity.ProbeObservation) -> Unit)? =
                 if (debugConnectionDiagnostics) probeObserver@{ outcome ->
                     val failed = outcome.status != ServerIdentity.ProbeStatus.VERIFIED
@@ -322,52 +470,13 @@ class MainActivity : Activity() {
                             "probe_elapsed_ms=${now - probeStartedAt} child_alive=$childAlive")
                     lastDecision = decision
                 }
-                if (decision != ActiveConnectionHealth.Decision.RESTORED) {
-                    val queuedAt = SystemClock.elapsedRealtime()
-                    main.post {
-                        val eligible = generation == waitGeneration && authenticatedChild === child &&
-                            !isDestroyed && !isFinishing
-                        if (eligible) {
-                            val mainDelay = SystemClock.elapsedRealtime() - queuedAt
-                            if (changed && mainDelay >= 1_000L)
-                                Log.w("LVL-Connection", "phase=${decision.name} main_delay_ms=$mainDelay")
-                            when (decision) {
-                                ActiveConnectionHealth.Decision.WAITING ->
-                                    suspendAuthenticatedPage(child, generation, showOverlay = false)
-                                ActiveConnectionHealth.Decision.SUSPEND ->
-                                    suspendAuthenticatedPage(child, generation, showOverlay = true)
-                                ActiveConnectionHealth.Decision.TERMINAL -> showStartupFailure()
-                                else -> Unit
-                            }
-                        }
-                        if (changed) debugUiTransition(decision.name, queuedAt, generation, eligible)
-                    }
-                    if (decision == ActiveConnectionHealth.Decision.TERMINAL) return@thread
-                    continue
-                }
-                val queuedAt = SystemClock.elapsedRealtime()
-                main.post {
-                    val eligible = generation == waitGeneration && authenticatedChild === child &&
-                        !isDestroyed && !isFinishing
-                    if (eligible) {
-                        val mainDelay = SystemClock.elapsedRealtime() - queuedAt
-                        if (changed && mainDelay >= 1_000L)
-                            Log.w("LVL-Connection", "phase=RESTORED main_delay_ms=$mainDelay")
-                        if (!cookieReady && !cookiePending && !cookieFailed)
-                            installAuthenticatedCookie(child)
-                        maybeNavigate()
-                        retryFailedMainFrame(child)
-                        maybeRevealWeb()
-                    }
-                    if (changed) debugUiTransition("RESTORED", queuedAt, generation, eligible)
-                }
+                publishUi(decision, changed)
+                if (decision == ActiveConnectionHealth.Decision.TERMINAL) return@thread
             }
             if (generation == waitGeneration && authenticatedChild === child) {
                 freshProof.revoke()
-                main.post {
-                    if (generation == waitGeneration && authenticatedChild === child &&
-                        !isDestroyed && !isFinishing) showStartupFailure()
-                }
+                latestHealthPhase = ActiveConnectionHealth.Decision.TERMINAL.name
+                publishUi(ActiveConnectionHealth.Decision.TERMINAL, true)
             }
         }
     }
@@ -379,26 +488,14 @@ class MainActivity : Activity() {
             showStartupFailure()
             return
         }
-        if (connectionSuspended) {
-            if (showOverlay) {
-                web.visibility = View.INVISIBLE
-                statusBox.visibility = View.VISIBLE
-                status.text = getString(R.string.reconnecting)
-                retryStartupButton.visibility = View.GONE
-            }
-            return
-        }
+        if (showOverlay) showReconnectScreen()
+        if (connectionSuspended) return
+        armRecoveryDeadline()
         connectionSuspended = true
         freshProof.revoke()
         cookieReady = false
         cookiePending = true
         val mutation = ++cookieMutation
-        if (showOverlay) {
-            web.visibility = View.INVISIBLE
-            statusBox.visibility = View.VISIBLE
-            status.text = getString(R.string.reconnecting)
-            retryStartupButton.visibility = View.GONE
-        }
         startup("connection_suspended")
         // Keep this document and its local edits mounted. Neither its native
         // bridge nor a new bearer is admitted until fresh child proof returns.
@@ -419,6 +516,7 @@ class MainActivity : Activity() {
 
     private fun installAuthenticatedCookie(child: ServerService.Child) {
         if (!currentlyAuthenticated(child) || cookiePending || cookieReady) return
+        armRecoveryDeadline()
         cookiePending = true
         cookieReady = false
         val mutation = ++cookieMutation
@@ -450,6 +548,7 @@ class MainActivity : Activity() {
 
     private fun retryFailedMainFrame(child: ServerService.Child) {
         val url = failedMainFrameUrl ?: return
+        val browser = web ?: return
         if (!currentlyAuthenticated(child) || !cookieReady || authenticatedChild !== child) return
         if (!isLocalUri(Uri.parse(url))) {
             showStartupFailure()
@@ -459,27 +558,85 @@ class MainActivity : Activity() {
         localNavigationIntent += 1
         // A failed Chromium main-frame request can have replaced the document
         // with an error page. Never reveal that page as the recovered route.
-        web.visibility = View.INVISIBLE
-        statusBox.visibility = View.VISIBLE
-        status.text = getString(R.string.reconnecting)
-        web.loadUrl(url)
+        browser.stopLoading()
+        expectMainFrame(browser, url)
+        showReconnectScreen()
+        browser.loadUrl(url)
         debugUiTransition("MAIN_FRAME_RETRY", SystemClock.elapsedRealtime(), waitGeneration, true)
     }
 
     private fun maybeNavigate() {
+        val browser = web ?: return
         if (!cookieReady || !serverReady || navigationStarted || isDestroyed || isFinishing ||
             !currentlyAuthenticated()) return
         localNavigationIntent += 1
         navigationStarted = true
         startup("webview_navigation")
-        web.loadUrl("$base/home")
+        val target = if (watchRecovery.retryWatch)
+            "$base/watch#lvl-native-recovery=" + Uri.encode(watchRecovery.payload ?: "null")
+        else "$base/home"
+        expectMainFrame(browser, target)
+        armRecoveryDeadline()
+        browser.loadUrl(target)
+    }
+
+    private fun invalidateMainFrame() {
+        mainFrameAttemptId += 1
+        pendingMainFrame = null
+        committedMainFrame = null
+        awaitingPageCommit = false
+    }
+
+    private fun expectMainFrame(view: WebView, url: String? = null) {
+        val id = ++mainFrameAttemptId
+        pendingMainFrame = MainFrameAttempt(view, waitGeneration, id, url)
+        committedMainFrame = null
+        awaitingPageCommit = true
+    }
+
+    private fun sameMainFrameRoute(a: String, b: String): Boolean {
+        val first = Uri.parse(a)
+        val second = Uri.parse(b)
+        // Fragment/history changes do not replace the committed document.
+        return isLocalUri(first) && isLocalUri(second) &&
+            first.encodedPath == second.encodedPath && first.encodedQuery == second.encodedQuery
+    }
+
+    private fun recordMainFrameRoute(view: WebView, url: String, started: Boolean): Boolean {
+        val pending = pendingMainFrame
+        if (pending == null) {
+            expectMainFrame(view, url)
+            pendingMainFrame?.started = started
+            return true
+        }
+        // In particular, never let a delayed start for an older route replace
+        // the explicit startup/Retry/OAuth target (or a newer ordinary load).
+        if (pending.view !== view || pending.generation != waitGeneration ||
+            pending.route?.let { !sameMainFrameRoute(it, url) } == true) return false
+        if (started) pending.started = true
+        return true
+    }
+
+    private fun recordMainFrameRedirect(view: WebView, url: String) {
+        val pending = pendingMainFrame ?: return
+        // Only an observed redirect in the current started load can advance the
+        // accepted route; independent navigations never claim to be redirects.
+        if (pending.view !== view || pending.generation != waitGeneration ||
+            !pending.started || !isLocalUri(Uri.parse(url))) return
+        pending.route = url
     }
 
     private fun maybeRevealWeb() {
+        val browser = web ?: return
+        val committed = committedMainFrame ?: return
+        if (committed.view !== browser || committed.generation != waitGeneration ||
+            committed.id != mainFrameAttemptId || pendingMainFrame != null ||
+            !isLocalUri(Uri.parse(committed.route))) return
         if (!navigationStarted || !currentlyAuthenticated() || !cookieReady || failedMainFrameUrl != null ||
-            !isLocalUri(Uri.parse(web.url.orEmpty())) || web.progress != 100 ||
-            web.visibility == View.VISIBLE) return
-        web.visibility = View.VISIBLE
+            awaitingPageCommit || !isLocalUri(Uri.parse(browser.url.orEmpty())) || browser.progress != 100) return
+        cancelRecoveryDeadline()
+        if (browser.visibility == View.VISIBLE) return
+        browser.visibility = View.VISIBLE
         statusBox.visibility = View.GONE
         startup("webview_visible")
     }
@@ -509,7 +666,16 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        watchRecovery.snapshot()?.let { snapshot ->
+            outState.putBoolean(STATE_WATCH_RECOVERY, true)
+            outState.putString(STATE_WATCH_PAYLOAD, snapshot.payload)
+        }
+    }
+
     override fun onDestroy() {
+        cancelRecoveryDeadline()
         waiting = false
         waitGeneration += 1
         localNavigationIntent += 1
@@ -518,7 +684,8 @@ class MainActivity : Activity() {
         freshProof.revoke()
         try { unregisterReceiver(mediaReceiver) } catch (_: IllegalArgumentException) {}
         controls.release()
-        web.destroy()
+        web?.destroy()
+        web = null
         super.onDestroy()
     }
 
@@ -527,7 +694,7 @@ class MainActivity : Activity() {
         inPictureInPicture = isInPictureInPictureMode
         if (!isInPictureInPictureMode) pictureInPictureEndedAt = SystemClock.uptimeMillis()
         root.requestApplyInsets()
-        web.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.pip($isInPictureInPictureMode)", null)
+        web?.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.pip($isInPictureInPictureMode)", null)
         if (!isInPictureInPictureMode && stopped) sendMedia("pause", null)
     }
 
@@ -551,7 +718,10 @@ class MainActivity : Activity() {
                 generation != waitGeneration || child !== authenticatedChild ||
                 !canNavigateLocally(child, generation)) return
             localNavigationIntent += 1
-            web.loadUrl(callback.toString())
+            web?.let { browser ->
+                expectMainFrame(browser, callback.toString())
+                browser.loadUrl(callback.toString())
+            }
             return
         }
         if (requestCode != REQUEST_FILES) return super.onActivityResult(requestCode, resultCode, data)
@@ -566,6 +736,8 @@ class MainActivity : Activity() {
     }
 
     private fun goBack() {
+        // Even a native-only Back invalidates an outstanding JS Back reply.
+        val intent = ++localNavigationIntent
         if (readerImmersive) {
             setReaderImmersive(false)
             return
@@ -581,20 +753,41 @@ class MainActivity : Activity() {
         val child = authenticatedChild
         val generation = waitGeneration
         if (!canNavigateLocally(child, generation)) return
-        val intent = ++localNavigationIntent
+        val browser = web ?: return
+        val route = browser.url ?: return
+        if (!isLocalUri(Uri.parse(route))) return
+        val documentId = mainFrameAttemptId
         // The page closes a dialog, menu or fullscreen first; only then does Back leave the page.
-        web.evaluateJavascript("(function(){try{return !!(window.lvlAndroid && window.lvlAndroid.back())}catch(e){return false}})()") { handled ->
+        browser.evaluateJavascript("(function(){try{return window.lvlAndroid ? window.lvlAndroid.back() === true : null}catch(e){return null}})()") { handled ->
             // A queued JS callback must not navigate after a newer sign-in,
-            // server replacement, proof expiry or activity teardown.
-            if (intent != localNavigationIntent || !canNavigateLocally(child, generation)) return@evaluateJavascript
-            if (handled == "true") return@evaluateJavascript
-            if (web.canGoBack()) web.goBack() else moveTaskToBack(true)
+            // server replacement, document/route change, proof expiry or teardown.
+            if (intent != localNavigationIntent || web !== browser || stopped ||
+                documentId != mainFrameAttemptId || browser.url != route ||
+                !canNavigateLocally(child, generation)) return@evaluateJavascript
+            if (handled != "false") return@evaluateJavascript
+            val history = browser.copyBackForwardList()
+            val index = history.currentIndex
+            if (index <= 0) {
+                moveTaskToBack(true)
+                return@evaluateJavascript
+            }
+            // WebView.goBack() can skip same-document pushState entries added
+            // without a fresh activation. Explicit JS history traversal visits
+            // the immediately preceding entry and delivers the normal popstate.
+            val previous = history.getItemAtIndex(index - 1)?.url ?: return@evaluateJavascript
+            if (!isLocalUri(Uri.parse(previous))) return@evaluateJavascript
+            // Guard the second dispatch too: a user may have changed routes
+            // while the first evaluateJavascript result was queued.
+            val expected = JSONObject.quote(route)
+            browser.evaluateJavascript(
+                "window.lvlAndroid && window.lvlAndroid.navigateBack($expected)", null
+            )
         }
     }
 
     private fun sendMedia(command: String, value: Double?) {
         val argument = value?.takeIf { it.isFinite() }?.toString() ?: "null"
-        web.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.media(${JSONObject.quote(command)}, $argument)", null)
+        web?.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.media(${JSONObject.quote(command)}, $argument)", null)
     }
 
     private var lastPlayback = Playback()
@@ -630,7 +823,7 @@ class MainActivity : Activity() {
             window.insetsController?.show(WindowInsets.Type.systemBars())
             root.requestApplyInsets()
         }
-        web.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.fullscreen($on)", null)
+        web?.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.fullscreen($on)", null)
     }
 
     // Comic reading hides only Android chrome. It never rotates the screen, changes
@@ -639,7 +832,7 @@ class MainActivity : Activity() {
     private fun setReaderImmersive(on: Boolean) {
         if (isDestroyed || isFinishing) return
         if (on) {
-            val page = runCatching { Uri.parse(web.url ?: "").path }.getOrNull()
+            val page = runCatching { Uri.parse(web?.url.orEmpty()).path }.getOrNull()
             if (page != "/comic" || appFullscreen || customView != null || inPictureInPicture || stopped) return
         }
         if (readerImmersive == on) return
@@ -654,7 +847,7 @@ class MainActivity : Activity() {
             window.insetsController?.show(WindowInsets.Type.systemBars())
             root.requestApplyInsets()
         }
-        web.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.readerImmersive($on)", null)
+        web?.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.readerImmersive($on)", null)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -741,7 +934,7 @@ class MainActivity : Activity() {
                       LvlAndroid.saveDownload(${JSONObject.quote(name)}, blob.type || ${JSONObject.quote(mimeType ?: "")}, data);
                     })().catch((error) => LvlAndroid.downloadFailed(${JSONObject.quote(name)}, String(error && error.message || error)));
                 """.trimIndent()
-                web.evaluateJavascript(script, null)
+                web?.evaluateJavascript(script, null)
             }
             uri.scheme == "https" -> {
                 val destination = Downloads.uniqueDownloadName(name, UUID.randomUUID().toString().replace("-", ""))
@@ -758,7 +951,16 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showStartupFailure() {
+    private fun rememberInterruptedWatch() {
+        // Renderer termination makes its WebView unusable. Capture the last
+        // authenticated route from history/commit callbacks, not a dead view.
+        watchRecovery.interrupted(navigationStarted)
+    }
+
+    private fun showStartupFailure(message: Int = R.string.start_failed) {
+        rememberInterruptedWatch()
+        cancelRecoveryDeadline()
+        invalidateMainFrame()
         connectionSuspended = false
         cookieMutation += 1
         waiting = false
@@ -776,21 +978,41 @@ class MainActivity : Activity() {
         cookiePending = false
         authenticatedChild = null
         navigationStarted = false
-        web.stopLoading()
-        web.loadUrl("about:blank")
-        web.visibility = View.INVISIBLE
-        CookieManager.getInstance().setCookie(
-            base, "lvl_access=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
-        )
+        val storageRecovery = storageRecoveryNeeded()
+        if (storageRecovery) {
+            disposeWebView()
+        } else {
+            web?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                visibility = View.INVISIBLE
+            }
+        }
+        // Cookie persistence can also fail on a full partition. Retry always
+        // clears the old cookie before navigation under fresh child proof.
+        if (web != null || !storageRecovery) runCatching {
+            CookieManager.getInstance().setCookie(
+                base, "lvl_access=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
+            )
+        }
         statusBox.visibility = View.VISIBLE
-        status.text = getString(R.string.start_failed)
+        status.setText(when {
+            ServerService.storageFailure == ServerService.StorageFailure.CLEAR_FAILED -> R.string.clear_videos_failed
+            storageRecovery -> R.string.device_storage_full
+            else -> message
+        })
         // A failed cookie mutation may recover under fresh authenticated proof.
         // Retry creates a new mutation generation; old callbacks are fenced out.
         retryStartupButton.visibility = View.VISIBLE
+        clearVideosRetryButton.visibility = if (storageRecovery) View.VISIBLE else View.GONE
     }
 
-    private fun retryStartup() {
+    private fun retryStartup(clearCachedVideos: Boolean = false) {
         if (isDestroyed || isFinishing) return
+        val deferWebView = clearCachedVideos || storageRecoveryNeeded()
+        cancelRecoveryDeadline()
+        waitGeneration += 1
+        invalidateMainFrame()
         connectionSuspended = false
         cookieFailed = false
         localNavigationIntent += 1
@@ -801,21 +1023,29 @@ class MainActivity : Activity() {
         lastMainFrameFailureAt = 0L
         failedMainFrameRetries = 0
         retryStartupButton.visibility = View.GONE
-        status.text = getString(R.string.starting)
+        clearVideosRetryButton.visibility = View.GONE
+        status.setText(if (clearCachedVideos) R.string.clearing_videos else R.string.starting)
         serverReady = false
         freshProof.revoke()
         cookieReady = false
         cookiePending = false
         authenticatedChild = null
         navigationStarted = false
-        // The old terminal state may remain until Android delivers the start
-        // command. Only a newer service revision can fail this retry.
+        disposeWebView()
+        if (!deferWebView && !prepareWebView()) return
+        // Ignore the old failure until the service processes this Retry.
         ignoredFailureRevision = ServerService.readinessRevision()
-        ServerService.start(this)
-        clearLocalCookieForStartup()
+        val clearRequest = try {
+            ServerService.retry(this, clearCachedVideos)
+        } catch (error: IllegalStateException) {
+            Log.w("LVL-Connection", "Couldn't request a server retry", error)
+            showStartupFailure()
+            return
+        }
+        if (deferWebView) waitForServer(clearRequest) else clearLocalCookieForStartup()
     }
 
-    private fun waitForServer() {
+    private fun waitForServer(clearRequest: Long? = null) {
         val generation = ++waitGeneration
         val previousFailure = ignoredFailureRevision
         ignoredFailureRevision = null
@@ -826,7 +1056,11 @@ class MainActivity : Activity() {
                 // Observe the revision before checking health so a concurrent Node-ready
                 // notification cannot be lost between the check and the subsequent wait.
                 val revision = ServerService.readinessRevision()
-                val child = ServerService.currentChild()
+                // A cache-clear request must be acknowledged by the service
+                // before even a healthy previous generation can satisfy Retry.
+                val clearAccepted = clearRequest?.let { ServerService.clearRetryAccepted(it) }
+                val retryAcknowledged = clearRequest == null || clearAccepted == true
+                val child = if (retryAcknowledged) ServerService.currentChild() else null
                 val authenticated = child != null && runCatching {
                     child.identity.probe(ServerService.PORT)
                 }.getOrDefault(false) && ServerService.isCurrentChild(child)
@@ -836,7 +1070,14 @@ class MainActivity : Activity() {
                         if (!isDestroyed && !isFinishing) {
                             if (generation != waitGeneration || cookieFailed) return@post
                             if (!ServerService.isCurrentChild(child)) {
-                                waitForServer()
+                                waitForServer(clearRequest)
+                                return@post
+                            }
+                            if (web == null) {
+                                // Storage recovery starts with no WebView. Only a
+                                // newly authenticated server permits recreation.
+                                waiting = false
+                                if (prepareWebView()) clearLocalCookieForStartup()
                                 return@post
                             }
                             freshProof.record(child, generation, observedAt, true)
@@ -854,13 +1095,15 @@ class MainActivity : Activity() {
                     }
                     return@thread
                 }
-                val serverStopped = !ServerService.running && ServerService.state.startsWith("The server") &&
-                    (previousFailure == null || revision != previousFailure)
+                val serverStopped = clearAccepted == false ||
+                    (retryAcknowledged && !ServerService.running && ServerService.state.startsWith("The server") &&
+                    (previousFailure == null || revision != previousFailure))
                 val late = SystemClock.elapsedRealtime() > deadline
                 main.post {
                     if (!isDestroyed && !isFinishing && !cookieFailed && generation == waitGeneration) {
                         if (late || serverStopped) showStartupFailure()
-                        else status.text = getString(R.string.starting)
+                        else status.setText(if (ServerService.state == "Clearing cached videos…")
+                            R.string.clearing_videos else R.string.starting)
                     }
                 }
                 if (late || serverStopped) return@thread
@@ -883,9 +1126,23 @@ class MainActivity : Activity() {
     }
 
     private inner class LvlWebViewClient : WebViewClient() {
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            if (view === web) {
+                Log.w("LVL-Connection", "event=webview_renderer_gone crashed=${detail.didCrash()}")
+                rememberInterruptedWatch()
+                disposeWebView()
+                showStartupFailure(R.string.webview_failed)
+            }
+            return true
+        }
+
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+            if (view !== web) return
             val uri = request.url
             if (request.isForMainFrame && uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == ServerService.PORT) {
+                val attempt = pendingMainFrame
+                if (attempt == null || attempt.view !== view || attempt.generation != waitGeneration ||
+                    !attempt.started || attempt.route?.let { sameMainFrameRoute(it, uri.toString()) } != true) return
                 val failingGeneration = waitGeneration
                 Log.w("LVL", "Local page unavailable: ${error.errorCode}")
                 val child = authenticatedChild
@@ -900,6 +1157,10 @@ class MainActivity : Activity() {
                     if (failedMainFrameRetries > 2) showStartupFailure()
                     else {
                         failedMainFrameUrl = attemptedUrl
+                        // Never accept a late commit from the failed request.
+                        pendingMainFrame = null
+                        committedMainFrame = null
+                        awaitingPageCommit = true
                         suspendAuthenticatedPage(child, waitGeneration, showOverlay = true)
                     }
                 } else showStartupFailure()
@@ -911,8 +1172,10 @@ class MainActivity : Activity() {
         }
 
         override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-            if (readerImmersive && Uri.parse(url).path != "/comic") setReaderImmersive(false)
+            if (view !== web) return
             if (isLocalUri(Uri.parse(url))) {
+                if (!recordMainFrameRoute(view, url, started = true)) return
+                if (readerImmersive && Uri.parse(url).path != "/comic") setReaderImmersive(false)
                 if (!currentlyAuthenticated()) {
                     val child = authenticatedChild
                     if (child != null && ServerService.isCurrentChild(child))
@@ -924,19 +1187,54 @@ class MainActivity : Activity() {
             }
         }
 
+        override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+            super.doUpdateVisitedHistory(view, url, isReload)
+            if (view !== web || !navigationStarted || !currentlyAuthenticated()) return
+            val route = Uri.parse(url)
+            if (!isLocalUri(route)) return
+            watchRecovery.recordRoute(route.path)
+        }
+
         override fun onPageCommitVisible(view: WebView, url: String) {
-            if (isLocalUri(Uri.parse(url)) && currentlyAuthenticated())
-                startup("webview_page_committed")
+            if (view !== web || !isLocalUri(Uri.parse(url))) return
+            val attempt = pendingMainFrame ?: return
+            if (attempt.view !== view || attempt.generation != waitGeneration ||
+                !attempt.started || failedMainFrameUrl != null ||
+                attempt.route?.let { sameMainFrameRoute(it, url) } != true) return
+            committedMainFrame = CommittedMainFrame(view, waitGeneration, attempt.id, url)
+            if (currentlyAuthenticated()) watchRecovery.recordRoute(Uri.parse(url).path)
+            pendingMainFrame = null
+            awaitingPageCommit = false
+            if (currentlyAuthenticated()) startup("webview_page_committed")
+            maybeRevealWeb()
         }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            if (view !== web) return true
             val uri = request.url
             if (!request.isForMainFrame) {
                 // Trailer/remote iframes may browse http(s), but child navigation
                 // can never dispatch ACTION_VIEW, a sign-in activity or an intent.
                 return !TrustedWebBridge.allowChildFrameNavigation(uri.scheme)
             }
-            if (isLocalUri(uri)) return !canNavigateLocally(authenticatedChild, waitGeneration)
+            if (isLocalUri(uri)) {
+                if (!canNavigateLocally(authenticatedChild, waitGeneration)) return true
+                // Fragment-only navigation stays in the current document and
+                // does not necessarily get main-frame start/commit callbacks.
+                if (pendingMainFrame == null && committedMainFrame?.view === view &&
+                    sameMainFrameRoute(view.url.orEmpty(), uri.toString())) return false
+                if (request.isRedirect) {
+                    // A server redirect may change the route of the active load,
+                    // but an unrelated delayed page-start cannot do so.
+                    recordMainFrameRedirect(view, uri.toString())
+                } else {
+                    val pending = pendingMainFrame
+                    if (pending == null || pending.view !== view || pending.generation != waitGeneration ||
+                        pending.route?.let { !sameMainFrameRoute(it, uri.toString()) } == true)
+                        expectMainFrame(view, uri.toString())
+                }
+                return false
+            }
             // AniList's sign-in must come back to LVL's page in this WebView, so it opens in
             // LVL's sign-in screen rather than the browser.
             if (SignInActivity.handles(uri)) {
@@ -965,7 +1263,7 @@ class MainActivity : Activity() {
         }
 
         override fun onPageFinished(view: WebView, url: String) {
-            if (isLocalUri(Uri.parse(url)) && navigationStarted &&
+            if (view === web && isLocalUri(Uri.parse(url)) && navigationStarted &&
                 currentlyAuthenticated()) {
                 startup("webview_page_finished")
                 maybeRevealWeb()

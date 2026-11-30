@@ -13,6 +13,7 @@ import { fetchJson } from "../app/http.js";
 import { navigateWatchToLibrary, switchView } from "../app/navigation.js";
 import { closePopupMenu, contextMenuPosition, isNativeTextMenuTarget, openPopupMenu, wirePopupMenu } from "../ui/popup-menu.js";
 import { playerLoadingLibraryId, resumePlayback, seekPlayerTo, setPlayerLoadingTitle } from "../player/player-core.js";
+import { continuationVideoQuality } from "../player/video-quality-intent.js";
 import { playLibraryEpisode, watchPendingSelection } from "../player/torrent-playback.js";
 import {
   currentLibraryEpisode, explicitlyUnwatchedChapter, flushAniListUnwatches, markTitleChapterWatched,
@@ -40,7 +41,12 @@ import { compareLibrarySourceRefsByPeers } from "../catalog/catalog-search.js";
 export function syncWatchEpisodeHeight() {
   const layout = $("#watch-player-layout");
   const height = frame?.getBoundingClientRect().height || 0;
-  if (layout && height > 0) layout.style.setProperty("--watch-episode-player-height", `${Math.round(height)}px`);
+  if (layout && height > 0) {
+    const value = `${Math.round(height)}px`;
+    if (layout.style.getPropertyValue("--watch-episode-player-height") !== value
+      || layout.style.getPropertyPriority("--watch-episode-player-height") !== "")
+      layout.style.setProperty("--watch-episode-player-height", value);
+  }
 }
 
 export function updateChapterButtons() {
@@ -240,6 +246,49 @@ function renderWatchInfo(series, entry) {
   refreshImages(info);
   refreshImages(rail);
   if (!state.homeLoaded) void loadHomeCatalog();
+}
+
+// Called only after a periodic Continue Watching save for the same playing
+// episode. Preserve the already-rendered catalog, season/source actions,
+// scroll/focus and thumbnails; structural and completion changes still use
+// renderWatchChapters(). No new network requests or layout measurements.
+export function refreshWatchPlaybackChapterProgress() {
+  const root = $("#watch-chapters");
+  if (!root || root.hidden) return;
+  const source = state.currentSource;
+  if (!source?.libraryId || source.fileIndex === null || source.fileIndex === undefined) return;
+  const current = [...watchChapterActions.entries()].find(([, action]) => action.current
+    && action.entry?.id === source.libraryId);
+  // Another season may be selected: its visible cards do not depend on the
+  // current episode's partial percent, and selecting a season fully rerenders.
+  if (!current) return;
+  const [code, action] = current;
+  if (watchChaptersSourceKey !== `${action.series.routeKey || action.series.key}:${source.libraryId}:${source.fileIndex}`) {
+    renderWatchChapters();
+    return;
+  }
+  const body = $("#watch-chapters-body");
+  if (!body) return;
+  const card = [...body.querySelectorAll(".watch-episode[data-watch-episode-code]")]
+    .find((item) => item.dataset.watchEpisodeCode === code);
+  if (!card) return;
+  const status = watchEpisodeStatus(action.series, { code, stored: action.saved });
+  if (card.classList.contains("is-watched") !== status.watched) {
+    renderWatchChapters();
+    return;
+  }
+  if (status.watched) return; // Full render already owns watched badges/counts.
+  const thumbBar = card.querySelector(".lib-chapter-progress > span");
+  const textBar = card.querySelector(".watch-episode__progress > span");
+  if ((status.percent > 0 && (!thumbBar || !textBar))
+    || (status.percent === 0 && (thumbBar || textBar))) {
+    renderWatchChapters(); // Progress bar added/removed: structural transition.
+    return;
+  }
+  if (status.percent <= 0) return;
+  const width = `${status.percent}%`;
+  if (thumbBar.style.width !== width) thumbBar.style.width = width;
+  if (textBar.style.width !== width) textBar.style.width = width;
 }
 
 export function renderWatchChapters() {
@@ -593,14 +642,14 @@ export function wireWatchChapters() {
         const source = chosen.ref;
         const resume = chapterWatchStatus(action.catalog?.stored?.sources || [source]).resume;
         const resumeAtSeconds = resume ? Math.max(0, (resume.positionMs - 5000) / 1000) : 0;
-        void playLibraryEpisode(source.entry.id, Number(source.episode.fileIndex), { resumeAtSeconds });
+        void playLibraryEpisode(source.entry.id, Number(source.episode.fileIndex), { resumeAtSeconds, qualityIntent: continuationVideoQuality(state.currentSource) });
       } else if (action.catalog && action.list) {
         const view = {
           meta: { id: watchCatalogIdFor(action.series) || action.entry.catalogId, type: "series",
             name: action.entry.displayTitle || action.entry.title, poster: action.entry.coverUrl || "", aliases: action.entry.aliases || [] },
           seasons: action.list.seasons,
         };
-        void addCatalogChapterSource(view, action.catalog, chosen.stream, { play: true, quiet: true })
+        void addCatalogChapterSource(view, action.catalog, chosen.stream, { play: true, quiet: true, qualityIntent: continuationVideoQuality(state.currentSource) })
           .catch((error) => toast(error.message || "Could not play this episode source", { tone: "error" }));
       }
       renderWatchChapters();
@@ -642,7 +691,7 @@ export function wireWatchChapters() {
       const code = action.catalog?.code || action.best.episode.code;
       const resume = chapterWatchStatus(action.catalog?.stored?.sources || [action.best]).resume;
       const resumeAtSeconds = chapterResumeMs(resume, action.series, code) / 1000;
-      void playLibraryEpisode(action.best.entry.id, Number(action.best.episode.fileIndex), { resumeAtSeconds });
+      void playLibraryEpisode(action.best.entry.id, Number(action.best.episode.fileIndex), { resumeAtSeconds, qualityIntent: continuationVideoQuality(state.currentSource) });
     } else if (action.catalog && action.list) {
       void playCatalogNeighbor({ entry: action.entry, list: action.list }, action.catalog);
     }

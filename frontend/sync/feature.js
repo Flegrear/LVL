@@ -16,7 +16,11 @@ const OPTIONS = [
   { id: "folder", label: "A folder", ready: false, text: "Pick a folder that Syncthing, Google Drive or OneDrive already syncs, and LVL keeps the copy there." },
 ];
 // GitHub fills in the token's name and permission; the repository is chosen on the page.
-const NEW_TOKEN_URL = "https://github.com/settings/personal-access-tokens/new?name=LVL%20sync&description=LVL%20sync%2C%20only%20the%20lvl-sync%20repository&contents=write";
+const syncRepoName = (status) => status.repoName || "lvl-sync";
+const newTokenUrl = (repo) => {
+  const description = encodeURIComponent(`LVL sync, only the ${repo} repository`);
+  return `https://github.com/settings/personal-access-tokens/new?name=LVL%20sync&description=${description}&contents=write`;
+};
 
 const ago = (ms) => {
   if (!ms) return "Not yet";
@@ -31,7 +35,7 @@ const line = (text, { error = false, busy = false } = {}) => (text
   ? `<p class="ui-status${error ? " ui-status--error" : ""}"${error ? ' role="alert"' : ""}>${busy ? '<span class="sync-spinner" aria-hidden="true"></span>' : ""}<span>${esc(text)}</span></p>` : "");
 const errorLine = (status) => line(status.lastError, { error: true });
 const field = (label, input) => `<label class="settings-field"><span>${esc(label)}</span>${input}</label>`;
-const repoLink = (status) => (status.repo ? `<a class="sync-repo" href="https://github.com/${esc(status.repo)}" target="_blank" rel="noopener noreferrer">${esc(status.repo)}</a>` : "lvl-sync");
+const repoLink = (status) => (status.repo ? `<a class="sync-repo" href="https://github.com/${esc(status.repo)}" target="_blank" rel="noopener noreferrer">${esc(status.repo)}</a>` : esc(syncRepoName(status)));
 
 function syncStatusText(status) {
   if (document.getElementById("library-persistence-conflict"))
@@ -59,12 +63,13 @@ const steps = (list) => `<ol class="sync-steps">${list.map((item, n) => `<li cla
   + `<span class="sync-step__mark" aria-hidden="true">${item.done ? icon("check") : n + 1}</span>`
   + `<span class="sync-step__text"><strong>${esc(item.title)}</strong>${item.text ? `<small>${esc(item.text)}</small>` : ""}</span>`
   + (item.action || "") + "</li>").join("")}</ol>`;
-const createRepoStep = (status) => ({ title: "Create the repository lvl-sync", text: "Private, in your GitHub account. The page opens filled in.", action: external(status.newRepoUrl, "Create") });
+const createRepoStep = (status) => ({ title: `Create the repository ${syncRepoName(status)}`, text: "Private, in your GitHub account. The page opens filled in.", action: external(status.newRepoUrl, "Create") });
 
 function tokenSetup(status) {
+  const repo = syncRepoName(status);
   return steps([
     createRepoStep(status),
-    { title: "Create a token for it", text: "Under Repository access choose Only select repositories › lvl-sync. Contents: Read and write.", action: external(NEW_TOKEN_URL, "Create") },
+    { title: "Create a token for it", text: `Under Repository access choose Only select repositories › ${repo}. Contents: Read and write.`, action: external(newTokenUrl(repo), "Create") },
     { title: "Paste the token", text: "It stays on this device and is only sent to GitHub." },
   ]) + `<form class="sync-form" data-sync-form="token" autocomplete="off">`
     + field("Token", '<input name="token" type="password" data-focus-key="sync-token" autocomplete="off" spellcheck="false" placeholder="github_pat_…" required />')
@@ -100,16 +105,17 @@ function githubPanel(status, ui) {
   }
   if (status.step === "device") {
     const minutes = Math.max(0, Math.round((status.device.expiresAt - Date.now()) / 60000));
-    return `<p class="settings-hint">Enter this code on GitHub to let LVL use lvl-sync.</p>`
+    return `<p class="settings-hint">Enter this code on GitHub to let LVL use ${esc(syncRepoName(status))}.</p>`
       + `<div class="sync-code"><span>${esc(status.device.userCode)}</span>${action("Copy", "copy", "ghost")}</div>`
       + `<div class="settings-actions">${external(status.device.verificationUri, "Open GitHub", "primary")}${action("Cancel", "cancel", "ghost")}</div>`
       + line(`Waiting for GitHub. The code works for ${minutes} more min.`, { busy: true }) + errorLine(status);
   }
   if (status.step === "repo") {
-    if (!status.repoMissing) return account(status) + line("Looking for lvl-sync…", { busy: true }) + errorLine(status);
-    return account(status) + `<p class="settings-hint">LVL can't see a repository named lvl-sync in this account yet.</p>`
+    const repo = syncRepoName(status);
+    if (!status.repoMissing) return account(status) + line(`Looking for ${repo}…`, { busy: true }) + errorLine(status);
+    return account(status) + `<p class="settings-hint">LVL can't see a private repository named ${esc(repo)} in this account yet.${status.mode === "token" ? " Check that your token has access to it and Contents: Read and write." : ""}</p>`
       + steps([createRepoStep(status), ...(status.mode === "token" ? [] : [{ title: "Give LVL access to it",
-        text: "Only select repositories › lvl-sync › Install.", action: status.installUrl ? external(status.installUrl, "Open") : "" }])])
+        text: `Only select repositories › ${repo} › Install.`, action: status.installUrl ? external(status.installUrl, "Open") : "" }])])
       + `<div class="settings-actions">${action("Check again", "find", "primary")}</div>` + errorLine(status);
   }
   if (status.step === "options") {
@@ -179,7 +185,7 @@ function view(status, ui) {
 
 async function appStateRequest(path, body) {
   const response = await fetch(`/api/app-state/${path}`, body === undefined
-    ? { headers: { Accept: "application/json" } }
+    ? { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(8_000) }
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -192,7 +198,7 @@ async function appStateRequest(path, body) {
 
 
 async function call(path, body) {
-  const response = await fetch(`/api/sync/${path}`, body === undefined ? { headers: { Accept: "application/json" } }
+  const response = await fetch(`/api/sync/${path}`, body === undefined ? { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(8_000) }
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -221,10 +227,12 @@ function mount(card, ctx) {
   const body = card.querySelector(".settings-sync-body");
   const badge = card.querySelector(".settings-sync-badge");
   const actionFeedback = card.querySelector("[data-sync-action-error]");
-  let status = { step: "start" };
+  let status = { step: "loading" };
+  let statusError = "";
   const ui = { choice: localStorage.getItem(CHOICE_KEY) || "", showToken: false, encrypt: false, renew: true,
     legacySummary: null, legacyReview: null, legacyPage: 0 };
   let shown = "";
+  let shownStep;
   let timer = 0;
   let finding = false;
   let intent = 0;
@@ -241,17 +249,21 @@ function mount(card, ctx) {
   const onVisibleTab = () => card.isConnected && !card.closest('[role="tabpanel"][hidden]');
   const render = ({ discardSubmittedDraft = false } = {}) => {
     if (!onVisibleTab()) return;
-    // A later status poll or action failure must not discard unsent credentials,
-    // even if focus moved to another control while the response was pending.
+    // Preserve drafts while their form is current. An authoritative step change
+    // can make an old form invalid, including when another window connects.
     const editables = [...body.querySelectorAll('input[type="password"], input[type="text"], input:not([type]), textarea')];
-    if (!discardSubmittedDraft && (editables.includes(document.activeElement) || editables.some((input) => input.value))) return;
-    const markup = view(status, ui);
+    if (!discardSubmittedDraft && status.step === shownStep
+      && (editables.includes(document.activeElement) || editables.some((input) => input.value))) return;
+    const markup = status.step === "loading"
+      ? line(statusError || "Checking sync status…", { error: Boolean(statusError), busy: !statusError })
+      : view(status, ui);
     if (markup === shown) return;
     const previous = card.ownerDocument.activeElement;
     const owned = body.contains(previous);
     const key = owned ? previous.getAttribute("data-focus-key") : null;
     const ticket = captureFocus(body);
     shown = markup;
+    shownStep = status.step;
     body.innerHTML = markup;
     const candidates = key === null ? [] : [...body.querySelectorAll("[data-focus-key]")]
       .filter((node) => node.getAttribute("data-focus-key") === key);
@@ -261,7 +273,7 @@ function mount(card, ctx) {
     if (owned && !sameAction && heading) heading.tabIndex = -1;
     ticket.restore({ fallback: owned && !sameAction ? heading : null });
     if (badge) {
-      badge.textContent = status.step === "ready" ? "On" : status.step === "start" ? "" : "Setting up";
+      badge.textContent = status.step === "ready" ? "On" : ["loading", "start"].includes(status.step) ? "" : "Setting up";
       badge.hidden = !badge.textContent;
     }
   };
@@ -269,26 +281,37 @@ function mount(card, ctx) {
     const requestIntent = intent;
     const requestRevision = ++refreshRevision;
     const isCurrent = () => onVisibleTab() && requestIntent === intent && requestRevision === refreshRevision;
+    let next;
     try {
-      const next = await call("status");
+      next = await call("status");
+    } catch {
       if (!isCurrent()) return;
-      // A healthy GET proves transport health, not recovery of pending edits.
-      // Only a successful recovery action or completed sign-in clears its error.
-      if (!recoveryActionError || status.step === "device" && next.step === "ready") {
-        actionError = "";
-        recoveryActionError = false;
-        showActionError();
-      }
-      status = next;
-      const summary = await appStateRequest("bootstrap-recovery?summary=1");
+      statusError = "Sync status is unavailable. Retrying…";
+      if (status.step !== "loading") status = { ...status, lastError: statusError };
+      render();
+      return;
+    }
+    if (!isCurrent()) return;
+    statusError = "";
+    // A healthy poll can replace an obsolete step. It does not clear
+    // a failed action while the user is still working on the same step.
+    if (status.step !== next.step
+      && (!recoveryActionError || status.step === "device" && next.step === "ready")) {
+      actionError = "";
+      recoveryActionError = false;
+      showActionError();
+    }
+    status = next;
+    render();
+
+    // Library recovery is independent of the sync wizard and can load later.
+    const summaryRequest = appStateRequest("bootstrap-recovery?summary=1").then((summary) => {
       if (!isCurrent()) return;
       ui.legacySummary = summary;
       if (!summary.pending) { ui.legacyReview = null; ui.legacyPage = 0; }
-    } catch (error) {
-      if (!isCurrent()) return;
-      status = { ...status, lastError: actionError || error.message };
-    }
-    // LVL looks for lvl-sync by itself after sign-in, and again while it isn't there.
+      render();
+    }, () => {});
+
     if (status.step === "repo" && !finding) {
       finding = true;
       try {
@@ -305,6 +328,7 @@ function mount(card, ctx) {
       } finally { finding = false; }
     }
     render();
+    await summaryRequest;
   };
   const loop = () => {
     window.clearTimeout(timer);
@@ -484,7 +508,7 @@ function mount(card, ctx) {
         const sure = await confirmDialog({ title: pending ? "Archive pending sync before disconnecting?" : "Disconnect sync on this device?",
           confirmLabel: pending ? "Archive and disconnect" : "Disconnect",
           text: pending ? "The unfinished journal and local sync edits will be archived on this device for later recovery. Reconnect the original account when you restore the archive. The remote copy and your Library remain intact."
-            : "Your data on this device stays, and so does the copy in lvl-sync. You can connect again at any time." });
+            : "Your data on this device stays, and so does the copy on GitHub. You can connect again at any time." });
         if (sure) { ui.showToken = false; ui.encrypt = false; return call("disconnect", { pending: pending ? "archive" : "reject" }); }
       }
       else if (name === "archive-disconnect") {
@@ -502,6 +526,7 @@ function mount(card, ctx) {
       }
     });
   });
+  render();
   loop();
   return loop;
 }

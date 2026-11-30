@@ -2,6 +2,7 @@
 // MangaDex calls LVL still uses as catalog data: new-chapter notices and volume
 // covers. MangaDex is no longer a reading source.
 import fs from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { sniffImage } from "../reader/pages.js";
@@ -11,6 +12,7 @@ import { createImageCacheOwnership } from "./image-cache-ownership.js";
 import { normalizeUnitNumber } from "../../shared/reading/units.js";
 
 const MAX_IMAGE = 25 * 1024 * 1024;
+const LINK_UNAVAILABLE = new Set(["EACCES", "EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV"]);
 
 // Container completeness checks reject the common cached truncations that
 // retain a valid magic header. Not a full codec decode or pixel integrity proof.
@@ -89,6 +91,32 @@ export function createImageCache({ dir, maxBytes = 1024 ** 3,
     return { buffer, type };
   };
 
+  // A fallback copy is not an atomic hard link. Before attaching any proof,
+  // read the exclusively created target through its own file descriptor and
+  // prove that its stable regular inode contains the exact validated bytes.
+  async function copiedBlobMatches(target, buffer, type) {
+    let handle;
+    try {
+      const before = await fs.lstat(target);
+      if (!safeStat(before) || before.size !== buffer.length) return false;
+      handle = await fs.open(target, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+      const opened = await handle.stat();
+      if (!sameStat(before, opened)) return false;
+      const actual = await handle.readFile();
+      const afterRead = await handle.stat();
+      if (!sameStat(opened, afterRead) || actual.length !== buffer.length
+        || sha(actual) !== sha(buffer) || sniffImage(actual) !== type
+        || !completeImageContainer(actual)) return false;
+      return sameStat(before, await fs.lstat(target));
+    } catch {
+      // Verified fetched bytes are still usable, but a questionable disk blob
+      // must not become a cache authority.
+      return false;
+    } finally {
+      await handle?.close();
+    }
+  }
+
   async function readProof(key) {
     try {
       const target = pointer(key);
@@ -144,14 +172,28 @@ export function createImageCache({ dir, maxBytes = 1024 ** 3,
       // Rename replaces an existing target on supported filesystems. Another
       // process or a forced nonce collision may already own this incarnation;
       // an exclusive same-directory hard link fails closed with EEXIST.
+      let copied = false;
       try { await fs.link(imageTemp, target); }
       catch (error) {
-        // Some removable/network filesystems cannot make hard links.
-        // Display the freshly verified page without publishing a cache proof.
-        if (["EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes(error?.code))
-          return { buffer, type };
-        throw error; // EEXIST means an existing incarnation must never change.
+        if (!LINK_UNAVAILABLE.has(error?.code))
+          throw error; // EEXIST and unknown failures never replace an incarnation.
+        // Android app-private storage can reject hard links with EACCES.
+        // A wx copy retains no-clobber semantics, including nonce collisions.
+        // If even exclusive creation is denied, serve validated bytes uncached.
+        await owner.assertOwner(lease);
+        try {
+          await fs.writeFile(target, buffer, { flag: "wx" });
+          copied = true;
+        } catch (copyError) {
+          if (LINK_UNAVAILABLE.has(copyError?.code)) return { buffer, type };
+          throw copyError; // In particular, never hide EEXIST.
+        }
       }
+      // Failed or incomplete copies are left unproven, never cleaned up by
+      // pathname: another owner may have claimed/replaced this incarnation.
+      if (copied && !(await copiedBlobMatches(target, buffer, type)))
+        return { buffer, type };
+      await owner.assertOwner(lease);
       const proof = { version: 3, keyDigest: sha(String(key)),
         sourceRevision: sha(String(key)), incarnation, length: buffer.length,
         digest: sha(buffer), type };

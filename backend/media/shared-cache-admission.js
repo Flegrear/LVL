@@ -17,11 +17,17 @@ export function createSharedCacheReservation({ sessionsRoot, allowance }) {
   }
   let balance = 0;
   let closed = false;
+  let reservationsCancelled = false;
   let cancelPending;
   const cancelled = new Promise(resolve => { cancelPending = resolve; });
+  const cancelReservations = () => {
+    if (reservationsCancelled) return;
+    reservationsCancelled = true;
+    cancelPending();
+  };
   const lease = {
     async reserve(bytes) {
-      if (closed || !Number.isSafeInteger(bytes) || bytes <= 0) return false;
+      if (closed || reservationsCancelled || !Number.isSafeInteger(bytes) || bytes <= 0) return false;
       // Serialize the allowance read AND reservation write across producers.
       // A different writer must see this pending lease even if it has not
       // created its output file yet.
@@ -41,7 +47,7 @@ export function createSharedCacheReservation({ sessionsRoot, allowance }) {
       }
       let activeAllowanceStillRunning = false;
       try {
-        if (closed) return false;
+        if (closed || reservationsCancelled) return false;
         const request = state.reserved + bytes;
         if (!Number.isSafeInteger(request)) return false;
         // A quota callback that has ACTUALLY started may have side effects,
@@ -59,7 +65,7 @@ export function createSharedCacheReservation({ sessionsRoot, allowance }) {
           void settledAllowance.then(() => unlock());
           return false;
         }
-        if (closed) return false;
+        if (closed || reservationsCancelled) return false;
         if (outcome.failed) return false;
         const gate = outcome.gate;
         if (gate?.allowed !== true || (Number.isFinite(gate.availableBytes)
@@ -80,10 +86,14 @@ export function createSharedCacheReservation({ sessionsRoot, allowance }) {
       state.reserved -= bytes;
       return true;
     },
+    // Stop waiting for new admission without surrendering the bytes already
+    // granted to an active physical write. The owner can consume those bytes
+    // after the write returns, then release only after its handle closes.
+    cancelReservations,
     release() {
       if (closed) return;
       closed = true;
-      cancelPending();
+      cancelReservations();
       state.reserved -= balance;
       balance = 0;
     },

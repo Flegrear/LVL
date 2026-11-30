@@ -1,6 +1,15 @@
 // Spanish strings for Comics and the reader, registered through the feature host.
 export const COMICS_ES = Object.freeze({
   "Browse a source": "Explorar una fuente", "Choose a provider to see its titles.": "Elegí una fuente para ver sus títulos.",
+  Updates: "Actualizaciones", Discover: "Descubrir",
+  "Updates for manga you are reading": "Capítulos nuevos de los mangas que estás leyendo",
+  "No new chapters for comics you are reading.": "No hay capítulos nuevos de los cómics que estás leyendo.",
+  "{count} comics with new chapters": "{count} cómics con capítulos nuevos",
+  "{count} new chapters": "{count} capítulos nuevos",
+  "New chapter": "Capítulo nuevo", "Open chapters": "Abrir capítulos",
+  "Couldn't load chapter updates.": "No se pudieron cargar las actualizaciones de capítulos.",
+  "Couldn't read chapter updates.": "No se pudieron leer las actualizaciones de capítulos.",
+  "Couldn't load sources.": "No se pudieron cargar las fuentes.",
   "Choose source": "Elegir fuente", "Browse mode": "Modo de exploración", Popular: "Populares", Latest: "Recientes",
   "Search this source": "Buscar en esta fuente", "Source title": "Título de la fuente",
   "Add to Library": "Agregar a la biblioteca", "Choose a source to browse.": "Elegí una fuente para explorar.",

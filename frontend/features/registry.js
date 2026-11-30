@@ -6,6 +6,12 @@
 // entry in backend/features/registry.js, not in server.js.
 import { comicsFeature } from "../comics/feature.js";
 import { phoneLayoutFeature } from "../phone/phone-layout.js";
+import { androidSectionsEnabled, androidSectionsFeature } from "../phone/android-sections.js";
 import { syncFeature } from "../sync/feature.js";
 
-export const CLIENT_FEATURES = Object.freeze([comicsFeature, phoneLayoutFeature, syncFeature]);
+// The Android-only shell must never change desktop or ordinary browser-phone UI.
+export const CLIENT_FEATURES = Object.freeze([
+  comicsFeature, phoneLayoutFeature,
+  ...(androidSectionsEnabled() ? [androidSectionsFeature] : []),
+  syncFeature,
+]);

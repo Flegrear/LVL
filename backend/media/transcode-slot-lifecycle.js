@@ -47,15 +47,19 @@ export function waitForChildStdioDrain(child, {
     let afterExit = null;
     let exited = false;
     let exitCode = null;
+    let failed = false;
     const streams = [child.stdout, child.stderr].filter(stream =>
       stream && typeof stream.on === 'function');
     const noProcess = () => !Number.isSafeInteger(child.pid) || child.pid <= 0;
+    const allReadableEnded = () => streams.every(stream => stream.readableEnded === true);
     const settle = code => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
       clearTimeout(afterExit);
-      resolve(code);
+      // A terminal event releases ownership, but does not erase a previously
+      // observed failure or make prematurely destroyed output complete.
+      resolve(code === 0 && (failed || !allReadableEnded()) ? null : code);
     };
     const failUndrained = () => {
       if (settled) return;
@@ -71,8 +75,7 @@ export function waitForChildStdioDrain(child, {
       // A successful exit plus actual EOF on every readable stdio pipe is
       // equivalent proof of completed FFprobe output. Neither exit alone nor
       // stdout alone is sufficient; stderr must also have drained.
-      if (exited && streams.length > 0
-        && streams.every(stream => stream.readableEnded === true))
+      if (exited && streams.length > 0 && allReadableEnded())
         settle(exitCode);
     };
     for (const stream of streams) stream.on('end', settleIfDrained);
@@ -92,12 +95,14 @@ export function waitForChildStdioDrain(child, {
     // Keep the listener to absorb harmless late errors after a terminal event.
     child.on('error', error => {
       if (settled) return;
+      failed = true;
       try { onError(error); } catch {}
       if (noProcess()) failUndrained();
     });
     if (timeoutMs > 0) {
       timeout = setTimeout(() => {
         if (settled) return;
+        failed = true;
         try { onTimeout(); } catch {}
         // A failed spawn has no physical process and may omit both events.
         // A running child stays owned until 'exit' or 'close' proves teardown.

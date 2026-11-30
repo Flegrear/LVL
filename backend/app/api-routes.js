@@ -16,7 +16,8 @@ import {
   streamTorrentFile,
 } from "../streaming/torrent-stream.js";
 import { isVideoConversionAvailable, transcodeTorrentFile } from "../streaming/transcode.js";
-import { getCachedMediaProbe, probeTorrentFile } from "../media/torrent-probe.js";
+import { getCachedMediaProbe, probeTorrentFile, isCurrentNativeMediaProbe, admitNativeDirectSource } from "../media/torrent-probe.js";
+import { originalSourceStreamEvidence } from "../../shared/media/source-video-evidence.js";
 import { speechActivityWindow } from "../media/speech-activity.js";
 import { extractTorrentSubtitle } from "../subtitles/embedded-subtitles.js";
 import { downloadSubtitle, searchSubtitles } from "../subtitles/subtitle-search.js";
@@ -150,16 +151,32 @@ async function torrentEndpoint(req, res, url, torrentMatch) {
       return true;
     }
     if (fileAction === "metadata") {
+      const original = url.searchParams.get("video") === "copy";
       if (req.method === "HEAD") {
-        const cached = getCachedMediaProbe(session.id, Number(fileIndex));
+        let cached = getCachedMediaProbe(session.id, Number(fileIndex));
+        if (original && (!isCurrentNativeMediaProbe(session,Number(fileIndex),cached) || !originalSourceStreamEvidence(cached))) cached = null;
         res.writeHead(cached ? 200 : 404, {
           "Cache-Control": "no-store",
           ...(cached?.durationSeconds ? { "X-Media-Duration-Seconds": String(cached.durationSeconds) } : {}),
         });
         res.end();
       } else {
-        const media = await probeTorrentFile(session, Number(fileIndex));
-        json(res, 200, media, media?.durationSeconds ? { "X-Media-Duration-Seconds": String(media.durationSeconds) } : {});
+        const media = await probeTorrentFile(session, Number(fileIndex), {requireNative:original});
+        if (req.aborted || res.destroyed || res.writableEnded) return true;
+        if (original && (!isCurrentNativeMediaProbe(session,Number(fileIndex),media) || !originalSourceStreamEvidence(media))) {
+          json(res,422,{error:"Original video stream identity is unavailable"}); return true;
+        }
+        const directAdmission = original ? await admitNativeDirectSource(session,Number(fileIndex),media,{
+          leaseToken: url.searchParams.getAll("lease").length === 1 ? url.searchParams.get("lease") : null,
+          incarnation: url.searchParams.getAll("incarnation").length === 1 ? url.searchParams.get("incarnation") : null,
+        }) : null;
+        if (req.aborted || res.destroyed || res.writableEnded) return true;
+        if (original && !isCurrentNativeMediaProbe(session,Number(fileIndex),media)) {
+          json(res,409,{error:"Original source owner retired"}); return true;
+        }
+        // A null direct token does not invalidate the native metadata required
+        // by an independently admitted, exact mapped MP4 copy/remux.
+        json(res, 200, original ? {...media,originalDirectAdmission:directAdmission} : media, { "Cache-Control":"no-store", ...(media?.durationSeconds ? { "X-Media-Duration-Seconds": String(media.durationSeconds) } : {}) });
       }
       return true;
     }

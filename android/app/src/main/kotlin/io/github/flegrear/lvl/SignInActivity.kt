@@ -10,11 +10,13 @@ import android.net.Uri
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.RenderProcessGoneDetail
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -43,7 +45,15 @@ class SignInActivity : Activity() {
     }
 
     private lateinit var web: WebView
+    private var webDisposed = false
     private var returnPrefix = ""
+
+    private fun disposeWebView(view: WebView) {
+        if (!::web.isInitialized || view !== web || webDisposed) return
+        webDisposed = true
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.destroy()
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,7 +90,6 @@ class SignInActivity : Activity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             webViewClient = SignInClient()
-            loadUrl(url.toString())
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -89,6 +98,8 @@ class SignInActivity : Activity() {
             addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(web, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
+        // Attach and publish the owner before loading can dispatch callbacks.
+        web.loadUrl(url.toString())
     }
 
     // The return to LVL's callback page ends the sign-in; it's handed to the main WebView,
@@ -101,7 +112,20 @@ class SignInActivity : Activity() {
     }
 
     private inner class SignInClient : WebViewClient() {
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            if (::web.isInitialized && view === web && !webDisposed) {
+                disposeWebView(view)
+                // A lost sign-in renderer never returns a local OAuth callback.
+                if (!isFinishing) {
+                    setResult(RESULT_CANCELED)
+                    finish()
+                }
+            }
+            return true
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            if (!::web.isInitialized || webDisposed || view !== web || isFinishing) return true
             val url = request.url.toString()
             if (returned(url)) return true
             // Sign-in pages stay here; anything that isn't a web page (mail links) opens outside.
@@ -111,12 +135,12 @@ class SignInActivity : Activity() {
         }
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-            if (returned(url)) view.stopLoading()
+            if (::web.isInitialized && !webDisposed && view === web && !isFinishing && returned(url)) view.stopLoading()
         }
     }
 
     override fun onBackPressed() {
-        if (::web.isInitialized && web.canGoBack()) web.goBack()
+        if (::web.isInitialized && !webDisposed && web.canGoBack()) web.goBack()
         else {
             setResult(RESULT_CANCELED)
             @Suppress("DEPRECATION")
@@ -125,7 +149,7 @@ class SignInActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (::web.isInitialized) web.destroy()
+        if (::web.isInitialized) disposeWebView(web)
         super.onDestroy()
     }
 }

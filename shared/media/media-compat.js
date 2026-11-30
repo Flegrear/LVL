@@ -1,5 +1,6 @@
 import { planCompatibleAudio, normalizeAudioMode } from "./audio-policy.js";
 import { browserVideoProfileSafe } from "./video-profile.js";
+import { resolveVideoBitDepth, strictVideoEvidence } from "./source-video-evidence.js";
 
 const HDR_TRANSFERS = new Map([
   ["smpte2084", "pq"],
@@ -81,7 +82,7 @@ export function browserFriendlyAudioCodec(codec) {
 export function inspectMediaCompatibility(media, { fileName = "" } = {}) {
   const video = media?.video || null;
   const codec = normalizeMediaCodec(video?.codec) || inferVideoCodecFromName(fileName) || null;
-  const bitDepth = videoBitDepth(video);
+  const bitDepth = resolveVideoBitDepth({video}).depth;
   const hdr = hdrKind(video);
   const width = Number(video?.width) || null;
   const height = Number(video?.height) || null;
@@ -145,7 +146,11 @@ export function createTranscodePlan(media, {
   // Explicit copy requests preserve the original (including HEVC 10-bit HDR)
   // when reopening a stream after a seek. Stream-copy seeks land on a nearby
   // keyframe; this is preferable to permanently downgrading HDR to H.264 SDR.
-  const copySafe = (!seeked || requestedVideoMode === "copy") && (h264CopySafe || optInCopySafe);
+  const strict = strictVideoEvidence(media);
+  const explicitSafe = strict.mp4Copy && (strict.codec === "h264"
+    || strict.codec === "hevc" && clientHevc || strict.codec === "av1" && clientAv1);
+  const copySafe = requestedVideoMode === "copy" ? explicitSafe
+    : !seeked && !strict.conflict && (h264CopySafe || optInCopySafe);
   const copyRequested = requestedVideoMode === "copy" || requestedVideoMode === "auto";
   const copyVideo = copyRequested && copySafe;
   const sourceHdrKind = hdrKind(sourceVideo);
@@ -168,7 +173,7 @@ export function createTranscodePlan(media, {
       mode: copyVideo ? "copy" : "h264",
       requestedMode: requestedVideoMode,
       tag: copyVideo && sourceCodec === "hevc" ? "hvc1" : null,
-      bitDepth: videoBitDepth(sourceVideo),
+      bitDepth: requestedVideoMode === "copy" ? strict.depth : videoBitDepth(sourceVideo),
       hdrKind: sourceHdrKind,
       toneMapToSdr: Boolean(!copyVideo && sourceHdrKind),
       keyframeSeek: Boolean(seeked && copyVideo),

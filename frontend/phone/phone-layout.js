@@ -7,6 +7,7 @@ import { startAndroidBridge } from "./android-bridge.js";
 import { createDoubleTapSeekController } from "../player/phone-seek-input.js";
 import { startPhoneShell } from "./shell-ui.js";
 import { startPhoneCatalogUI } from "./catalog-ui.js";
+import { mountCatalogFilterSheet } from "../ui/catalog-filter-sheet.js";
 
 export const PHONE_QUERY = "(max-width: 680px) and (hover: none) and (pointer: coarse)";
 // Near the top of a page the bar always shows.
@@ -15,6 +16,7 @@ export const SHOW_NEAR_TOP_PX = 72;
 export const MIN_SCROLL_DELTA_PX = 8;
 const activePhoneLayouts = new WeakMap();
 const activeTouchPlayers = new WeakMap();
+const activeAndroidSelectMenus = new WeakMap();
 
 const TEXT_FIELD = 'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([type="color"]), textarea, [contenteditable=""], [contenteditable="true"]';
 
@@ -32,6 +34,274 @@ export function isTextField(element) {
   return Boolean(element?.matches?.(TEXT_FIELD));
 }
 
+// A Chromium WebView with customizable selects paints its own in-app black
+// picker via phone.css. Older WebViews paint OS choice sheets regardless of
+// option CSS, so give only those WebViews one lightweight, delegated listbox.
+// The real select stays in place as the sole form/value/change-event owner.
+export function startAndroidSelectMenus(win = globalThis.window) {
+  const doc = win?.document;
+  if (!/\bLVL-Android\//.test(win?.navigator?.userAgent || "") || !doc?.body) return null;
+  if (activeAndroidSelectMenus.has(win)) return activeAndroidSelectMenus.get(win);
+  if (win.CSS?.supports?.("appearance: base-select")
+    && win.CSS.supports("selector(::picker(select))")) return null;
+
+  const native = new WeakMap();
+  const originalAttributes = new WeakMap();
+  const panel = doc.createElement("div");
+  panel.id = "android-select-listbox";
+  panel.className = "android-select-listbox";
+  panel.setAttribute("role", "listbox");
+  panel.hidden = true;
+  let current = null;
+  let disposed = false;
+  doc.documentElement.classList.add("android-select-fallback");
+
+  const labelFor = (select) => String(select.getAttribute("aria-label")
+    || select.labels?.[0]?.querySelector("span")?.textContent
+    || select.name || "Choose").trim();
+  const sync = (select) => {
+    const button = native.get(select);
+    if (!button) return;
+    const selected = select.selectedOptions?.[0];
+    const value = selected?.label || selected?.textContent?.trim() || "Choose";
+    const name = labelFor(select);
+    button.querySelector(".android-select-trigger-label").textContent = value;
+    button.setAttribute("aria-label", `${name}: ${value}`);
+    button.disabled = select.disabled;
+    button.setAttribute("aria-expanded", String(current?.select === select));
+    button.setAttribute("aria-required", String(select.required));
+    if (select.hasAttribute("aria-describedby"))
+      button.setAttribute("aria-describedby", select.getAttribute("aria-describedby"));
+  };
+  const enhance = (select) => {
+    if (!select || native.has(select) || select.multiple || select.required
+      || select.size > 1 || select.closest("template") || select.hasAttribute("data-android-native-select")) return;
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.className = "android-select-trigger";
+    button.setAttribute("aria-haspopup", "listbox");
+    button.setAttribute("aria-controls", panel.id);
+    button.setAttribute("aria-expanded", "false");
+    const content = doc.createElement("span");
+    content.className = "android-select-trigger-label";
+    button.append(content);
+    originalAttributes.set(select, {
+      tabIndex: select.getAttribute("tabindex"),
+      ariaHidden: select.getAttribute("aria-hidden"),
+    });
+    select.classList.add("android-select-native");
+    select.tabIndex = -1;
+    select.setAttribute("aria-hidden", "true");
+    select.after(button);
+    native.set(select, button);
+    sync(select);
+  };
+  const enhanceTree = (node) => {
+    if (node?.nodeType !== 1) return;
+    if (node.matches?.("select")) enhance(node);
+    node.querySelectorAll?.("select").forEach(enhance);
+  };
+  const close = (focus = false) => {
+    const previous = current;
+    if (!previous) return;
+    current = null;
+    if (panel.hasAttribute("popover") && panel.matches?.(":popover-open"))
+      panel.hidePopover();
+    panel.hidden = true;
+    previous.button.setAttribute("aria-expanded", "false");
+    if (focus && previous.button.isConnected) previous.button.focus({ preventScroll: true });
+  };
+  const optionButton = (option, groupDisabled = false) => {
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.setAttribute("role", "option");
+    button.className = "android-select-option";
+    button.dataset.androidSelectIndex = String(option.index);
+    button.textContent = option.label || option.textContent || option.value;
+    button.disabled = option.disabled || groupDisabled;
+    button.setAttribute("aria-disabled", String(button.disabled));
+    button.setAttribute("aria-selected", String(option.selected));
+    return button;
+  };
+  const paintOptions = (select) => {
+    const previousIndex = Number(doc.activeElement?.dataset?.androidSelectIndex);
+    panel.replaceChildren();
+    panel.setAttribute("aria-label", labelFor(select));
+    for (const child of select.children) {
+      if (child.tagName === "OPTION") panel.append(optionButton(child));
+      else if (child.tagName === "OPTGROUP") {
+        const group = doc.createElement("div");
+        group.setAttribute("role", "group");
+        group.setAttribute("aria-label", child.label || "Options");
+        const title = doc.createElement("div");
+        title.className = "android-select-group";
+        title.textContent = child.label || "Options";
+        group.append(title);
+        for (const option of child.children)
+          if (option.tagName === "OPTION") group.append(optionButton(option, child.disabled));
+        panel.append(group);
+      }
+    }
+    if (current?.select === select && panel.contains(doc.activeElement) === false) {
+      (panel.querySelector(`[data-android-select-index="${previousIndex}"]:not(:disabled)`)
+        || panel.querySelector('[role="option"][aria-selected="true"]:not(:disabled)')
+        || panel.querySelector('[role="option"]:not(:disabled)'))?.focus({ preventScroll: true });
+    }
+  };
+  const open = (select) => {
+    const button = native.get(select);
+    if (!button || button.disabled || !button.isConnected) return;
+    if (current?.select === select) { close(true); return; }
+    close();
+    sync(select); // Programmatic .value and dynamic option writes stay authoritative.
+    paintOptions(select);
+    current = { select, button };
+    const host = select.closest("dialog[open]") || doc.body;
+    if (panel.parentElement !== host) host.append(panel);
+    panel.hidden = false;
+    if (typeof panel.showPopover === "function") {
+      panel.setAttribute("popover", "manual");
+      try { panel.showPopover(); }
+      catch { panel.removeAttribute("popover"); }
+    }
+    // Only measure on open; neither scroll nor DOM updates run a layout loop.
+    const rect = button.getBoundingClientRect();
+    const vw = win.visualViewport?.width || win.innerWidth;
+    const vh = win.visualViewport?.height || win.innerHeight;
+    const width = Math.min(Math.max(184, rect.width), 300, vw - 24);
+    panel.style.width = `${Math.round(width)}px`;
+    panel.style.maxHeight = `${Math.max(120, Math.min(360, Math.floor(vh * 0.55)))}px`;
+    const height = panel.getBoundingClientRect().height;
+    panel.style.left = `${Math.round(Math.max(12, Math.min(rect.left, vw - width - 12)))}px`;
+    panel.style.top = `${Math.round(rect.bottom + 5 + height <= vh - 12
+      ? rect.bottom + 5 : Math.max(12, rect.top - height - 5))}px`;
+    button.setAttribute("aria-expanded", "true");
+    (panel.querySelector('[role="option"][aria-selected="true"]:not(:disabled)')
+      || panel.querySelector('[role="option"]:not(:disabled)'))?.focus({ preventScroll: true });
+  };
+
+  const onClick = (event) => {
+    const option = event.target.closest?.("#android-select-listbox [data-android-select-index]");
+    if (option && current) {
+      if (option.disabled) return;
+      const { select } = current;
+      const index = Number(option.dataset.androidSelectIndex);
+      const chosen = select.options[index];
+      if (!Number.isSafeInteger(index) || index < 0 || !chosen
+        || chosen.disabled || chosen.parentElement?.disabled) return;
+      if (select.selectedIndex !== index) {
+        select.selectedIndex = index;
+        select.dispatchEvent(new win.Event("input", { bubbles: true }));
+        select.dispatchEvent(new win.Event("change", { bubbles: true }));
+      }
+      sync(select);
+      close(true);
+      return;
+    }
+    const trigger = event.target.closest?.(".android-select-trigger");
+    if (trigger) {
+      const select = trigger.previousElementSibling;
+      if (select?.matches("select.android-select-native")) open(select);
+    } else if (current && !panel.contains(event.target)) {
+      close(); // Also handles synthetic route button clicks without pointerdown.
+    }
+  };
+  const onKey = (event) => {
+    if (!current) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      close(true);
+      return;
+    }
+    if (!panel.contains(event.target) || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const rows = [...panel.querySelectorAll('[role="option"]:not(:disabled)')];
+    if (!rows.length) return;
+    event.preventDefault();
+    const at = rows.indexOf(doc.activeElement);
+    const to = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
+      : (at + (event.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
+    rows[to]?.focus({ preventScroll: true });
+  };
+  const onOutside = (event) => {
+    if (current && !panel.contains(event.target) && !current.button.contains(event.target)) close();
+  };
+  const onFocus = (event) => {
+    if (current && !panel.contains(event.target) && event.target !== current.button) close();
+    const select = event.target.closest?.(".android-select-trigger")?.previousElementSibling;
+    if (select?.matches?.("select.android-select-native")) sync(select);
+  };
+  const onChange = (event) => {
+    if (event.target?.matches?.("select.android-select-native")) sync(event.target);
+  };
+  const onDialogClose = (event) => {
+    if (current?.select.closest("dialog") === event.target) close();
+  };
+  const onRoute = () => close();
+  // A single observer catches newly mounted Discover/Sources controls and their
+  // changing option lists. No per-select observer, interval or frame polling.
+  const observer = typeof win.MutationObserver === "function" ? new win.MutationObserver((changes) => {
+    if (disposed) return;
+    const changed = new Set();
+    for (const change of changes) {
+      const fromSelect = change.target.closest?.("select");
+      if (fromSelect) { changed.add(fromSelect); continue; }
+      if (change.type === "attributes") {
+        if (change.target.matches?.("select")) changed.add(change.target);
+        continue;
+      }
+      for (const node of change.addedNodes) enhanceTree(node);
+    }
+    for (const select of changed) {
+      sync(select);
+      if (current?.select === select) {
+        if (!select.isConnected || select.disabled) close();
+        else paintOptions(select); // Regenerate live option/group/disabled states once.
+      }
+    }
+    if (current && !current.select.isConnected) close();
+  }) : null;
+  doc.querySelectorAll("select").forEach(enhance);
+  observer?.observe(doc.body, { subtree: true, childList: true,
+    attributes: true, attributeFilter: ["disabled", "selected"] });
+  doc.addEventListener("click", onClick);
+  doc.addEventListener("keydown", onKey, true);
+  doc.addEventListener("pointerdown", onOutside, true);
+  doc.addEventListener("focusin", onFocus, true);
+  doc.addEventListener("change", onChange);
+  doc.addEventListener("close", onDialogClose, true);
+  win.addEventListener("pagehide", onRoute);
+  win.addEventListener("popstate", onRoute);
+  const owner = { dispose() {
+    if (disposed) return;
+    disposed = true;
+    close();
+    observer?.disconnect();
+    doc.removeEventListener("click", onClick);
+    doc.removeEventListener("keydown", onKey, true);
+    doc.removeEventListener("pointerdown", onOutside, true);
+    doc.removeEventListener("focusin", onFocus, true);
+    doc.removeEventListener("change", onChange);
+    doc.removeEventListener("close", onDialogClose, true);
+    win.removeEventListener("pagehide", onRoute);
+    win.removeEventListener("popstate", onRoute);
+    doc.querySelectorAll("select.android-select-native").forEach((select) => {
+      native.get(select)?.remove();
+      select.classList.remove("android-select-native");
+      const before = originalAttributes.get(select);
+      for (const [name, value] of [["aria-hidden", before?.ariaHidden], ["tabindex", before?.tabIndex]]) {
+        if (value === null || value === undefined) select.removeAttribute(name);
+        else select.setAttribute(name, value);
+      }
+    });
+    panel.remove();
+    doc.documentElement.classList.remove("android-select-fallback");
+    if (activeAndroidSelectMenus.get(win) === owner) activeAndroidSelectMenus.delete(win);
+  } };
+  activeAndroidSelectMenus.set(win, owner);
+  return owner;
+}
+
 // WebView has no browser refresh gesture. Only engage a deliberate downward
 // pull at the top of a browsing page; playback and reading keep their gestures.
 export function startPullToRefresh(win = globalThis.window) {
@@ -46,11 +316,26 @@ export function startPullToRefresh(win = globalThis.window) {
   notice.hidden = true;
   doc.body.append(notice);
   let start = null, distance = 0, refreshing = false, retractTimer = null, reloadTimer = null;
+  let trackingMove = false;
+  // A cancelable document touchmove can delay ordinary WebView scrolling. Keep
+  // it registered only while a top-of-page browsing gesture may refresh.
+  const disarm = () => {
+    if (!trackingMove) return;
+    trackingMove = false;
+    doc.removeEventListener("touchmove", move);
+    doc.removeEventListener("focusin", interrupt);
+    doc.removeEventListener("visibilitychange", interrupt);
+    win.removeEventListener("popstate", interrupt);
+    win.removeEventListener("hashchange", interrupt);
+    win.removeEventListener("blur", interrupt);
+    win.removeEventListener("pagehide", interrupt);
+  };
   const setState = (state, message) => {
     notice.dataset.state = state;
     if (label && label.textContent !== message) label.textContent = message;
   };
   const reset = () => {
+    disarm();
     start = null;
     distance = 0;
     if (retractTimer !== null) win.clearTimeout(retractTimer);
@@ -59,6 +344,7 @@ export function startPullToRefresh(win = globalThis.window) {
     setState("pulling", "Pull to update");
   };
   const retract = () => {
+    disarm();
     if (refreshing) return;
     start = null;
     distance = 0;
@@ -74,17 +360,34 @@ export function startPullToRefresh(win = globalThis.window) {
     return true;
   };
   const blocked = () => doc.querySelector("dialog[open], #view-watch.is-active, #view-comic.is-active");
+  const route = () => `${win.location?.pathname || ""}${win.location?.search || ""}`;
+  const stillOnPage = () => start?.route === route()
+    && (!start.view || start.view.classList.contains("is-active"));
+  const interrupt = () => { if (start) retract(); };
   const begin = (event) => {
     if (refreshing) return;
     reset();
     if (event.touches.length !== 1 || blocked() || !atTop(event.target) ||
         event.target?.closest?.("input, textarea, select, button, a, [contenteditable], [role=slider], [role=tablist]")) return;
     const point = event.touches[0];
-    start = { x: point.clientX, y: point.clientY, target: event.target };
+    start = {
+      x: point.clientX, y: point.clientY, target: event.target,
+      route: route(), view: doc.querySelector(".view.is-active"),
+    };
+    // Install before the first touchmove so that a single movement beyond
+    // 14px can still cancel native scrolling and show the refresh affordance.
+    trackingMove = true;
+    doc.addEventListener("touchmove", move, { passive: false });
+    doc.addEventListener("focusin", interrupt);
+    doc.addEventListener("visibilitychange", interrupt);
+    win.addEventListener("popstate", interrupt);
+    win.addEventListener("hashchange", interrupt);
+    win.addEventListener("blur", interrupt);
+    win.addEventListener("pagehide", interrupt);
   };
   const move = (event) => {
     if (!start) return;
-    if (event.touches.length !== 1 || blocked() || !atTop(start.target)) { reset(); return; }
+    if (event.touches.length !== 1 || !stillOnPage() || blocked() || !atTop(start.target)) { reset(); return; }
     const point = event.touches[0];
     const dy = point.clientY - start.y, dx = Math.abs(point.clientX - start.x);
     if (dx > 12 && dx >= Math.abs(dy)) { reset(); return; }
@@ -99,7 +402,8 @@ export function startPullToRefresh(win = globalThis.window) {
     notice.hidden = false;
   };
   const finish = () => {
-    const ready = start && distance >= 96 && !blocked() && atTop(start.target);
+    const ready = start && distance >= 96 && stillOnPage() && !blocked() && atTop(start.target);
+    disarm();
     if (!ready || refreshing) return retract();
     refreshing = true;
     start = null;
@@ -123,12 +427,10 @@ export function startPullToRefresh(win = globalThis.window) {
     }, 220);
   };
   doc.addEventListener("touchstart", begin, { passive: true });
-  doc.addEventListener("touchmove", move, { passive: false });
   doc.addEventListener("touchend", finish);
   doc.addEventListener("touchcancel", retract);
   return { dispose() {
     doc.removeEventListener("touchstart", begin);
-    doc.removeEventListener("touchmove", move);
     doc.removeEventListener("touchend", finish);
     doc.removeEventListener("touchcancel", retract);
     if (reloadTimer !== null) win.clearTimeout(reloadTimer);
@@ -193,6 +495,40 @@ export function startPhoneLayout(win = globalThis.window) {
   return owner;
 }
 
+// Anime's existing phone disclosure is still the authority for form visibility,
+// active summary, defaults and Reset. Only replace its visual expansion with a
+// modal, retaining the same form for all delegated Home handlers.
+export function startPhoneAnimeFilterSheet(win = globalThis.window) {
+  const doc = win?.document;
+  const rows = doc?.getElementById?.("home-rows");
+  if (!rows || !win?.MutationObserver) return null;
+  let current = null;
+  const scan = () => {
+    const form = rows.querySelector("#anime-browser-form");
+    const bar = rows.querySelector('.phone-catalog-disclosure[data-phone-catalog-kind="anime"]');
+    const trigger = bar?.querySelector(".phone-catalog-disclosure__toggle");
+    if (current?.form === form && current.trigger === trigger) return;
+    current?.sheet.dispose();
+    current = null;
+    if (!form || !trigger || form.dataset.phoneCatalogEnhanced !== "true") return;
+    const sheet = mountCatalogFilterSheet({
+      form, trigger, content: form, kind: "anime", title: "Anime filters",
+      managedTrigger: true,
+      onReset: () => bar.querySelector(".phone-catalog-disclosure__reset")
+        ?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true })),
+    });
+    current = { form, trigger, sheet };
+  };
+  const observer = new win.MutationObserver(scan);
+  observer.observe(rows, { subtree: true, childList: true });
+  scan();
+  return { dispose() {
+    observer.disconnect();
+    current?.sheet.dispose();
+    current = null;
+  } };
+}
+
 const activePhoneFeatures = new WeakMap();
 export const phoneLayoutFeature = Object.freeze({
   id: "phone",
@@ -206,7 +542,8 @@ export const phoneLayoutFeature = Object.freeze({
     // Phone stylesheet order is intentional: base phone -> shell/player ->
     // catalog presentation. The discovery controls reuse production forms and
     // the topbar's existing search; they do not register another search input.
-    for (const href of ["/frontend/phone/shell.css", "/frontend/phone/player-controls.css", "/frontend/phone/catalog-ui.css"]) {
+    for (const href of ["/frontend/phone/shell.css", "/frontend/phone/player-controls.css",
+      "/frontend/phone/catalog-ui.css", "/frontend/ui/catalog-filter-sheet.css"]) {
       if (!document.head?.querySelector?.(`link[href="${href}"]`)) {
         const sheet = document.createElement("link");
         sheet.rel = "stylesheet";
@@ -216,6 +553,8 @@ export const phoneLayoutFeature = Object.freeze({
     }
     const shell = startPhoneShell(win);
     const catalog = startPhoneCatalogUI(win);
+    const animeSheet = startPhoneAnimeFilterSheet(win);
+    const selects = startAndroidSelectMenus(win);
     const touch = startTouchPlayer(win);
     if (win?.LvlAndroid) startAndroidBridge(win);
     let disposed = false;
@@ -223,6 +562,8 @@ export const phoneLayoutFeature = Object.freeze({
       if (disposed) return;
       disposed = true;
       touch?.dispose?.();
+      selects?.dispose?.();
+      animeSheet?.dispose?.();
       catalog?.destroy?.();
       shell?.destroy?.();
       pull?.dispose?.();
@@ -313,7 +654,10 @@ function startSubtitleLift(win, frame) {
   if (!controls || typeof win.ResizeObserver !== "function") return null;
   const update = () => {
     const row = controls.querySelector?.(".player-timeline-row") || null;
-    frame.style.setProperty("--touch-controls-lift", `${controlsLift(frame, controls, row)}px`);
+    const lift = `${controlsLift(frame, controls, row)}px`;
+    if (frame.style.getPropertyValue("--touch-controls-lift") !== lift
+      || frame.style.getPropertyPriority("--touch-controls-lift") !== "")
+      frame.style.setProperty("--touch-controls-lift", lift);
   };
   const observer = new win.ResizeObserver(update);
   observer.observe(controls);
