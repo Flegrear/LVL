@@ -549,7 +549,7 @@ export async function clearDownloadedTorrentSession(id, expectedIncarnation, own
   return true;
 }
 
-export async function releaseTorrentSessionLease(id, leaseToken, incarnation) {
+export async function releaseTorrentSessionLease(id, leaseToken, incarnation, { replaced = false, discard = false } = {}) {
   const session = torrentSessions.get(id);
   if (!session || session.closing) return { status: 204 };
   if (typeof leaseToken !== "string" || typeof incarnation !== "string" ||
@@ -564,6 +564,15 @@ export async function releaseTorrentSessionLease(id, leaseToken, incarnation) {
   session.leases.delete(leaseToken);
   if (session.leases.size > 0) return { status: 204 };
   session.finalLeaseReleased = KEEP_DOWNLOADS;
+  // A source the user replaced (another source of the same episode, or a
+  // pick that never played) stops downloading now instead of being kept for
+  // the grace below. A discard also deletes its files; otherwise they wait
+  // for a discard ticket, redeemed once the replacement has played.
+  if (discard || replaced) {
+    const ticket = !discard && KEEP_DOWNLOADS ? issueDiscardTicket(session) : null;
+    await removeTorrentSession(id, { deleteFiles: discard && KEEP_DOWNLOADS });
+    return ticket ? { status: 200, payload: { discardTicket: ticket } } : { status: 204 };
+  }
   // An HTTP Range reader may have just ended, while the player is decoding
   // buffered data. Keep the exact incarnation until its finite grace expires.
   if (torrentSessionHasActiveBorrower(session)) {
@@ -572,6 +581,42 @@ export async function releaseTorrentSessionLease(id, leaseToken, incarnation) {
   }
   await removeTorrentSession(id);
   return { status: 204 };
+}
+
+// Replaced downloads keep their files until their client confirms that the
+// replacement plays. A ticket names one download; it is void once the same
+// download is chosen again (a live session) and expires after ten minutes.
+const DISCARD_TICKET_TTL_MS = 10 * 60_000;
+const MAX_DISCARD_TICKETS = 256;
+const discardTickets = new Map();
+
+function issueDiscardTicket(session) {
+  const now = Date.now();
+  for (const [ticket, record] of discardTickets) if (record.expiresAt <= now) discardTickets.delete(ticket);
+  if (discardTickets.size >= MAX_DISCARD_TICKETS) return null;
+  const ticket = crypto.randomUUID();
+  discardTickets.set(ticket, { id: session.id, expiresAt: now + DISCARD_TICKET_TTL_MS });
+  return ticket;
+}
+
+export async function discardReplacedDownload(ticket) {
+  const record = typeof ticket === "string" ? discardTickets.get(ticket) : null;
+  if (!record || record.expiresAt <= Date.now()) {
+    discardTickets.delete(ticket);
+    return { status: 410, error: "discard_ticket_unknown" };
+  }
+  discardTickets.delete(ticket);
+  if (!KEEP_DOWNLOADS) return { status: 204 };
+  // The replaced session's own teardown may still be finishing.
+  await pendingTorrentDisposalFor(record.id);
+  return await storage.discardDownload(record.id)
+    ? { status: 204 } : { status: 409, error: "download_in_use" };
+}
+
+async function pendingTorrentDisposalFor(id) {
+  const hash = String(pendingTorrentObjects.get(id)?.infoHash || "").toLowerCase();
+  if (!hash) return;
+  try { await pendingTorrentDisposals.get(hash); } catch { /* storage refuses a still-fenced folder */ }
 }
 
 // A POST can fail after granting a private lease but before sending its token.

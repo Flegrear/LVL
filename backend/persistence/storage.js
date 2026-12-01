@@ -539,5 +539,12 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
     };
   }
 
-  return { limits, liveLimits, currentPlayerBudgetMaxBytes, setLimits, playerUsage, reserveTorrentWrite, playerCacheAllowance, leftovers, clearLeftovers, clearOrphans, enforcePlayer, clearPlayer, enforceClips, report };
+  // One replaced download, after its client confirmed the replacement plays.
+  // Same idle check and fence as orphan cleanup: a download chosen again (a
+  // live session) is never removed.
+  async function discardDownload(id) {
+    return retireOrphanDirectory(id);
+  }
+
+  return { limits, liveLimits, currentPlayerBudgetMaxBytes, setLimits, playerUsage, reserveTorrentWrite, playerCacheAllowance, leftovers, clearLeftovers, clearOrphans, enforcePlayer, clearPlayer, enforceClips, report, discardDownload };
 }

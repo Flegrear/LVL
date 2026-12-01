@@ -18,6 +18,13 @@ import {
   resolveTorrentMagnet, retirePlaybackMetadataReservation,
 } from "../player/torrent-playback.js";
 import { playbackIntentOwner, playbackSessionReservationOwner } from "../player/playback-intent.js";
+import { sourceStartupFailureDetail } from "../player/stream-status.js";
+
+// A refused pick names the server's limit in words, not its raw error text.
+function sourceFailureText(error, fallback) {
+  return Number(error?.httpStatus ?? error?.status) === 429
+    ? sourceStartupFailureDetail(error) : error?.message || fallback;
+}
 import { explicitlyUnwatchedChapter, manuallyWatchedChapter } from "../watch/watched-status.js";
 import {
   buildLibrarySeries, catalogMediaKind, findLibrarySeriesByKey, groupLibraryChapters,
@@ -614,7 +621,7 @@ export async function addCatalogChapterSource(view, chapter, stream, {
   } finally {
     try {
       await retirePlaybackMetadataReservation(metadataReservation, {
-        session, releaseIfUnused: true, magnet: stream.magnet,
+        session, releaseIfUnused: true, magnet: stream.magnet, discard: play && !accepted,
       });
     } finally {
       if (claimed?.root) playbackIntentOwner.settle(claimed.intent, accepted ? "accepted" : "failed");
@@ -825,7 +832,7 @@ export function handleCatalogChapterClick(event) {
     void addCatalogChapterSource(view, state.chapter, stream, { play: target.matches(".catalog-source-play"), button: target })
       .catch((error) => {
         if (catalogSeriesView === view && titleSourceRouteToken() === routeToken && viewActive("title"))
-          setToolStatus(TITLE_STATUS, error.message || "Could not use this pack", true);
+          setToolStatus(TITLE_STATUS, sourceFailureText(error, "Could not use this pack"), true);
       })
       .finally(() => { pendingRows.delete(rowKey); });
     return;
@@ -883,7 +890,7 @@ export function handleCatalogChapterClick(event) {
   void addCatalogChapterSource(view, chapter, stream, { play: target.matches(".catalog-source-play"), button: target })
     .catch((error) => {
       if (catalogSeriesView === view && titleSourceRouteToken() === routeToken && viewActive("title"))
-        setToolStatus(TITLE_STATUS, error.message || "Could not use this source", true);
+        setToolStatus(TITLE_STATUS, sourceFailureText(error, "Could not use this source"), true);
     })
     .finally(() => { pendingRows.delete(rowKey); });
 }

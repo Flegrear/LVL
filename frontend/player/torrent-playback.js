@@ -40,6 +40,7 @@ import {
   librarySeriesKey, upsertLibrarySession,
 } from "../library/library-data.js";
 import { libraryChapterName, renderLibrary, updateLibrarySummary } from "../library/library-page.js";
+import { saveLibrary } from "../app/saved-state.js";
 import { renderHome } from "../home/home-page.js";
 import { buttonText, catalogSeriesKey, librarySourceMetaFromStream, setButtonText } from "../catalog/catalog-search.js";
 
@@ -163,10 +164,17 @@ export async function releaseTorrentSession(lease, magnet = null, fromRetirement
     let response;
     try {
       const parameters = new URLSearchParams({ lease: lease.leaseToken, incarnation: lease.incarnation });
+      const replacement = replacedLeaseModes.get(lease);
+      if (replacement) parameters.set(replacement, "1");
       response = await fetch(`/api/torrents/${encodeURIComponent(lease.id)}?${parameters}`, { method: "DELETE" });
     } catch { /* Network interruption is retryable; no completed tombstone. */ }
     if (response?.ok || response?.status === 404 || response?.status === 410) {
       releasedTorrentLeases.add(lease);
+      // A replaced source stopped; its files wait for this ticket.
+      if (response?.status === 200) {
+        const ticket = (await response.json().catch(() => null))?.discardTicket;
+        if (typeof ticket === "string") replacementTickets.set(lease, ticket);
+      }
       return;
     }
     // 409 means another stream still holds the final lease; retain and retry
@@ -337,6 +345,88 @@ const abandonedLibrarySessions = new Set(); // Only actual outstanding acquisiti
 const releasedTorrentLeases = new WeakSet(); // Stale callbacks retain their own idempotence.
 const torrentLeaseReleasesInFlight = new WeakMap();
 const torrentLeaseRetryTimers = new WeakMap();
+
+// Sources the user replaced. "discard": a pick that never played; its release
+// stops it and deletes its files. "replaced": the previous source of the same
+// episode; its release stops it now (option b: a source left for another
+// episode keeps downloading), and its files and single-episode Library entry
+// go once the new source has played REPLACEMENT_CONFIRM_SECONDS.
+const replacedLeaseModes = new WeakMap();
+const replacementTickets = new WeakMap();
+const pendingReplacements = [];
+const REPLACEMENT_CONFIRM_SECONDS = 10;
+const PENDING_REPLACEMENT_MS = 10 * 60_000;
+let replacementWatchAttached = false;
+
+function markReplacedLease(lease, mode) {
+  if (lease?.id && replacedLeaseModes.get(lease) !== "discard") replacedLeaseModes.set(lease, mode);
+}
+
+// The work (catalog title or series) and episode a source plays; null if unknown.
+export function sourceEpisodeKey(source) {
+  const work = source?.catalogId || source?.seriesKey;
+  return work ? `${work}|${source.episode?.code || ""}` : null;
+}
+
+function noteSameEpisodeReplacement(previousSource, previousLease) {
+  const current = state.currentSource;
+  if (!previousLease || !previousSource || current?.kind !== "torrent" || current === previousSource
+      || !current.sessionId || current.sessionId === previousSource.sessionId) return;
+  const key = sourceEpisodeKey(previousSource);
+  if (!key || key !== sourceEpisodeKey(current)) return;
+  markReplacedLease(previousLease, "replaced");
+  pendingReplacements.push({ key, lease: previousLease, libraryId: previousSource.libraryId || null, at: Date.now() });
+  watchReplacementPlayback();
+}
+
+// Counts actual playback of the current source (not seeks or resume offsets).
+function watchReplacementPlayback() {
+  if (replacementWatchAttached || typeof video?.addEventListener !== "function") return;
+  replacementWatchAttached = true;
+  let counted = null, played = 0, lastTime = null;
+  video.addEventListener("timeupdate", () => {
+    if (!pendingReplacements.length) return;
+    const current = state.currentSource;
+    if (counted !== current) { counted = current; played = 0; lastTime = null; }
+    const time = Number(video.currentTime);
+    if (!video.paused && Number.isFinite(time) && lastTime !== null && time > lastTime && time - lastTime < 2)
+      played += time - lastTime;
+    lastTime = Number.isFinite(time) ? time : null;
+    if (played >= REPLACEMENT_CONFIRM_SECONDS) void confirmReplacements(current);
+  });
+}
+
+export async function confirmReplacements(current) {
+  const now = Date.now();
+  for (let i = pendingReplacements.length - 1; i >= 0; i -= 1)
+    if (now - pendingReplacements[i].at > PENDING_REPLACEMENT_MS) pendingReplacements.splice(i, 1);
+  const key = sourceEpisodeKey(current);
+  const done = pendingReplacements.filter((item) => item.key === key && item.lease !== current?.sessionLease);
+  if (!key || !done.length) return;
+  for (const item of done) pendingReplacements.splice(pendingReplacements.indexOf(item), 1);
+  const tickets = [];
+  for (const item of done) {
+    const ticket = replacementTickets.get(item.lease);
+    if (ticket) { tickets.push(ticket); replacementTickets.delete(item.lease); }
+    // Still held because its reader had not closed: the pending retry now
+    // releases it together with its files.
+    else if (!releasedTorrentLeases.has(item.lease)) replacedLeaseModes.set(item.lease, "discard");
+  }
+  if (tickets.length) await postJson("/api/torrents/discard", { tickets }).catch(() => null);
+  const remove = new Set(done.map((item) => item.libraryId).filter((id) => id && id !== current?.libraryId
+    && singleEpisodeEntry(libraryEntryById(id))));
+  if (!remove.size) return;
+  state.library = state.library.filter((entry) => !remove.has(entry.id));
+  saveLibrary();
+  if ($("#view-library")?.classList.contains("is-active")) renderLibrary();
+  else updateLibrarySummary();
+}
+
+function singleEpisodeEntry(entry) {
+  if (!entry) return false;
+  return Array.isArray(entry.chapterFileIndexes) && entry.chapterFileIndexes.length
+    ? entry.chapterFileIndexes.length === 1 : (entry.episodes || []).length <= 1;
+}
 let magnetDialogResolveController = null;
 let magnetDialogListedSession = null;
 
@@ -365,11 +455,15 @@ function torrentSessionHasConsumers(lease) {
 // Release only after the exact pending resolver has retired. Its POST may have
 // returned reused:false even when resolution failed before returning to caller.
 export function retirePlaybackMetadataReservation(reservation, {
-  session = null, releaseIfUnused = false, magnet = null,
+  session = null, releaseIfUnused = false, magnet = null, discard = false,
 } = {}) {
   if (!reservation) return;
   const resolved = session || playbackSessionReservationOwner.session(reservation);
-  if (releaseIfUnused && resolved?.sessionLease) markAbandonedSession(resolved.sessionLease);
+  if (releaseIfUnused && resolved?.sessionLease) {
+    // A pick that never played: stop it and delete what it downloaded.
+    if (discard) markReplacedLease(resolved.sessionLease, "discard");
+    markAbandonedSession(resolved.sessionLease);
+  }
   playbackSessionReservationOwner.retire(reservation);
   // Do not hold a finished selection pending on a slow DELETE response.
   // Cleanup is already tracked by the orphan ledger; all rejections settle.
@@ -515,6 +609,7 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
     return finishPreflight(false);
   }
   const previousSessionLease = state.currentSource?.kind === "torrent" ? state.currentSource.sessionLease : null;
+  const previousSource = previousSessionLease ? state.currentSource : null;
   let directAccepted = false;
   let outgoingDetached = false;
   try {
@@ -527,6 +622,7 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
     setCurrentTorrentSource(session, file, qualityIntent, { startAtSeconds, expectedSavedPin });
   } finally {
     clearDirectSelection();
+    noteSameEpisodeReplacement(previousSource, previousSessionLease);
     retireDetachedOutgoingTorrentLease(previousSessionLease, session.sessionLease, outgoingDetached);
   }
   const selectedSource = state.currentSource;

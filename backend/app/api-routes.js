@@ -8,8 +8,8 @@ import {
 import { json, localRequestRejected, methodNotAllowed, readJsonBody } from "./http-helpers.js";
 import { appStateBootstrapEndpoint, appStateEndpoint } from "./app-state.js";
 import {
-  cancelTorrentAcquisition, createTorrentSession, fileDownloadMap, getTorrentSession,
-  releaseTorrentSessionLease, sessionPayload,
+  cancelTorrentAcquisition, createTorrentSession, discardReplacedDownload, fileDownloadMap,
+  getTorrentSession, releaseTorrentSessionLease, sessionPayload,
 } from "../torrents/torrent-sessions.js";
 import {
   copiedSeekOriginEndpoint, serveIndexedSeek, serveProgressiveSeek, serveRemuxWarmWindow,
@@ -137,6 +137,17 @@ async function animeMalClientIdEndpoint(req, res) {
   }
 }
 
+// Body: { tickets: [discard tickets] }. Each ticket deletes one replaced
+// download unless that download is in use again.
+async function discardReplacedDownloadsEndpoint(req, res) {
+  const body = await readJsonBody(req);
+  const tickets = Array.isArray(body?.tickets) ? body.tickets.filter((t) => typeof t === "string").slice(0, 32) : null;
+  if (!tickets) { json(res, 400, { error: "tickets must be a list" }); return; }
+  const results = [];
+  for (const ticket of tickets) results.push((await discardReplacedDownload(ticket)).status);
+  json(res, 200, { results });
+}
+
 async function torrentEndpoint(req, res, url, torrentMatch) {
   const [, id, fileIndex, fileAction] = torrentMatch;
   const session = getTorrentSession(id);
@@ -258,9 +269,12 @@ async function torrentEndpoint(req, res, url, torrentMatch) {
     return true;
   }
   if (req.method === "DELETE") {
+    const flag = (name) => url.searchParams.get(name) === "1";
     const authority = await releaseTorrentSessionLease(id,
-      url.searchParams.get("lease"), url.searchParams.get("incarnation"));
-    if (authority.status !== 204) json(res, authority.status, { error: authority.error });
+      url.searchParams.get("lease"), url.searchParams.get("incarnation"),
+      { replaced: flag("replaced"), discard: flag("discard") });
+    if (authority.status === 200) json(res, 200, authority.payload || {});
+    else if (authority.status !== 204) json(res, authority.status, { error: authority.error });
     else { res.writeHead(204); res.end(); }
     return true;
   }
@@ -283,6 +297,8 @@ const API_ROUTES = [
   { path: (p) => p === "/api/storage" || p.startsWith("/api/storage/"),
     handle: async (req, res, url) => (await handleStorageApi(req, res, url)) || false },
   { path: "/api/torrents", handle: postOnly(createTorrentSession) },
+  // Deletes downloads a client replaced, by the tickets their release returned.
+  { path: "/api/torrents/discard", handle: postOnly(discardReplacedDownloadsEndpoint) },
   { path: /^\/api\/torrent-acquisitions\/([^/]+)$/, handle: async (req, res, _url, match) => {
     if (req.method !== "DELETE") return methodNotAllowed(res, ["DELETE"]);
     const result = await cancelTorrentAcquisition(match[1]);
