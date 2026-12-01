@@ -1,10 +1,52 @@
 # LVL Changelog
 
-## 0.4.0 — Candidate
+## 0.4.0 — 2026-12-01
 
-- Preserve the selected original video quality across playback route changes.
-- Reuse subtitle timing and layout calculations during playback.
-- Update playback session ownership and seek recovery.
+### Playback, audio and subtitles
+
+- Keep the chosen Original or H.264 compatibility mode when switching sources and reopening the player.
+- Identify incompatible source codecs sooner and hide sources whose names explicitly advertise an unsupported video codec. Sources with no clear codec label can still be checked during playback.
+- Improve startup, seek and resume recovery by keeping the last usable frame visible until the new source or seek is ready.
+- Keep late audio, subtitle and video responses tied to the source that requested them, so an abandoned source cannot overwrite the current player.
+- Reuse subtitle timing and layout work during playback, and stop requests for embedded tracks that the current source no longer needs.
+- Improve H.264 conversion seeking with shorter keyframe intervals on supported Windows hardware encoders.
+- Distinguish input decoding failures from encoder failures so a bad source does not disable a working hardware encoder.
+- Retire abandoned torrent sessions and free resources before they interfere with newer playback.
+- Keep source switching within a single episode responsive when several sources have been tried in a row.
+
+### Comics and reading
+
+- Add a dedicated desktop Comics workspace with Discover, Collection, Updates and Sources.
+- Put favorite sources at the top of Sources and list the rest alphabetically. Source names include the language where available.
+- Offer an in-place update when LVL can identify a replacement for an outdated source ID.
+- Open a dedicated Windows verification window for compatible source sites that require a browser check.
+- Bring chapter and fullscreen controls next to Back in the reader. Fit width remains in reader settings, and Ctrl+wheel zooms in or out.
+- Show **See more…** alongside truncated descriptions so long descriptions can expand in place.
+- Keep the source and chapter owner consistent when importing reading data or applying synced progress.
+- Preserve ratings when an entire local comic is matched unambiguously to an AniList title.
+- Guard against reusing a saved video-linked comic as a blank draft while its source links are still loading.
+
+### Browse, Library and appearance
+
+- Switch the Anime catalog between AniList, Kitsu and MyAnimeList. MyAnimeList requires a client ID.
+- Show saved Home lists quickly while refreshing the catalog in the background. Cached Anime discovery results can be reused when an upstream catalog is unavailable.
+- Render long rows in batches, defer off-screen card work and prefetch title details on hover.
+- Use full-black surfaces, bundled Inter and centered names under posters across Home and Library.
+- Simplify Home cards, Top 10 shelves, selected menu options and the header when scrolling.
+- Use true black for the dark LVL mark and web favicon.
+
+### Sync and ratings
+
+- Apply compatible older read, source and rating IDs to their canonical records instead of leaving them stuck in the sync queue.
+- Preserve newer local edits when a remote device sends a change using a legacy ID.
+- Keep replayed chapter deletions tied to the work they originally referred to.
+- Preserve an existing rating when a verified catalog ID becomes available after the rating was saved.
+- Refuse ambiguous imports that could attach a chapter or reading history to the wrong local comic.
+
+### Updating
+
+- Windows and Android still advance independently. Windows users can install the current Windows package or check **Settings → Updates** in LVL.
+- The full Windows installer includes the updated source-verification helpers, extension runner and their notices.
 
 ## 0.3.4 — 2026-11-18
 

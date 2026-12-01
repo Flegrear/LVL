@@ -56,6 +56,28 @@ export function androidReleaseNotes(version, date) {
   if (!/^\d+\.\d+\.\d+$/.test(version) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     fail("invalid Android release notes version/date");
   }
+  if (version === "0.3.0") {
+    return [
+      "# LVL for Android",
+      "",
+      `## ${version} — ${date}`,
+      "",
+      "- Play original HEVC through the Android player by default when the device and source support it, including supported 10-bit SDR files.",
+      "- Probe H.264 encoding using the same MediaCodec and MP4 path used during playback. Keep decoder and source errors from disabling a working encoder.",
+      "- Keep the last usable frame visible while a seek or source switch settles, and keep audio and subtitles tied to the active source.",
+      "- Free replaced torrent sources promptly, including replacements within the same episode, and reduce busy errors after trying several sources.",
+      "- Keep playing video in a floating player within LVL when leaving Watch.",
+      "- Refine fullscreen control layout and avoid rebuilding the control row on every fullscreen change.",
+      "- Browse Comics in a dedicated phone layout with Discover, Collection, Updates and Sources.",
+      "- Browse Anime with horizontally scrollable filters for season, rank, format, status, genre and catalog. Each filter opens its own choices in place.",
+      "- Choose AniList, Kitsu or MyAnimeList for Anime discovery and use saved catalog results when providers are slow or unavailable.",
+      "- Use full-black surfaces, Inter, cleaner selected menus and centered poster titles throughout the app.",
+      "- Apply older synced chapter, source and rating IDs to the current record while preserving newer local changes.",
+      "- Keep ratings through verified catalog enrichment and unambiguous comic rematches.",
+      "- Keep phone/tablet ARM64 and emulator x86_64 downloads available as separate APKs. Android 12 or newer is required.",
+      "",
+    ].join("\n");
+  }
   return [
     "# LVL for Android",
     "",
