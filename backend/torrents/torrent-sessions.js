@@ -22,6 +22,7 @@ import { mediaAdmissionsClosed } from "../media/media-shutdown.js";
 import { attachTorrentRequestScheduler } from "./request-scheduler.js";
 import { canRetireTorrentBorrower, canClearDownloadedTorrent, createTorrentDirectoryAdmission, oldestIdleTorrentSession, canRetireTorrentForCapacity, occupiedTorrentSessionSlots, awaitTorrentProducerRetirements } from "./directory-admission.js";
 import { PLAYER_DISK_RESERVE_BYTES } from "../persistence/storage.js";
+import { runStorageOperation } from "../persistence/storage-api.js";
 
 const MAX_MAGNET_LENGTH = 16 * 1024;
 const MAX_TORRENT_SESSIONS = 4;
@@ -522,13 +523,27 @@ export function torrentSessionHasActiveBorrower(session, now = Date.now()) {
   }));
 }
 
+// Storage eviction (oldest first, only when room is needed) may take a
+// session the page has let go of (its final lease released) at once, instead
+// of after the 5-minute gap: a source left for another episode otherwise
+// fills a small budget while the new episode downloads. An open reader, a
+// live lease or a recent read of a session still held keeps it.
+function storageEvictionGapMs(session) {
+  return session?.finalLeaseReleased === true ? 0 : ACTIVE_STREAM_GAP_MS;
+}
+export function torrentSessionHeldForStorage(session, now = Date.now()) {
+  return Boolean(session && !session.closing && !canRetireTorrentBorrower(session, {
+    now, streamGapMs: storageEvictionGapMs(session),
+  }));
+}
+
 // Called by storage as the final, synchronous authority check. It fences the
 // exact session incarnation before its first await, so POST cannot race a stale
 // storage snapshot or remove the files for a replacement Android session.
 export async function evictTorrentSessionIfIdle(id, expectedIncarnation = null) {
   const session = torrentSessions.get(id);
   if (!canRetireTorrentBorrower(session, { expectedIncarnation,
-    streamGapMs: ACTIVE_STREAM_GAP_MS })) return false;
+    streamGapMs: storageEvictionGapMs(session) })) return false;
   await removeTorrentSession(id, { deleteFiles: KEEP_DOWNLOADS });
   return true;
 }
@@ -611,6 +626,22 @@ export async function discardReplacedDownload(ticket) {
   await pendingTorrentDisposalFor(record.id);
   return await storage.discardDownload(record.id)
     ? { status: 204 } : { status: 409, error: "download_in_use" };
+}
+
+// A refused download write asks for room: storage removes the oldest
+// downloads nobody holds until the budget has STORAGE_ROOM_HEADROOM_BYTES
+// (or the write) free. One request at a time; queued with every other
+// storage operation; waits briefly so a retry sees the freed space.
+const STORAGE_ROOM_HEADROOM_BYTES = 256 * 1024 ** 2;
+const STORAGE_ROOM_RETRY_WAIT_MS = 2000;
+let storageRoomRequest = null;
+export function requestStorageRoom(bytes) {
+  storageRoomRequest ||= runStorageOperation(() => storage.enforcePlayer({
+    limitBytes: Math.max(0, storage.limits().playerBytes - Math.max(Number(bytes) || 0, STORAGE_ROOM_HEADROOM_BYTES)),
+  })).catch(() => null)
+    .then(() => new Promise(resolve => setTimeout(resolve, STORAGE_ROOM_RETRY_WAIT_MS).unref?.()))
+    .finally(() => { storageRoomRequest = null; });
+  return storageRoomRequest;
 }
 
 async function pendingTorrentDisposalFor(id) {
@@ -1018,6 +1049,7 @@ export async function createTorrentSession(req, res) {
   let torrent;
   const guardedStore = createStorageGuardedStore(FSChunkStore, {
     reserve: bytes => storage.reserveTorrentWrite(bytes, id),
+    reclaim: bytes => requestStorageRoom(bytes),
   });
   try {
     torrent = torrentClient.add(resume?.torrentFile || magnet, {

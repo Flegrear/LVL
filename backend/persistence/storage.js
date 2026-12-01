@@ -202,6 +202,7 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
       usedBytes += usage.bytes;
       const session = live.get(name);
       rows.push({ id: name, bytes: usage.bytes, live: Boolean(session), busy: Boolean(session?.busy),
+        released: Boolean(session?.released),
         incarnation: session?.incarnation || null, name: session?.name || "", lastUsedAt: session?.lastUsedAt || usage.newest });
     }
     return { usedBytes, sessions: rows };
@@ -437,8 +438,12 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
     const evicted = [];
     if (usage.usedBytes <= limit) return { evicted, usedBytes: usage.usedBytes, limitBytes: limit };
     let usedBytes = usage.usedBytes;
+    // A live session used in the last minute is kept, unless the page has let
+    // go of it (released): nobody plays it, so it is just the oldest-first
+    // candidate it would be after the minute.
+    const recent = (row, at) => !row.released && now - Number(at || 0) <= 60_000;
     const idle = usage.sessions
-      .filter((row) => !row.busy && (!row.live || now - Number(row.lastUsedAt || 0) > 60_000))
+      .filter((row) => !row.busy && (!row.live || !recent(row, row.lastUsedAt)))
       .sort((a, b) => Number(a.lastUsedAt || 0) - Number(b.lastUsedAt || 0));
     for (const row of idle) {
       if (usedBytes <= limit) break;
@@ -447,7 +452,7 @@ export function createStorageManager({ appDatabase, sessionsRoot, sharedRoot, da
       const current = sessions().find((session) => session.id === row.id);
       if (current?.busy || (!row.live && current)
         || (row.live && (current?.incarnation || null) !== row.incarnation)
-        || (current && now - Number(current.lastUsedAt || 0) <= 60_000)) continue;
+        || (current && recent(current, current.lastUsedAt))) continue;
       if (row.live && !current) continue; // Gone or being replaced; never delete its new folder.
       // The server's removeSession delegates to evictTorrentSessionIfIdle,
       // which calls canRetireTorrentBorrower on the actual current incarnation

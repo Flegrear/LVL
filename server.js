@@ -37,7 +37,7 @@ import { addBuiltInAssets, PUBLIC_ASSETS, serveStatic } from "./backend/app/stat
 import { handleApi } from "./backend/app/api-routes.js";
 import {
   evictTorrentSessionIfIdle, clearDownloadedTorrentSession, internalTorrentSource, removeTorrentSession,
-  retireOrphanTorrentDirectoryIfIdle, torrentSessionHasActiveBorrower, drainTorrentSourceBorrowers,
+  retireOrphanTorrentDirectoryIfIdle, torrentSessionHasActiveBorrower, torrentSessionHeldForStorage, drainTorrentSourceBorrowers,
 } from "./backend/torrents/torrent-sessions.js";
 import { emitProgressiveReady } from "./backend/streaming/torrent-stream.js";
 import { isVideoConversionAvailable } from "./backend/streaming/transcode.js";
@@ -120,7 +120,8 @@ export const storage = createStorageManager({
     incarnation: session.incarnation,
     name: session.torrent?.name || session.displayName || "",
     lastUsedAt: Number(session.lastUsedAt) || 0,
-    busy: torrentSessionHasActiveBorrower(session),
+    busy: torrentSessionHeldForStorage(session),
+    released: session.finalLeaseReleased === true,
   })),
   removeSession: (id, incarnation) => evictTorrentSessionIfIdle(id, incarnation),
   clearDownloadedSession: (id, incarnation, ownerLease) => clearDownloadedTorrentSession(id, incarnation, ownerLease),
