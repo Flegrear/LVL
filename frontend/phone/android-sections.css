@@ -88,6 +88,10 @@ html.android-sections-active #view-home .home-page .home-hero {
      header, including the inset, while its own hero text keeps its inset. */
   margin-top: calc(-1 * (var(--ui-topbar-h) + env(safe-area-inset-top, 0px)));
 }
+/* No pause button on the featured titles in the app; the pips stay. */
+html.android-sections-active #view-home .home-hero [data-ui-hero-toggle] {
+  display: none !important;
+}
 html.android-sections-active #home-tab-comics {
   display: none !important;
 }

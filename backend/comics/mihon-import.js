@@ -112,18 +112,45 @@ const sourceIndex = (extensions) => {
 const unsyncable = (detail) => Object.assign(new Error(
   `A Mihon source ${detail} cannot be synced. This backup was not imported; shorten the provider path or use a supported source.`),
 { status: 422 });
+// A source path can intentionally be linked to more than one work. Its
+// insertion order is not evidence that a backup belongs to one of them.
+function importIdentity(entry, comic, deps) {
+  const sourceId = deps.ext.resolveSourceId?.(entry.sourceId) || entry.sourceId;
+  const ambiguous = () => Object.assign(new Error("Mihon source has multiple saved local owners; resolve the conflicting links before importing"), { status: 409 });
+  const ownersOf = path => [...new Set((deps.linked?.owners?.(sourceId, path) || [])
+    .filter(id => id.startsWith("local-")))];
+  // A verified tracking match names its own work; a redirect proved for
+  // another local owner must not silently transfer to this catalog work.
+  const tracked = comic ? `anilist-${comic.anilistId}` : null;
+  const owners = tracked ? [] : ownersOf(entry.path);
+  if (owners.length > 1) throw ambiguous();
+  const owner = tracked || owners[0] || null;
+  let path = entry.path;
+  if (owner && deps.linked?.resolveMangaPath) {
+    const seen = new Set();
+    for (let hop = 0; ; hop += 1) {
+      if (hop >= 32 || seen.has(path)) throw ambiguous();
+      seen.add(path);
+      const next = deps.linked.resolveMangaPath(owner, sourceId, path);
+      if (!next || next === path) break;
+      path = next;
+    }
+  }
+  if (!tracked) {
+    const canonicalOwners = ownersOf(path);
+    if (canonicalOwners.length > 1 || canonicalOwners.some(id => id !== owner)) throw ambiguous();
+  }
+  const seriesKey = `mihon:${sourceId}:${path}`;
+  return { sourceId, path, seriesKey, workId: owner || localIdFor(seriesKey) };
+}
 // Validate the whole backup before the first library/favorite/link/progress write.
 // The old 300-character prefix is never an identity or a migration hint.
 function validateImportKeys(entries, matches, deps) {
   const foundKeys = new Map();
   for (const entry of entries) {
-    const sourceId = deps.ext.resolveSourceId?.(entry.sourceId) || entry.sourceId;
-    const existingOwner = deps.linked?.owners?.(sourceId, entry.path)?.find((id) => id.startsWith("local-"));
-    const path = existingOwner ? deps.linked.resolveMangaPath?.(existingOwner, sourceId, entry.path) || entry.path : entry.path;
-    const seriesKey = `mihon:${sourceId}:${path}`;
-    if (!isSyncableSourceTitleKey(seriesKey)) throw unsyncable("title path");
     const comic = matches?.get(entry.key);
-    const workId = comic ? `anilist-${comic.anilistId}` : existingOwner || localIdFor(seriesKey);
+    const { sourceId, path, seriesKey, workId } = importIdentity(entry, comic, deps);
+    if (!isSyncableSourceTitleKey(seriesKey)) throw unsyncable("title path");
     if (!isSyncableComicLink(workId, sourceId, path)) throw unsyncable("link path");
     // Distinct provider paths can belong to one canonically identified
     // AniList work when *each* entry carries an independently verified
@@ -186,12 +213,13 @@ export async function applyImport(entries, matches, deps) {
   const known = sourceIndex(await deps.extensions().catch(() => []));
   const counts = { comics: 0, newInLibrary: 0, fromSources: 0, adultSkipped: 0, favorites: 0, read: 0, inProgress: 0, unreadable: 0 };
   const apply = () => {
+  // Extension discovery awaited outside the transaction. Recheck every
+  // owner and path under the writer savepoint before the first mutation.
+  validateImportKeys(entries, matches, deps);
   for (const rawEntry of entries) {
-    const sourceId = deps.ext.resolveSourceId?.(rawEntry.sourceId) || rawEntry.sourceId;
-    const existingOwner = deps.linked?.owners?.(sourceId, rawEntry.path)?.find((id) => id.startsWith("local-"));
-    const entry = { ...rawEntry, sourceId, path: existingOwner
-      ? deps.linked.resolveMangaPath?.(existingOwner, sourceId, rawEntry.path) || rawEntry.path : rawEntry.path };
-    const comic = matches.get(entry.key);
+    const comic = matches.get(rawEntry.key);
+    const identity = importIdentity(rawEntry, comic, deps);
+    const entry = { ...rawEntry, sourceId: identity.sourceId, path: identity.path };
     if (comic?.adult && !deps.showAdult()) { counts.adultSkipped += 1; continue; }
     let workId;
     if (comic) {
@@ -200,9 +228,8 @@ export async function applyImport(entries, matches, deps) {
       if (!existing) counts.newInLibrary += 1;
       deps.store.librarySet(comic.anilistId, keepStatus(existing?.status, importedStatus(entry, comic)), deps.snapshot(comic));
     } else {
-      const seriesKey = `mihon:${entry.sourceId}:${entry.path}`;
-      workId = deps.linked?.owners?.(entry.sourceId, entry.path)?.find((id) => id.startsWith("local-"))
-        || localIdFor(seriesKey);
+      const { seriesKey } = identity;
+      workId = identity.workId;
       const existing = deps.local.localTitle(workId);
       deps.local.createTitle({ id: workId, title: entry.title,
         seriesKey: existing && verifiedOriginalKey(existing, entry.sourceId, entry.path, deps)

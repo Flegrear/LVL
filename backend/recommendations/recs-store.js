@@ -13,6 +13,8 @@
  * Settings and linked accounts are kept in app_meta under "recs_settings".
  */
 
+import { verifiedVideoWorkKey } from "../../shared/sync/video-state.js";
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS rec_items (
   item_id TEXT PRIMARY KEY,
@@ -184,6 +186,45 @@ export function appRatingKey({ catalogId = "", seriesKey = "", season = null, ki
   const title = catalogId ? String(catalogId) : seriesKey ? `key:${seriesKey}` : "";
   const namespace = ["anime", "anime-movie", "movie", "series"].includes(kind) ? `${kind}:` : "";
   return title ? `app:${namespace}${title}:${Number.isInteger(season) ? season : "all"}` : "";
+}
+
+const RATING_KINDS = new Set(["anime", "anime-movie", "movie", "series"]);
+const AMBIGUOUS_ROUTE = Symbol("ambiguous rating route");
+const ratingType = (kind) => RATING_KINDS.has(kind) ? (kind === "movie" || kind === "anime-movie" ? "movie" : "series") : null;
+const ratingConflict = () => Object.assign(new Error("Conflicting saved rating identities; reopen the exact title before editing"), { statusCode: 409 });
+const imdbId = (value) => /^tt\d{5,12}$/.test(String(value || "")) ? String(value) : null;
+const catalogRoute = (route) => /^catalog:(movie|series):(tt\d{5,12})$/.exec(String(route || ""));
+
+// These are exact routes emitted by libraryWorkKey, never a title alias. A
+// TMDB source may already carry its own movie:/tv: prefix in externalId.
+function durableRatingRoute(route, kind = null) {
+  if (typeof route !== "string" || route.length > 300) return false;
+  if (/^(?:entry|provisional):[^\s]+$/.test(route)) return true;
+  const type = ratingType(kind);
+  const catalog = catalogRoute(route);
+  if (catalog) return !type || type === catalog[1];
+  const external = /^external:(anilist|tmdb):(movie|series):(?:(movie|tv):)?([1-9]\d*)$/.exec(route);
+  return Boolean(external && (!type || type === external[2])
+    && (!external[3] || (external[1] === "tmdb" && external[3] === (external[2] === "movie" ? "movie" : "tv"))));
+}
+
+function entryRatingRoutes(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+  const routes = [];
+  const addEncoded = (prefix, value) => {
+    try { routes.push(`${prefix}:${encodeURIComponent(String(value))}`); } catch {}
+  };
+  if ((typeof entry.id === "string" && entry.id.length > 0)
+    || (typeof entry.id === "number" && Number.isSafeInteger(entry.id)))
+    addEncoded("entry", entry.id);
+  if (typeof entry.provisionalWorkId === "string" && entry.provisionalWorkId)
+    addEncoded("provisional", entry.provisionalWorkId);
+  const provider = typeof entry.externalSource === "string" ? entry.externalSource.toLowerCase() : "";
+  const type = entry.catalogType === "movie" ? "movie" : "series";
+  const id = typeof entry.externalId === "string" || Number.isSafeInteger(entry.externalId) ? String(entry.externalId).trim() : "";
+  const external = `external:${provider}:${type}:${id}`;
+  if (durableRatingRoute(external)) routes.push(external);
+  return routes.filter((route) => durableRatingRoute(route));
 }
 
 const ownerId = (source, owner = null) => {
@@ -388,22 +429,135 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
       .run(text(imdbId, 20), text(tmdbId, 30), hasFranchise ? 1 : 0, text(franchiseId, 80), hasSeason ? 1 : 0, int(seasonNumber), itemId);
   }
 
+  // Resolve old source routes only from the persisted Library. A catalog
+  // search suggestion, display name, or browser-supplied alias cannot prove
+  // that an existing provisional rating belongs to a newly enriched work.
+  // A reused/contradictory source route supplies no crosswalk.
+  function ratingRouteCrosswalk() {
+    const routes = new Map();
+    if (!statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_state'").get()) return routes;
+    const library = parse(statement("SELECT value_json FROM app_state WHERE section='library'").get()?.value_json, []);
+    if (!Array.isArray(library)) return routes;
+    for (const entry of library) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      let work = null;
+      try { work = verifiedVideoWorkKey(entry); } catch {}
+      for (const route of entryRatingRoutes(entry)) {
+        if (!routes.has(route)) routes.set(route, work);
+        else if (routes.get(route) !== work) routes.set(route, AMBIGUOUS_ROUTE);
+      }
+    }
+    return routes;
+  }
+
+  function ratingWorkIdentity({ catalogId = "", seriesKey = "", kind = null } = {}, crosswalk = ratingRouteCrosswalk()) {
+    const catalog = imdbId(catalogId);
+    const routed = catalogRoute(seriesKey);
+    const mapped = durableRatingRoute(seriesKey, kind) ? crosswalk.get(seriesKey) : null;
+    const type = ratingType(kind) || routed?.[1] || (typeof mapped === "string" ? mapped.split(":")[0] : null);
+    if (catalogId && !catalog || routed && (type && routed[1] !== type || catalog && routed[2] !== catalog))
+      throw ratingConflict();
+    if (mapped === AMBIGUOUS_ROUTE || (type && typeof mapped === "string" && !mapped.startsWith(`${type}:`))) throw ratingConflict();
+    const mappedId = type && typeof mapped === "string" ? imdbId(mapped.slice(type.length + 1)) : null;
+    if (catalog && mappedId && catalog !== mappedId) throw ratingConflict();
+    const effectiveCatalog = catalog || routed?.[2] || mappedId || null;
+    const routes = new Set();
+    if (effectiveCatalog && type) {
+      const work = `${type}:${effectiveCatalog}`;
+      routes.add(`catalog:${work}`);
+      for (const [route, owner] of crosswalk) {
+        if (owner === work && durableRatingRoute(route, kind)) routes.add(route);
+      }
+    }
+    // Legacy raw routes remain directly readable when no catalog is named,
+    // but they cannot serve as aliases of a catalog work.
+    if (seriesKey && !catalogId) routes.add(seriesKey);
+    return { catalogId: effectiveCatalog, type, routes };
+  }
+
+  function resolveAppRating(identity = {}, { incomingKey = null } = {}) {
+    const { catalogId = "", seriesKey = "", season = null, kind = null } = identity;
+    const work = ratingWorkIdentity(identity);
+    const ownKey = appRatingKey(identity);
+    if (!ownKey) throw Object.assign(new Error("A title is required"), { statusCode: 400 });
+    const incomingCandidates = new Set([ownKey, appRatingKey({ ...identity, kind: null })]);
+    if (durableRatingRoute(seriesKey, kind)) {
+      incomingCandidates.add(appRatingKey({ seriesKey, season, kind }));
+      incomingCandidates.add(appRatingKey({ seriesKey, season }));
+    }
+    // Incoming accepted sync records may retain an earlier physical key.
+    // Validate that key from the record's own exact fields; it may never name
+    // an unrelated row just because a title or year happens to match.
+    if (incomingKey !== null && !incomingCandidates.has(incomingKey)) throw ratingConflict();
+    if (incomingKey && durableRatingRoute(seriesKey, kind)
+      && [appRatingKey({ seriesKey, season, kind }), appRatingKey({ seriesKey, season })].includes(incomingKey))
+      work.routes.add(seriesKey);
+
+    const candidates = new Map();
+    const add = (fields, expected) => {
+      const scoped = appRatingKey({ ...fields, season, kind });
+      const legacy = appRatingKey({ ...fields, season });
+      if (scoped) candidates.set(scoped, { ...expected, legacy: scoped === legacy });
+      if (legacy && !candidates.has(legacy)) candidates.set(legacy, { ...expected, legacy: true });
+    };
+    if (work.catalogId) {
+      add({ catalogId: work.catalogId }, { catalogId: work.catalogId });
+      // Once a route-owned rating has an accepted persisted catalog identity,
+      // the relation survives on a peer whose Library has not arrived (or was
+      // removed). The row must still derive its exact physical route key.
+      for (const row of statement("SELECT rating_key, series_key, kind FROM rec_ratings WHERE source='app' AND catalog_id=? AND season IS ?").all(work.catalogId, Number.isInteger(season) ? season : null)) {
+        if ((kind && row.kind && row.kind !== kind) || !durableRatingRoute(row.series_key, kind || row.kind)) continue;
+        if ([appRatingKey({ seriesKey: row.series_key, season, kind: row.kind }), appRatingKey({ seriesKey: row.series_key, season })].includes(row.rating_key))
+          work.routes.add(row.series_key);
+      }
+    }
+    for (const route of work.routes) add({ seriesKey: route }, { seriesKey: route });
+    if (!candidates.has(ownKey)) {
+      add(catalogId ? { catalogId } : { seriesKey }, catalogId ? { catalogId } : { seriesKey });
+    }
+    const matches = [];
+    for (const [key, expected] of candidates) {
+      const row = statement("SELECT * FROM rec_ratings WHERE rating_key = ?").get(key);
+      if (!row) continue;
+      if (row.source !== "app") {
+        if (key === ownKey || key === incomingKey) throw ratingConflict();
+        continue;
+      }
+      // Older unscoped rows may belong to a different explicit kind. They
+      // remain readable under their own identity and must never be rekeyed
+      // or overwritten by a different kind.
+      if (expected.legacy && kind && row.kind && row.kind !== kind && key !== incomingKey) continue;
+      const rowCatalog = row.catalog_id || null;
+      if ((kind && row.kind !== kind && !(expected.legacy && !row.kind))
+        || (row.season ?? null) !== (Number.isInteger(season) ? season : null)
+        || (expected.catalogId && rowCatalog !== expected.catalogId)
+        || (expected.seriesKey && row.series_key !== expected.seriesKey)
+        || (expected.seriesKey && rowCatalog && !durableRatingRoute(expected.seriesKey, kind))
+        || (rowCatalog && work.catalogId && rowCatalog !== work.catalogId))
+        throw ratingConflict();
+      matches.push(row);
+    }
+    if (matches.length > 1) throw ratingConflict();
+    const existing = matches[0] || null;
+    const incomingRoute = incomingKey && durableRatingRoute(seriesKey, kind)
+      && [appRatingKey({ seriesKey, season, kind }), appRatingKey({ seriesKey, season })].includes(incomingKey);
+    // A legacy incoming ID can identify an existing physical legacy row, but
+    // does not create a new unscoped row when the wire value knows the kind.
+    const incomingScoped = incomingKey
+      ? incomingRoute ? appRatingKey({ seriesKey, season, kind }) : ownKey
+      : null;
+    const key = existing?.rating_key || incomingScoped || appRatingKey({ ...identity, catalogId: work.catalogId || catalogId });
+    return { key, existing, catalogId: work.catalogId || existing?.catalog_id || null };
+  }
+
+  // Sync uses this same resolver to identify the row before and after causal
+  // apply. It does not mutate or rekey anything; tombstones remain exact IDs.
+  const resolveAppRatingKey = (identity, options) => resolveAppRating(identity, options).key;
+
   /** The inner writer runs under a SQLite savepoint (see below). */
-  function writeAppRating({ catalogId = "", seriesKey = "", season = null, title = "", kind = null, year = null, score = null, status = null, itemId = null, provenance = null, statusOnly = false, scoreOnly = false, expectedLocalUpdatedAt = undefined } = {}) {
-    const key = appRatingKey({ catalogId, seriesKey, season, kind });
-    if (!key) throw Object.assign(new Error("A title is required"), { statusCode: 400 });
-    const oldKey = appRatingKey({ catalogId, seriesKey, season });
-    if (key !== oldKey && !statement("SELECT 1 FROM rec_ratings WHERE rating_key = ?").get(key)) {
-      const legacy = statement("SELECT source, kind FROM rec_ratings WHERE rating_key = ?").get(oldKey);
-      if (legacy?.source === "app" && (!legacy.kind || legacy.kind === kind))
-        statement("UPDATE rec_ratings SET rating_key = ? WHERE rating_key = ? AND source = 'app'").run(key, oldKey);
-    }
-    const occupied = statement("SELECT source FROM rec_ratings WHERE rating_key = ?").get(key);
-    if (occupied && occupied.source !== "app") {
-      if (score === null && !status) return null;
-      throw Object.assign(new Error("A different provider owns this rating identity"), { statusCode: 409 });
-    }
-    const existing = statement("SELECT * FROM rec_ratings WHERE rating_key = ?").get(key);
+  function writeAppRating({ catalogId = "", seriesKey = "", season = null, title = "", kind = null, year = null, score = null, status = null, itemId = null, provenance = null, statusOnly = false, scoreOnly = false, expectedLocalUpdatedAt = undefined } = {}, { incomingKey = null } = {}) {
+    const resolved = resolveAppRating({ catalogId, seriesKey, season, kind }, { incomingKey });
+    const { key, existing } = resolved;
     // An authenticated AniList -> LVL copy is planned from a particular local
     // rating snapshot. Verify the same row still owns that revision *under the
     // writer savepoint*; a subsequent same-millisecond local edit must win.
@@ -436,26 +590,41 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
     // Verified IMDb identity is independent of mutable title/year presentation.
     // The persisted catalog_id, kind and season must each agree with the
     // incoming *validated* work; a matching rating_key or an alias is not proof.
-    const nextCatalogId = text(catalogId, 40);
-    const nextSeriesKey = text(seriesKey, 300);
+    const nextCatalogId = resolved.catalogId;
+    // A route-owned row retains the exact route that names its physical key
+    // even when the current title page uses the catalog route instead.
+    // Sync can therefore validate that key from its exported value.
+    const storedRouteKey = existing?.series_key
+      && [appRatingKey({ seriesKey: existing.series_key, season, kind }),
+        appRatingKey({ seriesKey: existing.series_key, season })].includes(key);
+    const nextSeriesKey = storedRouteKey ? existing.series_key : seriesKey || existing?.series_key || null;
     const nextSeason = int(season);
     const sameStoredIdentity = existing?.source === "app"
       && (existing.catalog_id || null) === nextCatalogId
       && (existing.series_key || null) === nextSeriesKey
       && (existing.season ?? null) === nextSeason;
     const verifiedSameWork = existing?.source === "app"
-      && /^tt\d{5,12}$/.test(String(catalogId))
-      && existing.catalog_id === String(catalogId)
+      && Boolean(nextCatalogId)
+      && existing.catalog_id === nextCatalogId
       && ["anime", "anime-movie", "movie", "series"].includes(kind)
       && existing.kind === kind
       && (season === null || Number.isInteger(season))
       && (existing.season ?? null) === season;
+    const verifiedSameRoute = existing?.source === "app"
+      && RATING_KINDS.has(kind)
+      && durableRatingRoute(nextSeriesKey, kind)
+      && existing.series_key === nextSeriesKey
+      && (!existing.catalog_id || existing.catalog_id === nextCatalogId)
+      && existing.kind === kind
+      && (existing.season ?? null) === nextSeason;
     // Preserve the older conservative presentation rule for unchanged legacy
     // identities, never across a rekey, a kind/season change or contradictory
     // persisted catalog identity.
     const samePresentation = sameStoredIdentity && existing.kind === nextKind
       && existing.title === nextTitle && (existing.year ?? null) === nextYear;
-    const sameTarget = verifiedSameWork || samePresentation;
+    const sameTarget = verifiedSameWork || verifiedSameRoute || samePresentation;
+    const mappedItem = sameTarget && existing.item_id ? item(existing.item_id) : null;
+    if (nextCatalogId && mappedItem?.imdbId && mappedItem.imdbId !== nextCatalogId) throw ratingConflict();
     const origin = provenance?.source === "anilist" && Number.isSafeInteger(provenance.accountUserId) && provenance.accountUserId > 0
       && Number.isSafeInteger(provenance.mediaId) && provenance.mediaId > 0 && provenance.score === score
       ? { source: "anilist", accountUserId: provenance.accountUserId, mediaId: provenance.mediaId, score } : null;
@@ -476,7 +645,7 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
       && Number.isSafeInteger(previousOrigin.mediaId) && previousOrigin.mediaId > 0
       && previousOrigin.score === existing?.score;
     const provenanceValue = statusOnly === true
-      ? (samePresentation || (verifiedSameWork && priorAniListOrigin) ? previousOrigin : null) : origin;
+      ? (samePresentation || ((verifiedSameWork || verifiedSameRoute) && priorAniListOrigin) ? previousOrigin : null) : origin;
     statement(`INSERT OR REPLACE INTO rec_ratings (rating_key, source, item_id, catalog_id, series_key, season, title, kind, year, score, status, progress, rated_at, updated_at, mapped_at, provenance_json)
       VALUES (?, 'app', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`)
       .run(key, itemId || (sameTarget ? existing.item_id : null) || null, nextCatalogId, nextSeriesKey, nextSeason, nextTitle,
@@ -492,7 +661,7 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
    * behavior. app-db's narrow recs_settings nested-writer exception remains
    * responsible for persisting the marker under the already held lock.
    */
-  function setAppRating(options = {}, { verifyWrite = null } = {}) {
+  function setAppRating(options = {}, { verifyWrite = null, incomingKey = null } = {}) {
     db.exec("SAVEPOINT recs_app_rating_write");
     try {
       // An authenticated provider-copy guard must read its account and media
@@ -500,7 +669,7 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
       // Core's accepted causal sync producer uses this API without a browser
       // attestation callback and retains its own journal/ledger authority.
       if (verifyWrite) verifyWrite();
-      const result = writeAppRating(options);
+      const result = writeAppRating(options, { incomingKey });
       db.exec("RELEASE recs_app_rating_write");
       return result;
     } catch (error) {
@@ -523,9 +692,48 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
     const matchingKind = (rated) => !kind || !rated.kind || rated.kind === kind
       || (kind === "anime-movie" && rated.source === "anilist" && rated.kind === "anime");
     const matchingYear = (rated) => !year || !rated.year || Math.abs(Number(rated.year) - Number(year)) <= 1;
-    const own = all.filter((rated) => rated.source === "app" && matchingKind(rated) && (catalogId || matchingYear(rated)) && (
-      catalogId ? rated.catalogId === catalogId : !rated.catalogId && Boolean(seriesKey) && rated.seriesKey === seriesKey));
-    const itemIds = new Set(catalogId ? statement("SELECT item_id, kind FROM rec_items WHERE imdb_id = ?").all(catalogId)
+    const crosswalk = ratingRouteCrosswalk();
+    const work = ratingWorkIdentity({ catalogId, seriesKey, kind }, crosswalk);
+    const workByKind = new Map();
+    const own = all.filter((rated) => {
+      if (rated.source !== "app" || !matchingKind(rated)) return false;
+      // Older AniList sync GETs omit kind. Resolve each exact row's own kind
+      // rather than guessing the type of an IMDb work from a display name.
+      let resolved = work;
+      if (!kind && ratingType(rated.kind)) {
+        if (work.type && work.type !== ratingType(rated.kind)) return false;
+        if (!workByKind.has(rated.kind))
+          workByKind.set(rated.kind, ratingWorkIdentity({ catalogId, seriesKey, kind: rated.kind }, crosswalk));
+        resolved = workByKind.get(rated.kind);
+      }
+      if (resolved.catalogId && rated.catalogId === resolved.catalogId) return true;
+      if (!resolved.routes.has(rated.seriesKey)) return false;
+      const routeOwned = [appRatingKey({ seriesKey: rated.seriesKey, season: rated.season, kind: rated.kind }),
+        appRatingKey({ seriesKey: rated.seriesKey, season: rated.season })].includes(rated.key);
+      if (rated.catalogId) {
+        if (resolved.catalogId || !durableRatingRoute(rated.seriesKey, kind || rated.kind)) return false;
+        // A peer may have delivered the already-enriched row before its
+        // Library. Its exact original physical route remains readable.
+        return routeOwned;
+      }
+      // The old raw seriesKey remains readable by its exact value, with the
+      // prior conservative year filter. A durable route survives metadata
+      // changes, and a persisted source crosswalk can expose its old rating.
+      return durableRatingRoute(rated.seriesKey, kind || rated.kind) ? routeOwned : !resolved.catalogId && matchingYear(rated);
+    });
+    // The editor selects one app row per season. Never let its list order
+    // decide between conflicting exact rows; distinct kinds/seasons stay
+    // independent, and overview/export still retain both conflicting rows.
+    const slots = new Map();
+    for (const rated of own) {
+      const season = rated.season ?? null;
+      const kinds = slots.get(season) || [];
+      if (kinds.some((previous) => !previous || !rated.kind || previous === rated.kind)) throw ratingConflict();
+      kinds.push(rated.kind);
+      slots.set(season, kinds);
+    }
+    const effectiveCatalog = work.catalogId || catalogId;
+    const itemIds = new Set(effectiveCatalog ? statement("SELECT item_id, kind FROM rec_items WHERE imdb_id = ?").all(effectiveCatalog)
       .filter((row) => !kind || !row.kind || row.kind === kind || (kind === "anime-movie" && row.kind === "anime"))
       .map((row) => row.item_id) : []);
     // A selected Library title may already carry exact AniList media IDs
@@ -537,7 +745,7 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
         if (!Number.isSafeInteger(id) || id <= 0) continue;
         const itemId = `anilist:${id}`;
         const item = statement("SELECT source, kind, imdb_id FROM rec_items WHERE item_id = ?").get(itemId);
-        if (item?.source !== "anilist" || (catalogId && item.imdb_id && item.imdb_id !== catalogId)) continue;
+        if (item?.source !== "anilist" || (effectiveCatalog && item.imdb_id && item.imdb_id !== effectiveCatalog)) continue;
         if (kind && item.kind && item.kind !== kind && !(kind === "anime-movie" && item.kind === "anime")) continue;
         itemIds.add(itemId);
       }
@@ -761,7 +969,7 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
 
   return {
     db, statement, transaction, settings, saveSettings, markRatingsChanged, upsertItems, setLinks, items, item, links, staleItems, setItemIds,
-    setAppRating, rating, titleRatings, setRatingItem, replaceSourceRatings, mergeSourceRatings, removeSourceRatings,
+    setAppRating, resolveAppRatingKey, rating, titleRatings, setRatingItem, replaceSourceRatings, mergeSourceRatings, removeSourceRatings,
     ratings, ratingsForRecommendations, unmappedRatings,
     hide, unhideAll, hidden, startRun, failInterruptedRuns, finishRun, savePicks, lastRun, lastGoodRun, currentPicks, outcomes, stats, clearCache,
   };

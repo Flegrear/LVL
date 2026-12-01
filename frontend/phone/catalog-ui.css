@@ -159,6 +159,69 @@
   /* Keep library type tabs, Add magnet and More visible and fully operable. */
   #view-library .lib-toolbar { min-width: 0; }
   #view-library .lib-toolbar__tools { min-width: 0; }
+
+  /* Anime filters: the form's own dropdowns as one scrolling row of chips below
+     the hero (not on its fade), sticky under Home's top bar while the grid
+     scrolls. Each chip opens its own list of choices; there is no filter sheet. */
+  #view-home .home-rows:has(> .anime-browser:first-child > #anime-browser-form[data-phone-filter-row]) { margin-top: 0; }
+  #view-home .anime-browser:has(> #anime-browser-form[data-phone-filter-row]) { gap: 6px; padding-top: 6px; }
+  #view-home .anime-browser:has(> #anime-browser-form[data-phone-filter-row]) > .anime-browser-grid { margin-top: 0; }
+  #view-home #anime-browser-form[data-phone-filter-row] {
+    position: sticky;
+    top: var(--phone-filter-row-top, 52px);
+    z-index: 25;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 8px;
+    margin-inline: calc(-1 * var(--ui-gutter, 16px));
+    padding: 8px var(--ui-gutter, 16px);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    background: #000;
+  }
+  #view-home #anime-browser-form[data-phone-filter-row]::-webkit-scrollbar { display: none; }
+  /* The field name stays the select's label for screen readers; the chip shows its value. */
+  #view-home #anime-browser-form[data-phone-filter-row] > label {
+    flex: none;
+    display: block;
+    width: auto;
+    min-width: 0;
+    margin: 0;
+    font-size: 0;
+    line-height: 0;
+  }
+  #view-home #anime-browser-form[data-phone-filter-row] > label[hidden] { display: none !important; }
+  #view-home #anime-browser-form[data-phone-filter-row] > label > :is(select:not(.android-select-native), .android-select-trigger) {
+    box-sizing: border-box;
+    width: auto;
+    min-width: 0;
+    max-width: 70vw;
+    height: 34px;
+    min-height: 34px;
+    margin: 0;
+    padding: 0 12px;
+    border: 1px solid #3a3a3a;
+    border-radius: 999px;
+    background-color: #000;
+    color: #d4d4d4;
+    /* A line height of 1 clips descenders ("Any genre") in the clipped label. */
+    font: 600 12px/1.3 var(--font-sans);
+    white-space: nowrap;
+  }
+  #view-home #anime-browser-form[data-phone-filter-row] .android-select-trigger-label { line-height: 1.3; }
+  /* Chips show only the value; the open list is the cue, so no arrow. */
+  #view-home #anime-browser-form[data-phone-filter-row] .android-select-trigger::after { content: none; display: none; }
+  #view-home #anime-browser-form[data-phone-filter-row] > label > select:not(.android-select-native) {
+    appearance: none;
+    -webkit-appearance: none;
+    background-image: none !important;
+  }
+  #view-home #anime-browser-form[data-phone-filter-row] > label.is-changed > :is(select:not(.android-select-native), .android-select-trigger) {
+    border-color: #fff;
+    color: #fff;
+  }
 }
 
 @media (max-width: 680px) and (hover: none) and (pointer: coarse) and (prefers-reduced-motion: reduce) {

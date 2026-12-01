@@ -14,7 +14,7 @@
 // the sync is encrypted (never the passphrase), the clock and which files were read.
 // sync_items: the current change for every synced item, and a hash of what LVL had for it.
 import crypto from "node:crypto";
-import { createClock, newDeviceId, parseStamp } from "../../shared/sync/clock.js";
+import { compareStamps, createClock, newDeviceId, parseStamp } from "../../shared/sync/clock.js";
 import { createRegistry } from "../../shared/sync/records.js";
 import { verifiedVideoEpisodeKey, verifiedVideoWorkKey } from "../../shared/sync/video-state.js";
 import { deriveKeyBytes, fromBase64, importKeyBytes, newKdfSettings, passphraseMatches, toBase64 } from "../../shared/sync/crypto.js";
@@ -304,6 +304,22 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     }
     return { state, hashes };
   }
+  // A locally verified alias can make a legacy wire item live under a
+  // different exported key. Its missing old projection is not a deletion.
+  // Favorites intentionally acknowledge retired IDs. Rating upserts may also
+  // resolve to a verified different physical key; only their deletions are
+  // exact-key operations.
+  const canonicalComicKey = (change, previous) => {
+    if (!["comic.source", "comic.read", "comic.choice"].includes(change.type)
+      && !(change.type.startsWith("rating.") && change.value !== null)) return null;
+    const target = local.canonicalTarget?.(change, previous);
+    return target && !target.obsolete && target.id !== change.id
+      ? `${change.type} ${target.id}` : null;
+  };
+  const hasCanonicalComic = (change, projection) => {
+    const key = canonicalComicKey(change);
+    return key !== null && projection.has(key);
+  };
   const pendingRecovery = () => {
     const operation = journal.load();
     const { state, hashes } = loadItems();
@@ -319,7 +335,8 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     for (const [itemKey, item] of exported)
       if (hashes.get(itemKey) !== itemHash(item.type, item.value)) localEdits++;
     for (const [itemKey, change] of state)
-      if (local.types.includes(change.type) && change.value !== null && hashes.has(itemKey) && !exported.has(itemKey)) localEdits++;
+      if (local.types.includes(change.type) && change.value !== null && hashes.has(itemKey)
+        && !exported.has(itemKey) && !hasCanonicalComic(change, exported)) localEdits++;
     return { pending: Boolean(operation || localEdits), journal: Boolean(operation), localEdits,
       scope: scope(), acceptedItems: state.size, canArchive: true };
   };
@@ -445,7 +462,8 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       const sameLocal = [...projection].every(([itemKey, item]) => hashes.get(itemKey) === itemHash(item.type, item.value));
       const noUnapplied = [...state].every(([itemKey, change]) =>
         !local.types.includes(change.type) || (records.read(change).status === "ok"
-          && hashes.has(itemKey) && (projection.has(itemKey) || change.value === null)));
+          && hashes.has(itemKey) && (projection.has(itemKey) || change.value === null
+            || (hashes.get(itemKey) === hashOf(null) && hasCanonicalComic(change, projection)))));
       // A remote-only check does not own the pending local edit. It can return
       // idle even while a durable playhead is waiting for its upload deadline,
       // provided no incoming or previously unapplied remote records were found.
@@ -560,6 +578,9 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       if (!local.types.includes(previous?.type)) continue;
       const value = pending.has(itemKey) ? pending.get(itemKey) : null;
       if (itemHash(previous.type, value) === hash) continue;
+      const canonicalKey = canonicalComicKey(previous);
+      if (value === null && canonicalKey && pending.has(canonicalKey)
+        && itemHash(previous.type, pending.get(canonicalKey)) === hash) continue;
       // Adding provenance to an accepted value must not protect a stale copy
       // from a newer remote edit. Existing provenance remains part of identity.
       const prior = value && { ...value };
@@ -637,17 +658,65 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         historyToReplay.add(itemKey);
     }
     // Changes for LVL's data that couldn't be applied before (an episode before its title) are tried again.
+    bindLocalCausality();
+    const protectedLocal = (itemKey, change) => {
+      if (intervening.has(itemKey)) return true;
+      const legacyRecovery = restoring && resetOwnFiles && !Array.isArray(prior.baselineRows);
+      if (dirty.has(itemKey) && (legacyRecovery || !local.matchesCausalProjection?.(
+        change.type, change.id, pending.get(itemKey) ?? null))) return true;
+      if (!change.type.startsWith("comic.") && !change.type.startsWith("rating.")) return false;
+      const target = local.canonicalTarget?.(change, before.get(itemKey));
+      if (!target || target.obsolete || target.id === change.id) return false;
+      const targetKey = `${change.type} ${target.id}`;
+      if (intervening.has(targetKey)) return true;
+      if (dirty.has(targetKey) && (legacyRecovery || !local.matchesCausalProjection?.(
+        change.type, target.id, pending.get(targetKey) ?? null))) {
+        // A first join can already have the identical canonical projection.
+        // Otherwise protect a local edit even though the incoming wire key
+        // itself was absent and therefore looked clean to the journal.
+        if (legacyRecovery || change.value === null || itemHash(change.type, pending.get(targetKey) ?? null)
+          !== itemHash(change.type, records.clean(change.type, change.value))) return true;
+      }
+      // An older installation may have acknowledged the canonical wire item
+      // before causal proof was introduced. Its unchanged local projection
+      // and accepted full HLC are sufficient to reject a stale alias event.
+      const acceptedTarget = before.get(targetKey);
+      if (acceptedTarget && records.read(acceptedTarget).status === "ok"
+        && hashes.has(targetKey)
+        && hashes.get(targetKey) === itemHash(change.type, pending.get(targetKey) ?? null)
+        && compareStamps(acceptedTarget.at, change.at) >= 0) {
+        hashes.set(itemKey, itemHash(change.type, pending.get(itemKey) ?? null));
+        rehashed.add(itemKey);
+        return true;
+      }
+      if (change.value === null && canonicalComicKey(change, before.get(itemKey))) {
+        const replacement = state.get(targetKey);
+        // Older clients may have authored a live replacement followed by an
+        // automatic retirement of the old key. V1 has no retirement marker.
+        // A same-writer live replacement makes the deletion ambiguous;
+        // preserve both wire records until the canonical intent is resolved.
+        if (replacement?.value && parseStamp(replacement.at)?.device === parseStamp(change.at)?.device
+          && compareStamps(replacement.at, change.at) <= 0) {
+          // The hash belonged to the preceding wire value, not this pending
+          // deletion. Persist its absence so a later canonical change can
+          // trigger reconsideration instead of silently acknowledging it.
+          hashes.delete(itemKey);
+          rehashed.add(itemKey);
+          return true;
+        }
+      }
+      return false;
+    };
     const toApply = [...state.entries()].filter(([itemKey, change]) => local.types.includes(change.type)
       // The journal retains opaque future-schema records for compatible peers.
       // They must not be materialized by this older producer or acknowledged
       // merely because their type name is locally recognized.
       && records.read(change).status === "ok"
-      && !dirty.has(itemKey)
+      && !protectedLocal(itemKey, change)
       && !(change.type.startsWith("video.") && dirty.has(`video.title ${change.id.split("/")[0]}`)
         && !pending.has(`video.title ${change.id.split("/")[0]}`))
       && (touched.has(itemKey) || !hashes.has(itemKey) || historyToReplay.has(itemKey))).map(([, change]) => change);
     assertEpoch(epoch);
-    bindLocalCausality();
     const applied = toApply.length ? local.apply(toApply, before, {
       onLibraryApplied: (result) => journal.recordAppliedLibrary(operationId, result, localProjection),
       applyOtherAtomically: (apply) => journal.applyAndRecord(operationId, apply, localProjection),
@@ -703,6 +772,16 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     for (const [itemKey, change] of sendLocal ? state : []) {
       if (!local.types.includes(change.type) || change.value === null || exported.has(itemKey) || !hashes.has(itemKey)
         || records.read(change).status !== "ok") continue;
+      if (hasCanonicalComic(change, byKey)) {
+        // Keep the old accepted wire value and acknowledge its absent local
+        // projection. Emitting a synthetic old-key tombstone after the live
+        // replacement would delete that very replacement on a verified peer.
+        if (hashes.get(itemKey) !== hashOf(null)) {
+          hashes.set(itemKey, hashOf(null));
+          rehashed.add(itemKey);
+        }
+        continue;
+      }
       const removal = records.make({ type: change.type, id: change.id, value: null, at: clock.tick() });
       outgoing.push(removal);
       state.set(itemKey, removal);
@@ -792,7 +871,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     }
     for (const [itemKey, change] of state) {
       if (local.types.includes(change.type) && change.value !== null
-        && hashes.has(itemKey) && !exported.has(itemKey)) return false;
+        && hashes.has(itemKey) && !exported.has(itemKey) && !hasCanonicalComic(change, exported)) return false;
     }
     return changed > 0;
   };

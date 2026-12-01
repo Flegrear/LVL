@@ -161,6 +161,61 @@ export function enhanceDiscoveryForm(form, kind, { doc = form?.ownerDocument, ph
   };
 }
 
+// Phone Anime filters: the form's own dropdowns, laid out as one horizontally
+// scrolling row of chips below the hero. Each chip is the real select (on
+// Android, its in-app trigger), so tapping it lists that filter's choices in
+// place; there is no filter sheet. The title search stays in the top bar.
+export function enhanceAnimeFilterRow(form, { doc = form?.ownerDocument, phone = () => true } = {}) {
+  if (!form || !doc || form.dataset.phoneCatalogEnhanced === "true") return null;
+  if (!form.closest?.(".anime-browser")) return null;
+  const defaults = { ...discoveryDefaults("anime"), source: "anilist" };
+  const win = doc.defaultView;
+  form.dataset.phoneCatalogEnhanced = "true";
+  let destroyed = false;
+  // The row sticks right under Home's sticky top bar while the grid scrolls.
+  const placeRow = () => {
+    const height = doc.getElementById("home-topbar")?.getBoundingClientRect().height;
+    if (height) form.style.setProperty("--phone-filter-row-top", `${Math.round(height)}px`);
+  };
+  const render = () => {
+    if (destroyed) return;
+    const small = phone();
+    form.hidden = false;
+    form.toggleAttribute("data-phone-filter-row", small);
+    if (!small) return;
+    // A choice that differs from the defaults is outlined in white.
+    for (const control of controls(form)) {
+      const label = control.closest("label");
+      if (label && Object.hasOwn(defaults, control.name))
+        label.classList.toggle("is-changed", String(control.value ?? "") !== defaults[control.name]);
+    }
+    placeRow();
+  };
+  const onField = () => (win?.queueMicrotask ? win.queueMicrotask(render) : render());
+  // Choosing another Source rebuilds the form's fields in place.
+  const observer = win?.MutationObserver ? new win.MutationObserver(onField) : null;
+  observer?.observe(form, { childList: true });
+  const onResize = () => { if (phone()) placeRow(); };
+  form.addEventListener("change", onField);
+  form.addEventListener("input", onField);
+  win?.addEventListener("resize", onResize, { passive: true });
+  render();
+  return {
+    kind: "anime", form, render,
+    destroy() {
+      destroyed = true;
+      observer?.disconnect();
+      form.removeEventListener("change", onField);
+      form.removeEventListener("input", onField);
+      win?.removeEventListener("resize", onResize);
+      form.removeAttribute("data-phone-filter-row");
+      form.style.removeProperty("--phone-filter-row-top");
+      for (const label of form.querySelectorAll("label.is-changed")) label.classList.remove("is-changed");
+      delete form.dataset.phoneCatalogEnhanced;
+    },
+  };
+}
+
 export function enhanceLibraryFilters(doc, { phone = () => true } = {}) {
   const page = doc?.querySelector?.("#view-library .lib-page");
   const status = page?.querySelector?.(".lib-status-sidebar");
@@ -200,7 +255,9 @@ export function startPhoneCatalogUI(win = globalThis.window) {
       if (controllers.get(kind)?.form === form) continue;
       controllers.get(kind)?.destroy();
       controllers.delete(kind);
-      if (form) controllers.set(kind, enhanceDiscoveryForm(form, kind, { doc, phone: isPhone }));
+      if (form) controllers.set(kind, kind === "anime"
+        ? enhanceAnimeFilterRow(form, { doc, phone: isPhone })
+        : enhanceDiscoveryForm(form, kind, { doc, phone: isPhone }));
     }
   };
   const library = enhanceLibraryFilters(doc, { phone: isPhone });

@@ -239,6 +239,41 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
       db.prepare("DELETE FROM comic_chapter_choices WHERE work_id = ? AND unit_id = ?").run(fromWorkId, id);
     }
   };
+  // A manual AniList match replaces a local-file work's owner. Transfer its
+  // ratings only if the operation covers the entire rated work; a linked
+  // source or independent saved chapter may still belong to the old owner.
+  // Conflicting volume aliases cannot be resolved from a wall-clock time.
+  function inspectRematchRatings(from, target) {
+    if (!from.startsWith("local-") || !target.startsWith("anilist-") || from === target) return false;
+    const has = table => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+    if (!has("comic_ratings")) return false;
+    const ratings = db.prepare("SELECT volume FROM comic_ratings WHERE work_id = ?");
+    const source = ratings.all(from);
+    if (!source.length) return false;
+    const conflict = () => Object.assign(new Error("Resolve the saved comic ratings or other source history before matching this title"), { statusCode: 409 });
+    const owner = q.localTitle.get(from);
+    if (!owner || /^(?:video:|mihon:)/.test(owner.series_key)) throw conflict();
+    for (const table of ["comic_work_sources", "comic_source_titles", "comic_video_links", "comic_remote_progress", "comic_remote_page_witness"]) {
+      if (has(table) && db.prepare(`SELECT 1 FROM ${table} WHERE work_id = ? LIMIT 1`).get(from)) throw conflict();
+    }
+    for (const [table, column] of [["comic_progress", "file_id"], ["comic_read_units", "unit_id"],
+      ["comic_chapter_choices", "unit_id"], ["comic_resume_sessions", "file_id"]]) {
+      if (has(table) && db.prepare(`SELECT 1 FROM ${table} h WHERE h.work_id = ?
+        AND NOT EXISTS (SELECT 1 FROM comic_files f WHERE f.id = h.${column} AND f.work_id = h.work_id) LIMIT 1`).get(from)) throw conflict();
+    }
+    // A temporarily missing archive may later be restored to its original
+    // work. Do not silently move a whole-work rating away from that owner.
+    if (db.prepare(`SELECT 1 FROM comic_missing_files WHERE CASE WHEN json_valid(previous_json)
+        THEN json_extract(previous_json, '$.work_id') = ? ELSE 1 END LIMIT 1`).get(from)) throw conflict();
+    const normalized = volume => volume === "" ? "" : unitNumber(volume) === null ? null : String(Number(volume));
+    const seen = new Set();
+    for (const row of [...source, ...ratings.all(target)]) {
+      const key = normalized(row.volume);
+      if (key === null || seen.has(key)) throw conflict();
+      seen.add(key);
+    }
+    return true;
+  }
   const migrateFileId = (previous, next) => atomic(() => {
     // A pre-fix lowercased id is transferred only when its exact path is known.
     const occupiedHistory = q.progress.get(next) ||
@@ -858,6 +893,9 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
       return q.deleteLocal.run(String(id)).changes > 0;
     },
     // Move every file of fromWorkId to toWorkId ("anilist-N", or null for a new local title).
+    assertRematchRatings(fromWorkId, toWorkId) {
+      if (toWorkId) inspectRematchRatings(String(fromWorkId), String(toWorkId));
+    },
     rematch(fromWorkId, toWorkId) {
       // setMatchManual moves every file, including temporarily unreadable ones.
       // Their existing progress/read units must move in the same transaction.
@@ -871,11 +909,14 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
           q.addLocal.run(target, files[0].series, keys[0], now(), now());
         }
         if (!WORK_ID.test(String(target))) throw new Error("Invalid comic id");
+        if (String(fromWorkId) === target) return target;
+        const moveRatings = inspectRematchRatings(String(fromWorkId), target);
         for (const row of files) {
           transferReadState(row.id, String(fromWorkId), target);
         }
         q.setMatchManual.run(target, "manual", String(fromWorkId));
         for (const key of keys) q.setOverride.run(key, target, now());
+        if (moveRatings) db.prepare("UPDATE comic_ratings SET work_id = ? WHERE work_id = ?").run(target, String(fromWorkId));
         if (String(fromWorkId).startsWith("local-")) q.deleteLocal.run(String(fromWorkId));
         return target;
       });

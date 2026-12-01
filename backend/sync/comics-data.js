@@ -83,6 +83,7 @@ export function createComicsData({ db, now = Date.now, random = () => Math.rando
     const canonical = followVerified(canonicalBase, aliasChapter,
       (id) => /^ex-[0-9a-f]{20}$/.test(id));
     if (!oldResolved || !canonical) return null;
+    if (oldResolved !== oldId && canonical !== canonicalBase && oldResolved !== canonical) return null;
     // A verified source rekey also changes the chapter hash. Prefer the
     // explicit chapter redirect proof if one exists for the old identity.
     const id = oldResolved !== oldId ? oldResolved : canonical;
@@ -90,7 +91,8 @@ export function createComicsData({ db, now = Date.now, random = () => Math.rando
       const row = has("comic_ext_chapters")
         ? get("SELECT source_id, path FROM comic_ext_chapters WHERE id = ?", id) : null;
       // A dangling migration record cannot be used to create new history.
-      if (!row || row.source_id !== canonicalSource || !validSitePath(row.path)) return null;
+      if (!row || row.source_id !== canonicalSource || !validSitePath(row.path)
+        || extChapterId(row.source_id, row.path) !== id) return null;
       return { id, source: canonicalSource, path: row.path };
     }
     // A verified source rekey alone is sufficient to derive this new source's
@@ -612,10 +614,61 @@ export function createComicsData({ db, now = Date.now, random = () => Math.rando
     done.add(change);
   }
 
+  // The id this device keeps (and exports) an incoming change under. Verified
+  // source, chapter and manga aliases and legacy unscoped read keys resolve to
+  // the current key; obsolete marks a retired favorite id the applier
+  // acknowledges without writing; null means the applier cannot resolve it.
+  function canonicalOf(change, previous) {
+    const key = parts(change.id);
+    if (change.type === "comic.favorite") {
+      const migrated = sourceAlias(change.id);
+      if (!migrated) return null;
+      return migrated === change.id ? { id: change.id } : { id: migrated, obsolete: true };
+    }
+    if (change.type === "comic.source") {
+      const [work = "", kind, source = "", manga = ""] = key;
+      const resolved = key.length === 4 && kind === "ext" && isSyncableComicLink(work, source, manga)
+        ? linkedIdentity(work, source, manga) : null;
+      return resolved ? { id: joinId(work, "ext", resolved.source, resolved.manga) } : null;
+    }
+    if (change.type === "comic.read") {
+      const scoped = key.length === 3;
+      if (key.length !== 2 && !scoped) return null;
+      const [source = "", path = ""] = scoped ? key.slice(1) : key;
+      const resolved = chapterIdentity(source, path);
+      if (!resolved) return null;
+      // Upserts carry their work; a legacy deletion belongs to the sole legacy owner.
+      const previousOwner = previous?.type === change.type && previous.id === change.id
+        ? previous.value?.workId : null;
+      if (!scoped && change.value === null && !WORK_ID.test(String(previousOwner))) {
+        // A compatibility shadow is not proof that an arbitrary old wire
+        // deletion belongs to it when several works share the chapter.
+        if (previous?.type === change.type && previous.id === change.id && previous.value === null) return null;
+        if (has("comic_remote_progress") && get("SELECT COUNT(*) AS n FROM comic_remote_progress WHERE file_id = ?", resolved.id)?.n > 1) return null;
+      }
+      const owner = scoped ? key[0] : change.value ? change.value.workId
+        : WORK_ID.test(String(previousOwner)) ? previousOwner
+        : has("comic_progress") ? get("SELECT work_id FROM comic_progress WHERE file_id = ?", resolved.id)?.work_id : null;
+      if (!isSyncableComicRead(String(owner), source, path)
+        || !isSyncableComicRead(String(owner), resolved.source, resolved.path)
+        || (scoped && change.value && change.value.workId !== owner)) return null;
+      return { id: joinId(owner, resolved.source, resolved.path) };
+    }
+    if (change.type === "comic.choice") {
+      const [work = "", source = "", path = ""] = key;
+      const resolved = key.length === 3 && isSyncableComicRead(work, source, path)
+        ? chapterIdentity(source, path) : null;
+      return resolved && isSyncableComicRead(work, resolved.source, resolved.path)
+        ? { id: joinId(work, resolved.source, resolved.path) } : null;
+    }
+    return { id: change.id };
+  }
+
   const appliers = { "comic.repository": applyRepository, "comic.favorite": applyFavorite, "comic.library": applyLibrary,
     "comic.source": applySource, "comic.read": applyRead, "comic.choice": applyChoice, "comic.rating": applyRating };
   return {
     types: COMIC_TYPES,
+    canonical: canonicalOf,
     export(out) { exportRepositories(out); exportFavorites(out); exportLibrary(out); exportSources(out); exportRead(out); exportChoices(out); exportRatings(out); },
     apply(change, done, { acceptedBySync: causal = false } = {}) {
       const previous = acceptedBySync;

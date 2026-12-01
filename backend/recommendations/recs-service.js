@@ -11,7 +11,7 @@ import { DETAILS_BATCH, bestAniListMatch, createAniListClient, normalizeAniListL
 import { createTmdbClient } from "../integrations/tmdb.js";
 import { fetchLetterboxdFeed, readLetterboxdExport } from "../integrations/letterboxd.js";
 import { fitCurve, linkStrength, mergeRatings, ratingScale, ratingSignal, recommend, roundScore } from "./recommend.js";
-import { RECS_INTERVALS, appRatingKey } from "./recs-store.js";
+import { RECS_INTERVALS } from "./recs-store.js";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -425,7 +425,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     const records = store.ratings().filter((row) => row.source === "anilist"
       && row.accountId === `user:${accountUserId}` && row.itemId === itemId);
     const item = store.item(itemId);
-    const savedApp = store.rating(appRatingKey({ catalogId, seriesKey, season, kind }));
+    const savedApp = store.rating(store.resolveAppRatingKey({ catalogId, seriesKey, season, kind }));
     // The independent account/media attestation identifies *who* scored a
     // provider entry, not which LVL work it belongs to. A verified IMDb
     // crosswalk or an already mapped exact app work is required before
@@ -452,12 +452,14 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     const value = preserveScore || score === null || score === "" ? null : roundScore(score);
     if (!preserveScore && score !== null && score !== "" && value === null) throw fail("A rating is a number from 1 to 10");
     const validatedKind = KINDS.has(kind) ? kind : null;
+    const identity = { catalogId: catalogId || "", seriesKey: String(seriesKey || "").slice(0, 300),
+      season: Number.isInteger(season) ? season : null, kind: validatedKind };
     const verifiedProvenance = preserveScore ? null : provenance;
     if (verifiedProvenance && expectedLocalUpdatedAt === undefined)
       throw fail("AniList score copy requires the current local rating revision.", 409);
     const saved = store.setAppRating({
-      catalogId: catalogId || "", seriesKey: String(seriesKey || "").slice(0, 300), season: Number.isInteger(season) ? season : null,
-      title: String(title || "").slice(0, 300), kind: validatedKind, year: Number(year) || null, score: value,
+      ...identity,
+      title: String(title || "").slice(0, 300), year: Number(year) || null, score: value,
       status: ["COMPLETED", "CURRENT", "DROPPED", "PAUSED", "PLANNING"].includes(status) ? status : null,
       provenance: verifiedProvenance,
       expectedLocalUpdatedAt: verifiedProvenance ? expectedLocalUpdatedAt : undefined,
@@ -465,14 +467,16 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
       // A score-clear action must not implicitly delete the tracking status.
       // The store applies this against the current row in one transaction.
       scoreOnly: scoreOnly === true && !preserveScore,
-    }, { verifyWrite: verifiedProvenance
-      ? () => verifiedLocalAniListCopy(verifiedProvenance, {
-        catalogId, seriesKey, season: Number.isInteger(season) ? season : null,
-        kind: validatedKind, score: value,
-      })
-      : null });
+    }, { verifyWrite: () => {
+      // A same-season ambiguity anywhere on the title would make the POST
+      // response unreadable. Refuse it before the rating transaction commits.
+      store.titleRatings({ ...identity, year, anilistIds });
+      if (verifiedProvenance) verifiedLocalAniListCopy(verifiedProvenance, {
+        ...identity, score: value,
+      });
+    } });
     checkScheduledRefresh();
-    return { rating: saved, ...titleRatings({ catalogId, seriesKey, kind: validatedKind, title, year, anilistIds }) };
+    return { rating: saved, ...titleRatings({ ...identity, title, year, anilistIds }) };
   }
 
   /** Title-page imports require a verified provider→catalog crosswalk. */

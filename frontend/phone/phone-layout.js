@@ -7,7 +7,6 @@ import { startAndroidBridge } from "./android-bridge.js";
 import { createDoubleTapSeekController } from "../player/phone-seek-input.js";
 import { startPhoneShell } from "./shell-ui.js";
 import { startPhoneCatalogUI } from "./catalog-ui.js";
-import { mountCatalogFilterSheet } from "../ui/catalog-filter-sheet.js";
 
 export const PHONE_QUERY = "(max-width: 680px) and (hover: none) and (pointer: coarse)";
 // Near the top of a page the bar always shows.
@@ -500,40 +499,6 @@ export function startPhoneLayout(win = globalThis.window) {
   return owner;
 }
 
-// Anime's existing phone disclosure is still the authority for form visibility,
-// active summary, defaults and Reset. Only replace its visual expansion with a
-// modal, retaining the same form for all delegated Home handlers.
-export function startPhoneAnimeFilterSheet(win = globalThis.window) {
-  const doc = win?.document;
-  const rows = doc?.getElementById?.("home-rows");
-  if (!rows || !win?.MutationObserver) return null;
-  let current = null;
-  const scan = () => {
-    const form = rows.querySelector("#anime-browser-form");
-    const bar = rows.querySelector('.phone-catalog-disclosure[data-phone-catalog-kind="anime"]');
-    const trigger = bar?.querySelector(".phone-catalog-disclosure__toggle");
-    if (current?.form === form && current.trigger === trigger) return;
-    current?.sheet.dispose();
-    current = null;
-    if (!form || !trigger || form.dataset.phoneCatalogEnhanced !== "true") return;
-    const sheet = mountCatalogFilterSheet({
-      form, trigger, content: form, kind: "anime", title: "Anime filters",
-      managedTrigger: true,
-      onReset: () => bar.querySelector(".phone-catalog-disclosure__reset")
-        ?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true })),
-    });
-    current = { form, trigger, sheet };
-  };
-  const observer = new win.MutationObserver(scan);
-  observer.observe(rows, { subtree: true, childList: true });
-  scan();
-  return { dispose() {
-    observer.disconnect();
-    current?.sheet.dispose();
-    current = null;
-  } };
-}
-
 const activePhoneFeatures = new WeakMap();
 export const phoneLayoutFeature = Object.freeze({
   id: "phone",
@@ -558,7 +523,6 @@ export const phoneLayoutFeature = Object.freeze({
     }
     const shell = startPhoneShell(win);
     const catalog = startPhoneCatalogUI(win);
-    const animeSheet = startPhoneAnimeFilterSheet(win);
     const selects = startAndroidSelectMenus(win);
     const touch = startTouchPlayer(win);
     if (win?.LvlAndroid) startAndroidBridge(win);
@@ -568,7 +532,6 @@ export const phoneLayoutFeature = Object.freeze({
       disposed = true;
       touch?.dispose?.();
       selects?.dispose?.();
-      animeSheet?.dispose?.();
       catalog?.destroy?.();
       shell?.destroy?.();
       pull?.dispose?.();
