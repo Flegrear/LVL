@@ -45,58 +45,108 @@ PREFIX="$WORK/prefix"
 # Keep the deployable FFmpeg untouched until a candidate is explicitly
 # validated and selected for packaging.
 OUT="/out/ffmpeg/candidates/$ABI"
-mkdir -p "$CACHE" "$OUT" "$WORK"
-log() { echo "[build-ffmpeg $ARCH $(date -u +%H:%M:%S)] $*"; }
+OFFLINE="${LVL_FFMPEG_OFFLINE:-0}"
+PREFLIGHT="${LVL_FFMPEG_PREFLIGHT:-0}"
+case "$OFFLINE:$PREFLIGHT" in
+  0:0|1:0|1:1) ;;
+  *) echo "Invalid FFmpeg build mode (preflight requires offline)" >&2; exit 2 ;;
+esac
+log() { echo "[build-ffmpeg $ARCH $(date -u +%H:%M:%S)] $*" >&2; }
 
-fetch() { # url file
-  local expected
-  case "$2" in
-    "ffmpeg-$FFMPEG_VERSION.tar.xz") expected="$FFMPEG_SOURCE_SHA256" ;;
-    "libwebp-$WEBP_VERSION.tar.gz") expected="$WEBP_SOURCE_SHA256" ;;
-    *) echo "Unreviewed native source archive: $2" >&2; exit 2 ;;
-  esac
-  if [ ! -f "$CACHE/$2" ]; then
-    log "downloading $2"
-    curl -fsSL --connect-timeout 15 --max-time 120 --retry 2 -o "$CACHE/$2.part" "$1"
-    mv "$CACHE/$2.part" "$CACHE/$2"
-  fi
-  local actual
-  actual="$(sha256sum "$CACHE/$2" | awk '{ print $1 }')"
-  if [ "$actual" != "$expected" ]; then
-    echo "Source SHA-256 mismatch for fresh or cached $2" >&2; exit 1
-  fi
-  echo "$2 sha256 $actual" >> "$WORK/sources.txt"
-}
-: > "$WORK/sources.txt"
-fetch "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-$WEBP_VERSION.tar.gz" "libwebp-$WEBP_VERSION.tar.gz"
-# Debian redistributes the byte-identical upstream archive; the reviewed digest
-# above remains authoritative. Fetch it before spending hours compiling Node.
-fetch "https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_$FFMPEG_VERSION.orig.tar.xz" "ffmpeg-$FFMPEG_VERSION.tar.xz"
-
+# Refuse missing prerequisites before creating candidate or scratch directories.
 export CC="$TOOLCHAIN/bin/$TRIPLE$API-clang"
 export CXX="$TOOLCHAIN/bin/$TRIPLE$API-clang++"
+for tool in "$CC" "$CXX" "$TOOLCHAIN/bin/llvm-ar" "$TOOLCHAIN/bin/llvm-nm" \
+    "$TOOLCHAIN/bin/llvm-ranlib" "$TOOLCHAIN/bin/llvm-strip" "$TOOLCHAIN/bin/llvm-readelf"; do
+  test -x "$tool" || { echo "Missing native tool: $tool" >&2; exit 1; }
+done
+test -f "$NDK/build/cmake/android.toolchain.cmake" || { echo "Missing NDK CMake toolchain" >&2; exit 1; }
+for tool in sha256sum awk tar cmake ninja make pkg-config grep; do
+  command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
+done
+if [ "$OFFLINE" = 0 ]; then
+  for tool in curl mktemp ln; do
+    command -v "$tool" >/dev/null || { echo "Missing source download tool: $tool" >&2; exit 1; }
+  done
+fi
+
+# A retained local Docker volume may contain an interrupted build or old
+# candidate. Never mutate either. A fresh namespace is required per attempt.
+for target in "$WORK" "$OUT"; do
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    echo "Existing native build path; use a fresh build/output namespace: $target" >&2; exit 1
+  fi
+done
+
+resolve_source() { # url filename expected SHA256
+  local archive="$CACHE/$2" expected="$3" actual partial
+  # A mounted source is authoritative when present; a bad pin must not fall
+  # through to another archive or a network download.
+  if [ -e "/source-cache/$2" ] || [ -L "/source-cache/$2" ]; then
+    archive="/source-cache/$2"
+  fi
+  if [ ! -e "$archive" ] && [ ! -L "$archive" ]; then
+    if [ "$OFFLINE" = 1 ]; then
+      echo "Missing pinned offline source: $2" >&2; return 1
+    fi
+    mkdir -p "$CACHE"
+    partial="$(mktemp "$CACHE/$2.part.XXXXXX")" || return 1
+    log "downloading $2"
+    if ! curl -fsSL --connect-timeout 15 --max-time 120 --retry 2 -o "$partial" "$1"; then
+      rm -f -- "$partial"; return 1
+    fi
+    actual="$(sha256sum "$partial" | awk '{ print $1 }')" || { rm -f -- "$partial"; return 1; }
+    if [ "$actual" != "$expected" ]; then
+      echo "Downloaded source SHA-256 mismatch: $2" >&2
+      rm -f -- "$partial"; return 1
+    fi
+    # Publish only verified bytes, without replacing a concurrent cache entry.
+    if ! ln -T -- "$partial" "$archive"; then
+      rm -f -- "$partial"; return 1
+    fi
+    rm -f -- "$partial"
+  fi
+  if [ ! -f "$archive" ] || [ -L "$archive" ]; then
+    echo "Non-ordinary source archive: $archive" >&2; return 1
+  fi
+  actual="$(sha256sum "$archive" | awk '{ print $1 }')" || return 1
+  if [ "$actual" != "$expected" ]; then
+    echo "Source SHA-256 mismatch for fresh or cached $2" >&2; return 1
+  fi
+  printf '%s\n' "$archive"
+}
+WEBP_ARCHIVE="$(resolve_source "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-$WEBP_VERSION.tar.gz" "libwebp-$WEBP_VERSION.tar.gz" "$WEBP_SOURCE_SHA256")"
+FFMPEG_ARCHIVE="$(resolve_source "https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_${FFMPEG_VERSION}.orig.tar.xz" "ffmpeg-$FFMPEG_VERSION.tar.xz" "$FFMPEG_SOURCE_SHA256")"
+if [ "$PREFLIGHT" = 1 ]; then
+  log "Offline source and tool preflight passed"; exit 0
+fi
+
+# Exclusive leaf mkdir closes the check/create race and preserves prior work.
+# A failed attempt remains isolated for review; do not automatically erase it.
+mkdir -p "/out/ffmpeg/candidates"
+mkdir "$WORK"
+mkdir "$OUT"
+printf '%s sha256 %s\n' "libwebp-$WEBP_VERSION.tar.gz" "$WEBP_SOURCE_SHA256" \
+  "ffmpeg-$FFMPEG_VERSION.tar.xz" "$FFMPEG_SOURCE_SHA256" > "$WORK/sources.txt"
+
 PAGE_FLAGS="-Wl,-z,max-page-size=16384"
 
 # libwebp (BSD licence), static, for the poster encoder.
-if [ ! -f "$PREFIX/lib/libwebp.a" ]; then
-  log "building libwebp $WEBP_VERSION"
-  rm -rf "$WORK/libwebp-$WEBP_VERSION" "$WORK/webp-build"
-  tar -xzf "$CACHE/libwebp-$WEBP_VERSION.tar.gz" -C "$WORK"
-  cmake -S "$WORK/libwebp-$WEBP_VERSION" -B "$WORK/webp-build" -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-    -DANDROID_ABI="$ABI" -DANDROID_PLATFORM="android-$API" \
-    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-    -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF \
-    -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_WEBPMUX=OFF \
-    -DWEBP_BUILD_EXTRAS=OFF -DWEBP_BUILD_LIBWEBPMUX=OFF
-  cmake --build "$WORK/webp-build" -j "$JOBS"
-  cmake --install "$WORK/webp-build"
-fi
+log "building libwebp $WEBP_VERSION"
+tar -xzf "$WEBP_ARCHIVE" -C "$WORK"
+cmake -S "$WORK/libwebp-$WEBP_VERSION" -B "$WORK/webp-build" -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI="$ABI" -DANDROID_PLATFORM="android-$API" \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+  -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF \
+  -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_WEBPMUX=OFF \
+  -DWEBP_BUILD_EXTRAS=OFF -DWEBP_BUILD_LIBWEBPMUX=OFF
+cmake --build "$WORK/webp-build" -j "$JOBS"
+cmake --install "$WORK/webp-build"
 
 SRC="$WORK/ffmpeg-$FFMPEG_VERSION"
-rm -rf "$SRC"
-tar -xJf "$CACHE/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$WORK"
+tar -xJf "$FFMPEG_ARCHIVE" -C "$WORK"
 cd "$SRC"
 
 # Component names are configure's, not the codec or format names: the MP4 subtitle codec
@@ -110,7 +160,7 @@ DECODERS="h264,hevc,vp9,mpeg4,mpeg2video,mjpeg,png,webp,rawvideo,aac,aac_latm,ac
 # with it.
 ENCODERS="aac,pcm_s16le,libwebp,ass,ssa,srt,subrip,webvtt,movtext,h264_mediacodec"
 PARSERS="h264,hevc,aac,aac_latm,ac3,dca,mlp,mpegaudio,opus,vorbis,flac,vp9,av1,mjpeg,png,webp"
-BSFS="aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe,null"
+BSFS="aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe,null,h264_metadata"
 FILTERS="aresample,aformat,anull,highpass,lowpass,pan,volume,scale,format,null,copy,setpts,asetpts"
 
 log "configuring FFmpeg $FFMPEG_VERSION for $FF_ARCH, API $API"
@@ -136,7 +186,7 @@ missing=""
 check_enabled() { # kind list
   local kind="$1" name
   for name in ${2//,/ }; do
-    grep -q "^#define CONFIG_$(echo "$name" | tr '[:lower:]' '[:upper:]')_${kind} 1" config_components.h || missing="$missing ${name}_$(echo "$kind" | tr '[:upper:]' '[:lower:]')"
+    grep -Fxq "#define CONFIG_$(echo "$name" | tr '[:lower:]' '[:upper:]')_${kind} 1" config_components.h || missing="$missing ${name}_$(echo "$kind" | tr '[:upper:]' '[:lower:]')"
   done
 }
 check_enabled DEMUXER "$DEMUXERS"; check_enabled MUXER "$MUXERS"; check_enabled DECODER "$DECODERS"
