@@ -9,11 +9,21 @@ export const ANDROID_H264_ENCODERS = Object.freeze(["h264_mediacodec"]);
 // minimal Android FFmpeg. The same frame reaches the device encoder that
 // would be used for playback; an encoder listing alone is insufficient.
 // Several Android MediaCodec implementations reject 64x64 despite supporting
-// ordinary video resolutions. Probe a small but widely supported 128x128
-// frame using the actual playback MP4 muxer.
+// ordinary video resolutions, and MediaTek's (Redmi Note 10 5G) rejects
+// 128x128 too ("Encoder configure failed, -10000"). Android probes 320x180:
+// 16:9 like the videos, and, like 1080p, a height that is not a multiple of
+// 16, so FFmpeg must pad it and crop with h264_metadata exactly as playback
+// does. A build without that filter fails here ("Bitstream filter not
+// found") instead of claiming a conversion that would fail at 1080p.
 const PROBE_WIDTH = 128;
 const PROBE_FRAME = Buffer.alloc(PROBE_WIDTH * PROBE_WIDTH * 3 / 2, 128);
 PROBE_FRAME.fill(16, 0, PROBE_WIDTH * PROBE_WIDTH);
+const ANDROID_PROBE_SIZE = Object.freeze({ width: 320, height: 180 });
+const ANDROID_PROBE_FRAME = Buffer.alloc(ANDROID_PROBE_SIZE.width * ANDROID_PROBE_SIZE.height * 3 / 2, 128);
+ANDROID_PROBE_FRAME.fill(16, 0, ANDROID_PROBE_SIZE.width * ANDROID_PROBE_SIZE.height);
+export function encoderProbeSize(encoder) {
+  return encoder === "h264_mediacodec" ? ANDROID_PROBE_SIZE : { width: PROBE_WIDTH, height: PROBE_WIDTH };
+}
 
 // The Windows hardware encoders default to a 250-frame GOP (10.4 s at 24 fps).
 // With frag_keyframe, the first fMP4 fragment at startup and after every
@@ -36,19 +46,22 @@ export function hardwareVideoEncodingArgs(encoder, height = 1080, frameRate = nu
       ...(WINDOWS_H264_ENCODERS.includes(encoder) ? ["-g", String(conversionGopFrames(frameRate))] : []),
       // The standalone FFmpeg process is not attached to Android's Java VM.
       // Force the NDK MediaCodec interface instead of assuming JNI is usable.
-      ...(encoder === "h264_mediacodec" ? ["-ndk_codec", "1"] : [])];
+      // MediaCodec emits SPS/PPS as a separate first packet with no picture;
+      // move them into the MP4 header (avcC) and drop that packet.
+      ...(encoder === "h264_mediacodec" ? ["-ndk_codec", "1", "-bsf:v", "extract_extradata=remove=1"] : [])];
 }
 
 function verifyEncoder(binary, encoder, timeoutMs, spawnFn = spawn) {
   return new Promise((resolve) => {
     const android = encoder === "h264_mediacodec";
+    const size = encoderProbeSize(encoder);
     const args = [
       "-hide_banner", "-loglevel", "error",
       // Some Android encoders accept frames into the null muxer but emit no
       // video into MP4. Probe playback's container and reject empty output.
       ...(android ? ["-abort_on", "empty_output"] : []),
       "-nostdin", "-f", "rawvideo", "-pix_fmt", "yuv420p",
-      "-s:v", `${PROBE_WIDTH}x${PROBE_WIDTH}`, "-r", android ? "4" : "1", "-i", "pipe:0",
+      "-s:v", `${size.width}x${size.height}`, "-r", android ? "4" : "1", "-i", "pipe:0",
       "-frames:v", android ? "8" : "1", "-pix_fmt", "yuv420p",
       ...hardwareVideoEncodingArgs(encoder),
       ...(android ? ["-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"] : ["-f", "null", "-"]),
@@ -102,7 +115,7 @@ function verifyEncoder(binary, encoder, timeoutMs, spawnFn = spawn) {
     job.once("close", (code) => done(!failed && !timedOut && code === 0
       && stdoutEnded && stderrEnded));
     job.stdin?.on("error", () => {}); // FFmpeg may close stdin before reading it.
-    try { job.stdin?.end(android ? Buffer.concat(Array(8).fill(PROBE_FRAME)) : PROBE_FRAME); }
+    try { job.stdin?.end(android ? Buffer.concat(Array(8).fill(ANDROID_PROBE_FRAME)) : PROBE_FRAME); }
     catch {
       failed = true;
       terminate();
