@@ -4,6 +4,7 @@ import { FALLBACK_TRACKERS } from "../../server.js";
 import { fetchUpstreamJson, json, methodNotAllowed, pruneTimedCache } from "../app/http-helpers.js";
 import { validateCatalogType, validateImdbId } from "./catalog-api.js";
 import { catalogProviderAdmission } from "./cold-provider-admission.js";
+import { statesOnlyOtherVideoCodec } from "./source-codec-filter.js";
 
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -122,6 +123,7 @@ function normalizeProviderStream(stream, provider) {
   const title = String(stream?.title || stream?.name || "Torrent source").trim().slice(0, 1400);
   const label = String(stream?.name || provider.name).trim().slice(0, 160);
   const combined = `${label}\n${title}\n${stream?.behaviorHints?.filename || ""}`;
+  if (statesOnlyOtherVideoCodec(combined)) return null;
   const result = {
     infoHash,
     magnet: streamMagnet(infoHash, stream),
