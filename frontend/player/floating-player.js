@@ -647,7 +647,10 @@ export function updateFloatingPlayback(destination) {
     showSiteFloating(false);
     return;
   }
-  if (floatingPrefs.scope === "desktop") {
+  // Android's WebView has no pop-up window or picture-in-picture API (its float
+  // button opens Android's own picture-in-picture instead), so a desktop attempt
+  // there can only fail with an error toast. Show the player inside LVL directly.
+  if (floatingPrefs.scope === "desktop" && !globalThis.LvlAndroid) {
     showSiteFloating(false);
     if (!floatingDesktopWindow && !floatingDesktopPending && !(typeof popupPlayer !== "undefined" && popupPlayer.open) && document.pictureInPictureElement !== video) void openDesktopFloating();
   } else {
