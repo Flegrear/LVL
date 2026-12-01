@@ -498,8 +498,9 @@ export function canUseExperimentalOriginalHevcMse({
   if (!['hevc', 'h265'].includes(String(v.codec || '').toLowerCase()) ||
     v.hdrKind || v.dolbyVision || media.compatibility?.video?.hdr ||
     media.compatibility?.video?.hdrKind) return false;
-  if (v.colorTransfer && !/^(?:bt709|iec61966-2-1)$/i.test(v.colorTransfer) ||
-    v.colorPrimaries && !/^(?:bt709|smpte170m|bt470bg)$/i.test(v.colorPrimaries) ||
+  const known = value => Boolean(value) && !/^(?:unknown|unspecified|n\/a|reserved)$/i.test(String(value).trim());
+  if (known(v.colorTransfer) && !/^(?:bt709|iec61966-2-1)$/i.test(v.colorTransfer) ||
+    known(v.colorPrimaries) && !/^(?:bt709|smpte170m|bt470bg)$/i.test(v.colorPrimaries) ||
     /^bt2020/i.test(String(v.colorSpace || ''))) return false;
   const pixels = String(v.pixelFormat || '').toLowerCase();
   const depth = Number(v.bitDepth || v.bitsPerRawSample) ||
@@ -507,7 +508,9 @@ export function canUseExperimentalOriginalHevcMse({
   if (![8, 10].includes(depth) ||
     depth === 8 && !/^(?:yuvj?420p|nv12)$/.test(pixels) ||
     depth === 10 && !/^(?:yuv420p10le|yuv420p10be|p010le)$/.test(pixels) ||
-    depth === 10 && !v.colorTransfer ||
+    // 10-bit without any colour description is SDR, as decoders and players
+    // treat it. HDR has to declare itself: PQ/HLG transfer, BT.2020 primaries
+    // or matrix (and the ambiguous Main10 BT.2020 case) are refused above.
     v.profile && !/^Main(?: ?10)?$/i.test(String(v.profile).trim()) ||
     String(v.profile || '').toLowerCase() === 'main' && depth !== 8 ||
     /^main ?10$/i.test(String(v.profile || '')) && depth !== 10)
