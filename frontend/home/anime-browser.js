@@ -1,5 +1,6 @@
 // Home's anime browser.
 import { artworkFallback, escapeHtml, refreshImages } from "../ui/ui.js";
+import { savedWhen } from "../catalog/home-feed.js";
 import {
   animeCatalogCombinedSearchNames, animeCatalogRootSearchNames, animeCatalogSearchNames,
   animeCatalogSubtitleSearchNames, resolveUniqueAnimeSearchBatch,
@@ -7,14 +8,14 @@ import {
 } from "../catalog/anime-catalog-match.js";
 import { animeBrowser, homeBrowseCategory } from "../../app.js";
 import { $ } from "../app/dom.js";
-import { fetchJson } from "../app/http.js";
+import { fetchJson, postJson } from "../app/http.js";
 import { viewActive } from "../app/navigation.js";
 import { buildLibrarySeries } from "../library/library-data.js";
 import { openTitlePage } from "../title/title-page.js";
 import { homeTitleIndex } from "./home-page.js";
 
 const animeBrowserTitleCache = new Map();
-let openingMediaId = null;
+let openingMediaKey = null;
 export let animeBrowserPrefetchTimer = null;
 
 function animeBrowserExactCatalogMatch(media, candidates = []) {
@@ -23,8 +24,9 @@ function animeBrowserExactCatalogMatch(media, candidates = []) {
 
 // AniList IDs are not IMDb IDs. Resolve only exact English/romaji aliases, reusing
 // a known local catalog ID first and sharing pending lookups across hover and click.
+// A Kitsu or MyAnimeList card has its own key; its `id` is an AniList ID or null.
 export function resolveAnimeBrowserCatalog(media) {
-  const key = Number(media.id);
+  const key = media.key ? String(media.key) : Number(media.id);
   const cached = animeBrowserTitleCache.get(key);
   if (cached && cached.until > Date.now()) return cached.promise;
   const linkedLibrary = buildLibrarySeries();
@@ -75,27 +77,64 @@ export function resolveAnimeBrowserCatalog(media) {
   if (animeBrowserTitleCache.size > 150) animeBrowserTitleCache.delete(animeBrowserTitleCache.keys().next().value);
   return promise;
 }
-const animeBrowserSelect = (label, name, values) => `<label>${label}<select name="${name}">${values.map(([value, title]) =>
+const animeBrowserSelect = (label, name, values, hidden = false) => `<label${hidden ? " hidden" : ""}>${label}<select name="${name}">${values.map(([value, title]) =>
   `<option value="${escapeHtml(value)}"${String(animeBrowser.filters[name]) === String(value) ? " selected" : ""}>${escapeHtml(title)}</option>`).join("")}</select></label>`;
+// AniList cards keep their AniList ID as the key; Kitsu and MyAnimeList cards send one.
+const animeBrowserItemKey = (item) => String(item?.key || item?.id);
 export function animeBrowserMarkup() {
-  const year = new Date().getFullYear();
-  const years = [["all", "All years"], ...Array.from({ length: year - 1940 + 2 }, (_, index) => [String(year + 1 - index), String(year + 1 - index)])];
-  const seasons = [["", "All seasons"], ...["WINTER", "SPRING", "SUMMER", "FALL"].map((season) => [season, season[0] + season.slice(1).toLowerCase()])];
   return `<section class="anime-browser" id="anime-browser" aria-label="Anime discovery">
-    <form id="anime-browser-form" class="anime-browser-filters" role="search">
-      <label>Search <input name="search" type="search" placeholder="Anime title" maxlength="90" value="${escapeHtml(animeBrowser.filters.search)}" /></label>
-      ${animeBrowserSelect("Year", "year", years)}
-      ${animeBrowserSelect("Season", "season", seasons)}
-      ${animeBrowserSelect("Rank by", "sort", [["POPULARITY_DESC", "Most popular"], ["SCORE_DESC", "Highest rated"], ["TRENDING_DESC", "Trending"], ["START_DATE_DESC", "Newest"]])}
-      ${animeBrowserSelect("Format", "format", [["", "All formats"], ...["TV", "TV_SHORT", "MOVIE", "OVA", "ONA", "SPECIAL"].map((value) => [value, value.replace("_", " ")])])}
-      ${animeBrowserSelect("Status", "status", [["", "Any status"], ["RELEASING", "Airing"], ["FINISHED", "Finished"], ["NOT_YET_RELEASED", "Upcoming"], ["HIATUS", "Hiatus"]])}
-      ${animeBrowserSelect("Genre", "genre", [["", "Any genre"], ...["Action", "Adventure", "Comedy", "Drama", "Fantasy", "Horror", "Mahou Shoujo", "Mecha", "Music", "Mystery", "Psychological", "Romance", "Sci-Fi", "Slice of Life", "Sports", "Supernatural", "Thriller"].map((genre) => [genre, genre])])}
-      <button type="submit" class="ui-btn ui-btn--primary ui-btn--sm">Apply filters</button>
-    </form>
+    ${animeBrowserFormMarkup()}
     <p id="anime-browser-status" class="anime-browser-status" role="status" aria-live="polite"></p>
     <div id="anime-browser-results" class="anime-browser-grid"></div>
     <div class="anime-browser-footer"><button id="anime-browser-more" type="button" class="ui-btn ui-btn--secondary" hidden>Load more</button></div>
   </section>`;
+}
+// What each source can filter by. A hidden filter keeps its value (it is sent and
+// ignored), so it is back when the user returns to a source that has it.
+const ANIME_BROWSER_SOURCES = {
+  anilist: { name: "AniList", hide: [], drop: {} },
+  kitsu: { name: "Kitsu", hide: ["season"], drop: { sort: ["TRENDING_DESC"], format: ["TV_SHORT"], status: ["HIATUS"] } },
+  mal: { name: "MyAnimeList", hide: [], drop: { sort: ["TRENDING_DESC"], format: ["TV_SHORT"], status: ["HIATUS"] } },
+};
+function animeBrowserSourceInfo() {
+  return ANIME_BROWSER_SOURCES[animeBrowser.filters.source] || ANIME_BROWSER_SOURCES.anilist;
+}
+function animeBrowserFormMarkup() {
+  return `<form id="anime-browser-form" class="anime-browser-filters" role="search">${animeBrowserFormFields()}</form>`;
+}
+function animeBrowserFormFields() {
+  const year = new Date().getFullYear();
+  const source = animeBrowserSourceInfo();
+  const only = (name, values) => values.filter(([value]) => !source.drop[name]?.includes(value));
+  const years = [["all", "All years"], ...Array.from({ length: year - 1940 + 2 }, (_, index) => [String(year + 1 - index), String(year + 1 - index)])];
+  const seasons = [["", "All seasons"], ...["WINTER", "SPRING", "SUMMER", "FALL"].map((season) => [season, season[0] + season.slice(1).toLowerCase()])];
+  return `
+      <label>Search <input name="search" type="search" enterkeyhint="search" placeholder="Anime title" maxlength="90" value="${escapeHtml(animeBrowser.filters.search)}" /></label>
+      ${animeBrowserSelect("Year", "year", years)}
+      ${animeBrowserSelect("Season", "season", seasons, source.hide.includes("season"))}
+      ${animeBrowserSelect("Rank by", "sort", only("sort", [["POPULARITY_DESC", "Most popular"], ["SCORE_DESC", "Highest rated"], ["TRENDING_DESC", "Trending"], ["START_DATE_DESC", "Newest"]]))}
+      ${animeBrowserSelect("Format", "format", only("format", [["", "All formats"], ...["TV", "TV_SHORT", "MOVIE", "OVA", "ONA", "SPECIAL"].map((value) => [value, value.replace("_", " ")])]))}
+      ${animeBrowserSelect("Status", "status", only("status", [["", "Any status"], ["RELEASING", "Airing"], ["FINISHED", "Finished"], ["NOT_YET_RELEASED", "Upcoming"], ["HIATUS", "Hiatus"]]))}
+      ${animeBrowserSelect("Genre", "genre", [["", "Any genre"], ...["Action", "Adventure", "Comedy", "Drama", "Fantasy", "Horror", "Mahou Shoujo", "Mecha", "Music", "Mystery", "Psychological", "Romance", "Sci-Fi", "Slice of Life", "Sports", "Supernatural", "Thriller"].map((genre) => [genre, genre])])}
+      ${animeBrowserSelect("Source", "source", Object.entries(ANIME_BROWSER_SOURCES).map(([id, { name }]) => [id, name]))}
+    `;
+}
+// MyAnimeList answers only apps that send a client ID, which the user gets for free.
+function animeBrowserMalSetupMarkup() {
+  return `<div class="anime-browser-setup">
+    <p class="anime-browser-setup__title">MyAnimeList needs a client ID</p>
+    <p>MyAnimeList only answers apps that send a client ID. Getting one is free:</p>
+    <ol>
+      <li>Sign in at <a href="https://myanimelist.net/apiconfig" target="_blank" rel="noopener noreferrer">myanimelist.net/apiconfig</a> and select Create ID.</li>
+      <li>Any app name and description work. For the two web addresses, http://localhost is fine.</li>
+      <li>Copy the Client ID (not the Client Secret) and paste it here.</li>
+    </ol>
+    <form id="anime-browser-mal" class="anime-browser-setup__form">
+      <input name="clientId" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="Client ID" aria-label="MyAnimeList client ID" />
+      <button class="ui-btn ui-btn--primary ui-btn--sm" type="submit">Save</button>
+    </form>
+    <p class="anime-browser-setup__note">The ID stays on this computer.</p>
+  </div>`;
 }
 export function renderAnimeBrowserResults() {
   if (!viewActive("home") || homeBrowseCategory !== "anime") return;
@@ -103,13 +142,21 @@ export function renderAnimeBrowserResults() {
   const status = $("#anime-browser-status");
   const more = $("#anime-browser-more");
   if (!grid || !status || !more) return;
-  status.textContent = animeBrowser.error || (animeBrowser.loading ? "Loading anime from AniList…" : animeBrowser.loaded ? `${animeBrowser.items.length} anime` : "");
+  status.textContent = animeBrowser.error || (animeBrowser.loading ? `Loading anime from ${animeBrowserSourceInfo().name}…` : animeBrowser.notice || "");
   status.classList.toggle("is-error", Boolean(animeBrowser.error));
-  grid.innerHTML = animeBrowser.items.map((item) => `<button class="anime-browser-card${openingMediaId === item.id ? " is-resolving" : ""}" type="button" data-anime-id="${item.id}"${openingMediaId === item.id ? ' aria-busy="true"' : ""}>
+  const cards = animeBrowser.items.map((item) => {
+    const key = animeBrowserItemKey(item);
+    return `<button class="anime-browser-card${openingMediaKey === key ? " is-resolving" : ""}" type="button" data-anime-id="${escapeHtml(key)}"${openingMediaKey === key ? ' aria-busy="true"' : ""}>
     <span class="anime-browser-art"><img src="${escapeHtml(item.cover || artworkFallback(item.title))}" alt="" loading="lazy" decoding="async" data-fallback="poster" data-fallback-title="${escapeHtml(item.title)}"${item.coverFallback && item.coverFallback !== item.cover ? ` data-fallback-src="${escapeHtml(item.coverFallback)}"` : ""} /></span>
     <strong>${escapeHtml(item.title)}</strong>
-    <span>${escapeHtml([item.year, item.season && item.season[0] + item.season.slice(1).toLowerCase(), item.format, Number(item.score) > 0 && Number(item.score) <= 100 ? `${(Number(item.score) / 10).toFixed(1)}/10` : ""].filter(Boolean).join(" - "))}</span>
-  </button>`).join("") || (animeBrowser.loaded && !animeBrowser.loading ? '<p class="anime-browser-empty">No anime matched these filters.</p>' : "");
+    <span class="ui-visually-hidden">${escapeHtml([item.year, item.season && item.season[0] + item.season.slice(1).toLowerCase(), item.format, Number(item.score) > 0 && Number(item.score) <= 100 ? `${(Number(item.score) / 10).toFixed(1)}/10` : ""].filter(Boolean).join(" - "))}</span>
+  </button>`;
+  }).join("");
+  const setup = animeBrowser.setup === "mal-client-id" && !animeBrowser.loading;
+  // Keep a half-typed client ID when the grid repaints for the same setup.
+  if (!(setup && grid.querySelector("#anime-browser-mal")))
+    grid.innerHTML = setup ? animeBrowserMalSetupMarkup()
+      : cards || (animeBrowser.loaded && !animeBrowser.loading ? '<p class="anime-browser-empty">No anime matched these filters.</p>' : "");
   more.hidden = !animeBrowser.hasNextPage || Boolean(animeBrowser.error);
   more.disabled = animeBrowser.loading;
   more.textContent = animeBrowser.loading ? "Loading…" : "Load more";
@@ -118,23 +165,34 @@ export function renderAnimeBrowserResults() {
 export async function loadAnimeBrowser({ append = false } = {}) {
   const token = ++animeBrowser.requestId;
   ++animeBrowser.openRequestId;
-  openingMediaId = null;
+  openingMediaKey = null;
   const page = append ? animeBrowser.page + 1 : 1;
+  const sourceName = animeBrowserSourceInfo().name;
   animeBrowser.loading = true;
   animeBrowser.error = "";
+  animeBrowser.notice = "";
+  animeBrowser.setup = "";
   if (!append) { animeBrowser.items = []; animeBrowser.page = 0; animeBrowser.loaded = false; animeBrowser.hasNextPage = false; }
   renderAnimeBrowserResults();
   try {
     const params = new URLSearchParams({ ...animeBrowser.filters, page: String(page) });
     const data = await fetchJson(`/api/anime/discover?${params}`);
     if (token !== animeBrowser.requestId) return;
-    animeBrowser.items = append ? [...animeBrowser.items, ...(data.items || []).filter((item) => !animeBrowser.items.some((existing) => existing.id === item.id))] : data.items || [];
+    const shown = new Set(append ? animeBrowser.items.map(animeBrowserItemKey) : []);
+    const items = (data.items || []).filter((item) => !shown.has(animeBrowserItemKey(item)));
+    animeBrowser.items = append ? [...animeBrowser.items, ...items] : items;
     animeBrowser.page = page;
     animeBrowser.hasNextPage = Boolean(data.hasNextPage);
     animeBrowser.loaded = true;
+    // MyAnimeList without a client ID: the grid asks for one.
+    animeBrowser.setup = data.setup || "";
+    // The source didn't answer and this is the last saved answer for these filters.
+    animeBrowser.notice = data.stale ? `Showing results saved ${savedWhen(data.savedAt)}. ${sourceName} isn't answering right now.` : "";
   } catch (error) {
     if (token !== animeBrowser.requestId) return;
-    animeBrowser.error = error.message || "Could not load AniList anime";
+    // MyAnimeList refused the saved client ID: ask for another one.
+    if (error.code === "mal-client-id") animeBrowser.setup = "mal-client-id";
+    animeBrowser.error = error.message || `Could not load ${sourceName} anime`;
   } finally {
     if (token === animeBrowser.requestId) {
       animeBrowser.loading = false;
@@ -142,14 +200,53 @@ export async function loadAnimeBrowser({ append = false } = {}) {
     }
   }
 }
+// Reads the filters from the form. A new source first gets its own filters, and
+// a value it can't use becomes that filter's first choice ("Most popular").
+export function applyAnimeBrowserForm(form) {
+  const read = (target) => {
+    const values = new FormData(target);
+    for (const key of Object.keys(animeBrowser.filters)) animeBrowser.filters[key] = String(values.get(key) || "");
+  };
+  const before = animeBrowser.filters.source;
+  read(form);
+  if (animeBrowser.filters.source === before || !form.isConnected) return;
+  // The same form element stays (the phone layout is bound to it); its fields change.
+  const focused = form.contains(document.activeElement) ? document.activeElement.name : "";
+  form.innerHTML = animeBrowserFormFields();
+  read(form);
+  if (focused) form.elements.namedItem(focused)?.focus?.();
+}
+// Saves the client ID typed in the grid's MyAnimeList setup, then loads the grid.
+export async function saveAnimeBrowserMalClientId(form) {
+  const clientId = String(new FormData(form).get("clientId") || "").trim();
+  const status = $("#anime-browser-status");
+  const button = form.querySelector('button[type="submit"]');
+  const say = (text, error = false) => {
+    if (!status) return;
+    status.textContent = text;
+    status.classList.toggle("is-error", error);
+  };
+  if (!clientId) return say("Paste the client ID first.", true);
+  if (button) button.disabled = true;
+  say("Checking the client ID with MyAnimeList…");
+  try {
+    await postJson("/api/anime/mal-client-id", { clientId });
+    void loadAnimeBrowser();
+  } catch (error) {
+    say(error.message || "Could not save the client ID", true);
+  } finally {
+    if (button?.isConnected) button.disabled = false;
+  }
+}
 export async function openAnimeBrowserTitle(id) {
-  const media = animeBrowser.items.find((item) => item.id === Number(id));
+  const key = String(id);
+  const media = animeBrowser.items.find((item) => animeBrowserItemKey(item) === key);
   if (!media) return;
   const token = ++animeBrowser.openRequestId;
-  openingMediaId = media.id;
+  openingMediaKey = key;
   const status = $("#anime-browser-status");
   const card = [...($("#anime-browser-results")?.querySelectorAll("[data-anime-id]") || [])]
-    .find((item) => Number(item.dataset.animeId) === media.id);
+    .find((item) => item.dataset.animeId === key);
   card?.classList.add("is-resolving");
   card?.setAttribute("aria-busy", "true");
   if (status) {
@@ -169,11 +266,11 @@ export async function openAnimeBrowserTitle(id) {
     card?.classList.remove("is-resolving");
     card?.removeAttribute("aria-busy");
     if (token === animeBrowser.openRequestId) {
-      openingMediaId = null;
+      openingMediaKey = null;
       // A rerender can replace the original card during the lookup. Retire the
       // current card without erasing an error message set by the catch above.
       const latest = [...($("#anime-browser-results")?.querySelectorAll("[data-anime-id]") || [])]
-        .find((item) => Number(item.dataset.animeId) === media.id);
+        .find((item) => item.dataset.animeId === key);
       latest?.classList.remove("is-resolving");
       latest?.removeAttribute("aria-busy");
     }
@@ -187,7 +284,7 @@ function queueAnimeBrowserPrefetch(event) {
   window.clearTimeout(animeBrowserPrefetchTimer);
   animeBrowserPrefetchTimer = window.setTimeout(() => {
     animeBrowserPrefetchTimer = null;
-    const media = animeBrowser.items.find((item) => item.id === Number(card.dataset.animeId));
+    const media = animeBrowser.items.find((item) => animeBrowserItemKey(item) === card.dataset.animeId);
     if (media && card.isConnected) void resolveAnimeBrowserCatalog(media).catch(() => {});
   }, 220);
 }

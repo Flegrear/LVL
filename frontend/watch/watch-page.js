@@ -204,7 +204,6 @@ function renderWatchInfo(series, entry) {
       ${Object.entries(ANILIST_STATUS_LABELS).map(([value, label]) =>
         `<option value="${value}"${localStatus === value ? " selected" : ""}>${escapeHtml(label)}</option>`).join("")}
     </select>
-    <small>Saved in LVL. AniList status above changes only after a verified AniList sync.</small>
   </div>` : "";
   const subject = { id: catalogId, type: series.type === "movie" ? "movie" : "series", genres };
   const picks = watchSidebarPicks(state.homeCatalog, subject, { excluded: [subject.id], relatedLimit: 5, recommendedLimit: 6 });

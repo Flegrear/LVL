@@ -20,11 +20,14 @@ import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Cache
+import okhttp3.Dns
 import okhttp3.OkHttpClient
+import lvl.runner.PublicSourceNetwork
 import java.io.File
 import java.net.CookieHandler
 import java.net.CookieManager
 import java.net.CookiePolicy
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 class NetworkHelper(
@@ -52,6 +55,9 @@ class NetworkHelper(
     val client by lazy {
         OkHttpClient
             .Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(Dns { hostname -> PublicSourceNetwork.lookup(hostname) })
+            .socketFactory(PublicSourceNetwork.socketFactory())
             .cookieJar(PersistentCookieJar(cookieStore))
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)

@@ -1,0 +1,138 @@
+/* Desktop Updates timeline; isolated from the older Home Comics shelf. */
+#view-comics.desktop-comics-route .desktop-comics-timeline-tools { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; }
+#view-comics.desktop-comics-route .desktop-comics-timeline-tools h2 { margin:0; font-size:1.15rem; }
+#view-comics.desktop-comics-route .desktop-comics-timeline {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  width: 100%;
+  gap: 0;
+  margin: 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-list {
+  display: block;
+  min-width: 0;
+  width: 100%;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-day {
+  box-sizing: border-box;
+  margin: 9px 0 4px;
+  padding: 4px 0 3px;
+  color: #a8a8ad;
+  font: 650 11px/1.2 var(--font-sans, system-ui, sans-serif);
+  border-bottom: 1px solid #242428;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-day:first-child {
+  margin-top: 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 51px;
+  min-height: 51px;
+  gap: 9px;
+  margin: 0;
+  padding: 1px 2px 2px 0;
+  border: 0;
+  border-bottom: 1px solid #252529;
+  border-radius: 0;
+  background: transparent;
+  color: #efeff0;
+  font-family: var(--font-sans, system-ui, sans-serif);
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-row:active {
+  background: #202025;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-row:focus-visible {
+  outline: 2px solid #dedede;
+  outline-offset: -2px;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-cover {
+  display: grid;
+  place-items: center;
+  flex: 0 0 36px;
+  overflow: hidden;
+  width: 36px;
+  height: 48px;
+  border-radius: 3px;
+  background: #1d1d21;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-cover img {
+  display: block;
+  width: 36px;
+  height: 48px;
+  object-fit: contain;
+  object-position: center;
+  background: #131316;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-copy {
+  display: grid;
+  align-content: center;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 3px;
+  max-height: 48px;
+  overflow: hidden;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-title {
+  display: block;
+  overflow: hidden;
+  max-width: 100%;
+  color: #f5f5f6;
+  font-size: 12px;
+  font-weight: 620;
+  line-height: 15px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-chapter {
+  display: block;
+  overflow: hidden;
+  max-width: 100%;
+  color: #9e9fa7;
+  font-size: 11px;
+  font-weight: 470;
+  line-height: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-status {
+  margin: 4px 0 8px;
+  color: #9c9da2;
+  font: 500 11px/1.4 var(--font-sans, system-ui, sans-serif);
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-status[hidden],
+#view-comics.desktop-comics-route .desktop-comics-timeline-retry[hidden],
+#view-comics.desktop-comics-route .desktop-comics-timeline-more[hidden] {
+  display: none !important;
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-status.is-error { color: #e2ada9; }
+#view-comics.desktop-comics-route :is(.desktop-comics-timeline-retry, .desktop-comics-timeline-more) {
+  width: fit-content;
+  max-width: 100%;
+  height: 36px;
+  margin: 10px 0;
+  padding: 6px 12px;
+  color: #ececee;
+  background: #202024;
+  border: 1px solid #393940;
+  border-radius: 6px;
+  font: 600 12px/1.1 var(--font-sans, system-ui, sans-serif);
+}
+#view-comics.desktop-comics-route .desktop-comics-timeline-sentinel {
+  display: block;
+  width: 100%;
+  height: 1px;
+}
+@media (max-width: 350px) {
+  #view-comics.desktop-comics-route .desktop-comics-timeline-row { gap: 7px; }
+  #view-comics.desktop-comics-route .desktop-comics-timeline-title { font-size: 11px; }
+  #view-comics.desktop-comics-route .desktop-comics-timeline-chapter { font-size: 10px; }
+}

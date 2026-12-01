@@ -27,7 +27,7 @@ const FILES = [
   ["NOTICE.txt", "WEBVIEW2-NOTICE.txt"],
 ];
 
-async function sdkPackage(cache) {
+export async function sdkPackage(cache) {
   const file = path.join(cache, `microsoft.web.webview2.${WEBVIEW2_SDK.version}.nupkg`);
   const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
   if (fs.existsSync(file) && hash(fs.readFileSync(file)) === WEBVIEW2_SDK.sha256) return file;

@@ -43,7 +43,7 @@ export function siteClient(source, remote) {
     // the authenticated repository generation captured from the source owner.
     // The transport revalidates this context against current SQLite state.
     const response = await remote.request(url, { lang: source.lang, referer: `${base}/`, ...extra, ...options,
-      migration: source.migration || null });
+      migration: source.migration || null, verificationSource: source });
     noteMove(url, response);
     if (isBotCheck(response)) {
       const message = extra.browser === "never"
@@ -64,7 +64,8 @@ export function siteClient(source, remote) {
     try { return response.json(); } catch { throw fail(`${source.name} sent an unexpected answer`); }
   };
   const xhr = { "X-Requested-With": "XMLHttpRequest" };
-  return { base, abs, send, ok, doc, json, xhr };
+  return { base, abs, send, ok, doc, json, xhr,
+    sessionKey: () => JSON.stringify([source.id, source.version, base, remote.sessionKey?.(source) || ""]) };
 }
 
 // The image an <img> really shows (lazy-loading attributes first).

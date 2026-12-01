@@ -253,8 +253,10 @@ export function cardLibraryActionMarkup(title, inLibrary) {
  * options.bodyAction: optional independent action for the title/metadata below the poster;
  *   the poster retains primaryAction. Both are sibling buttons, never nested.
  * options.actionsMarkup: trusted markup for the top-right action slot instead of the Library button.
+ * options.nameOnly: show only the title below the artwork. The year, type, rating and synopsis
+ *   stay in the accessible name.
  */
-export function cardMarkup(item = {}, { variant = "poster", inLibrary = false, actions = true, primaryAction = "details", bodyAction = "", eager = false, rank = 0, actionsMarkup = "" } = {}) {
+export function cardMarkup(item = {}, { variant = "poster", inLibrary = false, actions = true, primaryAction = "details", bodyAction = "", eager = false, rank = 0, actionsMarkup = "", nameOnly = false } = {}) {
   const kind = CARD_VARIANTS.has(variant) ? variant : "poster";
   const wide = kind === "wide";
   const title = String(item.title || "Untitled");
@@ -287,10 +289,10 @@ export function cardMarkup(item = {}, { variant = "poster", inLibrary = false, a
   const progressHtml = Number.isFinite(progress) && progress > 0
     ? `<span class="ui-card__progress" aria-hidden="true"><span style="width:${Math.round(Math.min(1, progress) * 100)}%"></span></span>`
     : "";
-  const meta = metaMarkup(item.meta, { rating: item.rating });
+  const meta = nameOnly ? "" : metaMarkup(item.meta, { rating: item.rating });
   const bodyContents = `<span class="ui-card__title">${escapeHtml(title)}</span>`
     + (meta ? `<span class="ui-card__meta">${meta}</span>` : "")
-    + (wide && item.description ? `<span class="ui-card__text">${escapeHtml(item.description)}</span>` : "");
+    + (wide && item.description && !nameOnly ? `<span class="ui-card__text">${escapeHtml(item.description)}</span>` : "");
   const bodyHtml = bodyAction
     ? `<button class="ui-card__hit ui-card__body" type="button"${attrs({ "data-ui-action": bodyAction, "aria-label": `View ${title} details` })}>${bodyContents}</button>`
     : `<span class="ui-card__body">${bodyContents}</span>`;
@@ -466,6 +468,7 @@ function measureShelf(shelf) {
 
 function applyShelf({ shelf, max, left }) {
   const overflow = max > 2;
+  shelfScrolls.set(shelf, left);
   shelf.classList.toggle("is-static", !overflow);
   const prev = shelf.querySelector("[data-ui-shelf-prev]");
   const next = shelf.querySelector("[data-ui-shelf-next]");
@@ -473,13 +476,27 @@ function applyShelf({ shelf, max, left }) {
   if (next) next.disabled = !overflow || left >= max - 2;
 }
 
+// The last scroll position seen for a shelf, without reading layout. Hiding a
+// view resets its shelves' scroll, so this is what Home restores from.
+const shelfScrolls = new WeakMap();
+export function shelfScrollLeft(shelf) {
+  return shelfScrolls.get(shelf) || 0;
+}
+export function forgetShelfScrolls(root) {
+  root?.querySelectorAll?.("[data-ui-shelf]").forEach((shelf) => shelfScrolls.delete(shelf));
+}
+
 export function updateShelf(shelf) {
   const measured = measureShelf(shelf);
   if (measured) applyShelf(measured);
 }
 
+// A shelf whose content the browser is skipping (content-visibility: auto, off
+// screen) is measured when it is shown; reading it now would lay it out.
+const shelfRendered = (shelf) => shelf.querySelector(".ui-shelf__track")?.checkVisibility?.({ contentVisibilityAuto: true }) !== false;
+
 export function updateShelves(shelves) {
-  const measured = [...shelves].map(measureShelf).filter(Boolean);
+  const measured = [...shelves].filter(shelfRendered).map(measureShelf).filter(Boolean);
   measured.forEach(applyShelf);
 }
 
@@ -493,20 +510,26 @@ function shelfPage(track) {
   return visible * step;
 }
 
-const observedShelfRoots = new WeakSet();
-
-function observeShelfRoot(root) {
-  const target = root?.nodeType === 9 ? root.documentElement : root;
-  if (typeof ResizeObserver === "undefined" || !target || target.nodeType !== 1 || observedShelfRoots.has(target)) return;
-  observedShelfRoots.add(target);
-  let frame = 0;
-  new ResizeObserver(() => {
-    if (frame) return;
-    frame = requestAnimationFrame(() => {
-      frame = 0;
-      updateShelves(target.querySelectorAll("[data-ui-shelf]"));
-    });
-  }).observe(target);
+// Each shelf is measured when the browser has laid out its track (and again when
+// the track's size changes, as on a window resize), so binding never forces a
+// synchronous layout. Observing again re-measures a shelf whose cards changed.
+let shelfSizes = null;
+function watchShelfSize(shelf, track) {
+  if (typeof ResizeObserver === "undefined") { updateShelf(shelf); return; }
+  shelfSizes ??= new ResizeObserver((entries) => {
+    const owners = [];
+    for (const { target, contentRect } of entries) {
+      if (!target.isConnected) { shelfSizes.unobserve(target); continue; }
+      // A hidden view's shelves shrink to nothing; keep their last measurement
+      // (and scroll position) until they are shown again.
+      if (!contentRect.width) continue;
+      const owner = target.closest("[data-ui-shelf]");
+      if (owner) owners.push(owner);
+    }
+    // Every shelf is measured before any is updated, so one layout serves all.
+    owners.map(measureShelf).filter(Boolean).forEach(applyShelf);
+  });
+  shelfSizes.observe(track);
 }
 
 export function bindShelves(root = document) {
@@ -514,7 +537,8 @@ export function bindShelves(root = document) {
   const shelves = [...root.querySelectorAll("[data-ui-shelf]")];
   shelves.forEach((shelf) => {
     const track = shelf.querySelector(".ui-shelf__track");
-    if (!track || shelf.dataset.uiBound === "1") return;
+    if (!track) return;
+    if (shelf.dataset.uiBound === "1") { watchShelfSize(shelf, track); return; }
     shelf.dataset.uiBound = "1";
     shelf.addEventListener("click", (event) => {
       const button = event.target.closest("[data-ui-shelf-prev], [data-ui-shelf-next]");
@@ -530,9 +554,8 @@ export function bindShelves(root = document) {
         updateShelf(shelf);
       });
     }, { passive: true });
+    watchShelfSize(shelf, track);
   });
-  updateShelves(shelves);
-  observeShelfRoot(root);
 }
 
 // Auto-advancing billboard. Pauses while hovered/focused, off screen or in a hidden tab, and
@@ -591,8 +614,17 @@ export function bindHero(hero, { interval = 8000 } = {}) {
     remaining = interval;
     const pip = pips[index];
     if (pip && slides.length > 1 && !reduced) {
-      void pip.offsetWidth;
       pip.classList.add("is-running");
+      // Restart its progress from the start. The Animations API needs only
+      // styles; reading offsetWidth would lay out the whole page right after
+      // a new Home was inserted.
+      if (typeof pip.getAnimations === "function") {
+        for (const animation of pip.getAnimations({ subtree: true })) animation.currentTime = 0;
+      } else {
+        pip.classList.remove("is-running");
+        void pip.offsetWidth;
+        pip.classList.add("is-running");
+      }
     }
     sync();
   };

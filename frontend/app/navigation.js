@@ -17,7 +17,7 @@ import { playbackIntentOwner } from "../player/playback-intent.js";
 import { clearAutoNext } from "../watch/episode-navigation.js";
 import { libraryEntryById } from "../library/library-data.js";
 import { renderLibrary } from "../library/library-page.js";
-import { renderTitlePage } from "../title/title-page.js";
+import { renderTitlePage, retireTitleMovieSelection } from "../title/title-page.js";
 import { loadHomeCatalog, saveHomePlace } from "../home/home-page.js";
 import { refreshRandomPickIndicator } from "../home/random-pick.js";
 import { catalogSearchIsOpen, closeCatalogSearch } from "../catalog/catalog-search.js";
@@ -30,6 +30,27 @@ const LAST_WATCH_SELECTION_KEY = "lvl-last-watch-selection-v1";
 
 let watchRestoreSucceeded = false;
 let watchRestoreAttempt = null;
+let movieReturnSerial = 0;
+let movieReturnOrigin = null;
+
+// Only a direct, owned title-to-Watch push may lend its previous history
+// entry to Storage Settings. Never attach a destination to unrelated Watch.
+export function captureMoviePlaybackOrigin(intent) {
+  if (!viewActive("title") || window.location.pathname !== "/title"
+    || !playbackIntentOwner.canContinue(intent)) return null;
+  const origin = { id: ++movieReturnSerial, intent,
+    url: window.location.pathname + window.location.search + window.location.hash,
+    scroll: window.scrollY, enteredWatch: false, failedAt: null };
+  movieReturnOrigin = origin;
+  return origin;
+}
+
+export function rememberFailedMoviePlayback(origin) {
+  if (!origin || movieReturnOrigin !== origin || !origin.enteredWatch
+    || !viewActive("watch") || window.history.state?.movieOriginId !== origin.id
+    || !playbackIntentOwner.canContinue(origin.intent)) return;
+  origin.failedAt = Date.now();
+}
 
 export function rememberWatchSelection(libraryId, fileIndex) {
   if (!libraryId || !Number.isInteger(Number(fileIndex))) return;
@@ -115,6 +136,27 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   if (catalogSearchIsOpen()) closeCatalogSearch();
   if (view === "watch") clearManualFloating();
   if (!VIEW_ROUTES[view]) view = "home";
+  const settingsReturn = $("#settings-return-title");
+  const fromTitle = view === "settings" && viewActive("title") && historyMode === "push"
+    && window.location.pathname === "/title";
+  const origin = movieReturnOrigin;
+  const enteringMovieWatch = Boolean(origin && !origin.enteredWatch && view === "watch"
+    && viewActive("title") && historyMode === "push"
+    && origin.url === window.location.pathname + window.location.search + window.location.hash
+    && playbackIntentOwner.canContinue(origin.intent));
+  const failedMovieSettings = Boolean(origin?.failedAt !== null && origin?.failedAt !== undefined
+    && view === "settings" && viewActive("watch") && historyMode === "push"
+    && window.history.state?.movieOriginId === origin.id
+    && playbackIntentOwner.owns(origin.intent) && Date.now() - origin.failedAt < 20 * 60_000);
+  const titleReturn = fromTitle ? { url: window.location.pathname + window.location.search + window.location.hash,
+    scroll: window.scrollY } : failedMovieSettings ? { url: origin.url, scroll: origin.scroll } : null;
+  if (fromTitle || enteringMovieWatch) {
+    const saved = titleReturn || { url: origin.url, scroll: origin.scroll };
+    window.history.replaceState({ ...window.history.state, titleSettingsReturn: saved }, "", saved.url);
+  }
+  if (enteringMovieWatch) origin.enteredWatch = true;
+  else if (!(view === "watch" && viewActive("watch") && historyMode === "push")) movieReturnOrigin = null;
+  if (view !== "title" && viewActive("title")) retireTitleMovieSelection();
   updateFloatingPlayback(view);
   stopPlaybackIfHiddenAfterNavigation(view);
   // The hidden, paused Watch view must not keep refreshing the torrent's
@@ -133,6 +175,9 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
     saveHomePlace();
   }
   $$(".view").forEach((element) => element.classList.toggle("is-active", element.id === `view-${view}`));
+  // The top bars switch on this attribute (styles.css). A :has(#view-home.is-active)
+  // check on the shell made every "is-active" change restyle the whole page.
+  $(".app-shell")?.setAttribute("data-active-view", view);
   paintAppUpdateCard();
   const topbarLabel = $("#app-topbar-view-label");
   if (topbarLabel) topbarLabel.textContent = t(({ home: "Home", watch: "Watch", library: "Library", calendar: "Calendar", study: "Study", review: "Review", test: "Tests", settings: "Settings", title: "Library" })[view] || clientFeatures.viewLabel(view));
@@ -150,15 +195,31 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   const keepQuery = view === "title" || featureQuery !== null;
   const route = keepQuery ? `${VIEW_ROUTES[view]}${view === "title" ? window.location.search : featureQuery}` : VIEW_ROUTES[view];
   const here = keepQuery ? `${window.location.pathname}${window.location.search}` : window.location.pathname;
-  if (historyMode === "replace") window.history.replaceState({ view }, "", route);
-  else if (historyMode === "push" && here !== route) window.history.pushState({ view }, "", route);
+  // Replace the failed Watch entry (not the title) so ordinary browser Back
+  // and the explicit Settings return both reach the original title directly.
+  if (failedMovieSettings) window.history.replaceState({ view, titleReturn }, "", route);
+  else if (historyMode === "replace") window.history.replaceState({ view }, "", route);
+  else if (historyMode === "push" && here !== route)
+    window.history.pushState(titleReturn ? { view, titleReturn }
+      : enteringMovieWatch ? { view, movieOriginId: origin.id } : { view }, "", route);
+  if (settingsReturn) {
+    const saved = view === "settings" ? window.history.state?.titleReturn : null;
+    settingsReturn.hidden = !saved || typeof saved.url !== "string" || !saved.url.startsWith("/title?");
+    settingsReturn.onclick = settingsReturn.hidden ? null : () => {
+      const current = window.history.state?.titleReturn;
+      if (viewActive("settings") && current?.url === saved.url) window.history.back();
+    };
+  }
   if (view === "title") renderTitlePage();
   else if (document.title !== DEFAULT_DOCUMENT_TITLE) document.title = DEFAULT_DOCUMENT_TITLE;
   if (typeof refreshRandomPickIndicator === "function") refreshRandomPickIndicator();
   const previousKey = lastViewKey;
   lastViewKey = keepQuery ? `${view}${window.location.search}` : view;
   if (restoreScroll) {
-    const top = viewScroll.get(lastViewKey) || 0;
+    const saved = view === "title" && previousKey === "settings" ? window.history.state?.titleSettingsReturn : null;
+    const exact = saved?.url === window.location.pathname + window.location.search + window.location.hash
+      && Number.isFinite(saved.scroll) && saved.scroll >= 0;
+    const top = exact ? saved.scroll : viewScroll.get(lastViewKey) || 0;
     requestAnimationFrame(() => window.scrollTo({ top, behavior: "instant" }));
   } else if (previousKey && previousKey !== lastViewKey) {
     window.scrollTo({ top: 0, behavior: "instant" });

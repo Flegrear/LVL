@@ -84,7 +84,7 @@ export function isRunnerReleaseSourceFile(relativePath) {
   if (typeof relativePath !== 'string' || relativePath.includes('\\') ||
       relativePath.split('/').some(part => !part || part === '.' || part === '..' || part.startsWith('.'))) return false;
   return runnerBuildEntries.has(relativePath) ||
-    /^ext-runner\/src\/main\/(?:kotlin|resources)\/[\w./-]+$/.test(relativePath);
+    /^ext-runner\/src\/main\/(?:kotlin|java|resources)\/[\w./-]+$/.test(relativePath);
 }
 export const requiredRunnerBuildEntries = Object.freeze([...runnerBuildEntries]);
 

@@ -37,10 +37,13 @@
 .reader__ch-number { color:var(--reader-muted); font-size:13px; font-weight:700; font-variant-numeric:tabular-nums; text-align:right; }
 .reader__ch strong { display:block; overflow:hidden; font-size:13px; text-overflow:ellipsis; white-space:nowrap; }
 .reader__ch span span { display:block; overflow:hidden; color:var(--reader-muted); font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
+.reader__ch span .reader__ch-missing { color:#e4b66a; white-space:normal; overflow-wrap:anywhere; }
 .reader__note, .reader__facts { color:var(--reader-muted); font-size:13px; }
 .reader__details { overflow-y:auto; padding-bottom:16px; color:var(--reader-fg); opacity:.86; font-size:14px; line-height:1.55; }
 .reader__details[hidden] { display:none; }
+.reader__chapters[hidden] { display:none; }
 .reader__details p { margin:0 0 10px; }
+.reader__synopsis { white-space:pre-line; --see-more-lines:12; }
 
 /* Main column: top bar, page, bottom bar */
 .reader__main { position:relative; grid-column:2; grid-row:1; display:grid; grid-template-columns:minmax(0, 1fr); grid-template-rows:auto minmax(0, 1fr) auto; min-width:0; min-height:0; }
@@ -107,7 +110,7 @@
 /* Page */
 .reader__stage { position:relative; grid-row:2; display:flex; align-items:center; justify-content:center; min-height:0; overflow:auto; outline:none; background:var(--reader-bg); }
 .reader[data-layout="vertical"] .reader__stage { display:block; }
-.reader__spread { display:flex; justify-content:center; align-items:center; gap:2px; max-width:100%; max-height:100%; height:100%; transform:scale(var(--reader-zoom, 1)); transform-origin:top center; }
+.reader__spread { display:flex; justify-content:center; align-items:center; gap:2px; max-width:100%; max-height:100%; height:100%; }
 .reader__page { user-select:none; -webkit-user-drag:none; filter:var(--reader-page-filter, none); }
 .reader__spread .reader__page { max-height:100%; max-width:100%; object-fit:contain; }
 .reader[data-layout="double"] .reader__spread .reader__page { max-width:50%; }
@@ -120,13 +123,14 @@
 .reader[data-fit="width"] .reader__stage, .reader[data-fit="original"] .reader__stage { align-items:flex-start; }
 .reader[data-fit="width"] .reader__spread, .reader[data-fit="original"] .reader__spread { height:auto; max-height:none; }
 .reader[data-fit="width"] .reader__spread { width:100%; }
-.reader[data-fit="width"] .reader__spread .reader__page { width:100%; max-height:none; }
+.reader[data-fit="width"] .reader__spread .reader__page { width:100%; height:auto; max-height:none; }
 .reader[data-fit="width"][data-layout="double"] .reader__spread .reader__page { width:50%; }
 .reader[data-fit="width"][data-layout="double"] .reader__spread .reader__page:only-child { width:100%; }
 .reader[data-fit="original"] .reader__spread { max-width:none; }
 .reader[data-fit="original"] .reader__spread .reader__page { max-width:none; max-height:none; }
 /* Cascade: one continuous strip, pages touching, as wide as the reading column (at most 900 px:
    webtoon images are 690-800 px wide, and filling a desktop window made each one 2-3 screens tall). */
+.reader[data-layout="vertical"] img.reader__page { display:block; width:min(100%, 900px); height:auto; max-height:none; object-fit:contain; margin:0 auto; }
 .reader[data-layout="vertical"] .reader__page { display:block; width:min(100%, 900px); min-height:200px; margin:0 auto; }
 .reader[data-layout="vertical"] .reader__page[src] { min-height:0; }
 .reader[data-layout="vertical"][data-fit="original"] .reader__page { width:auto; max-width:none; }
@@ -156,13 +160,13 @@
 .reader__chapter-boundary,
 .reader__chapter-start { box-sizing:border-box; width:min(100%,900px); margin:0 auto; color:var(--reader-fg); background:var(--reader-bg); text-align:center; }
 .reader__chapter-boundary[hidden] { display:none; }
-.reader__chapter-boundary { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:9px; min-height:clamp(174px,30dvh,265px); padding:36px 20px; border-top:1px solid var(--reader-line); }
-.reader__chapter-start { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:9px; min-height:clamp(126px,22dvh,200px); padding:28px 20px; border-bottom:1px solid var(--reader-line); }
+.reader__chapter-boundary { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-height:74px; padding:12px 16px; border-top:1px solid var(--reader-line); }
+.reader__chapter-start { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-height:52px; padding:10px 16px; border-bottom:1px solid var(--reader-line); }
 .reader__chapter-boundary__end { color:var(--reader-muted); font-size:12px; }
 .reader__chapter-boundary__eyebrow,
 .reader__chapter-start > span { color:var(--reader-muted); font-size:12px; font-weight:600; letter-spacing:.11em; text-transform:uppercase; }
 .reader__chapter-boundary > strong,
-.reader__chapter-start > strong { max-width:100%; font-size:clamp(19px,5vw,27px); font-weight:700; line-height:1.25; overflow-wrap:anywhere; }
+.reader__chapter-start > strong { max-width:100%; font:600 13px/1.35 var(--ui-font-sans); overflow-wrap:anywhere; }
 .reader__chapter-boundary__hint { color:var(--reader-muted); font-size:12px; line-height:1.45; }
 .reader__chapter-boundary[data-state="loading"] .reader__chapter-boundary__hint { color:var(--reader-fg); }
 .reader__chapter-boundary[data-state="error"] .reader__chapter-boundary__hint { color:var(--reader-fg); max-width:290px; }
@@ -173,13 +177,11 @@
    height while cached images decode, preventing a seam jump on Android. */
 .reader[data-layout="vertical"] .reader__bridge-fragment { display:block; width:min(100%,900px); margin:0 auto; contain:layout style; }
 .reader[data-layout="vertical"] .reader__bridge-image { display:block; width:100%; height:auto; min-height:0; margin:0 auto; aspect-ratio:auto; }
-.reader__bridge-seam { display:flex; align-items:center; justify-content:center; min-height:64px; padding:14px 20px; text-align:center; border-top:1px solid var(--reader-line); color:var(--reader-muted); font:600 12px/1.4 var(--ui-font-sans); }
+.reader__bridge-seam { display:flex; align-items:center; justify-content:center; min-height:46px; padding:9px 16px; text-align:center; border-top:1px solid var(--reader-line); color:var(--reader-muted); font:600 13px/1.35 var(--ui-font-sans); }
 .reader[data-layout="vertical"] .reader__bridge-fragment[data-reader-bridge="after"] .reader__bridge-seam { border-top:0; border-bottom:1px solid var(--reader-line); }
 /* An accepted continuous handover keeps the old last pages and the new head
    in one strip; avoid recreating a tall standalone chapter-start screen. */
-.reader[data-layout="vertical"] .reader__bridge-fragment[data-reader-bridge="before"] + .reader__chapter-start {
-  min-height:72px; padding:12px 20px; border-bottom:0;
-}
+.reader[data-layout="vertical"] .reader__bridge-fragment[data-reader-bridge="before"] + .reader__chapter-start { display:none; }
 .reader__endcard { position:absolute; inset:auto 50% 24px auto; transform:translateX(50%); display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:12px 16px; border-radius:var(--ui-radius-md); background:rgba(0,0,0,.88); color:#fff; }
 .reader[data-layout="vertical"] .reader__endcard, .reader[data-fit="width"] .reader__endcard { position:sticky; bottom:24px; transform:none; inset:auto; margin:24px auto; width:max-content; }
 .reader__endcard p { margin:0 8px 0 0; }
@@ -217,7 +219,7 @@
 .reader__modes .reader__icon-btn { width:32px; height:32px; }
 .reader__thumb { position:relative; flex:0 0 auto; width:40px; height:56px; padding:0; overflow:hidden; border:1px solid var(--reader-line); border-radius:4px; background:var(--reader-field); cursor:pointer; opacity:.6; }
 .reader__thumb img { width:100%; height:100%; object-fit:cover; }
-.reader__thumb img:not([src]) { visibility:hidden; }
+.reader__thumb img:not([src]), .reader__thumb img:not([data-preview-state="ready"]) { visibility:hidden; }
 .reader__thumb span { position:absolute; inset:auto 0 0; background:rgba(0,0,0,.65); color:#fff; font-size:10px; font-variant-numeric:tabular-nums; text-align:center; }
 .reader__thumb:hover { opacity:.9; }
 .reader__thumb[aria-current="true"] { border-color:var(--reader-fg); opacity:1; }
@@ -426,3 +428,45 @@
 }
 @media (prefers-reduced-motion:reduce) { .reader__bar, .reader__foot { transition:none; } }
 @media (prefers-reduced-motion:reduce) { .reader__sheet { animation:none !important; } }
+
+/* Desktop reader chrome stays black independently of the page comfort theme. */
+.reader__side-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; }
+.reader__side-toggle { display:none; }
+html:not(.lvl-android) .reader__side-toggle { display:inline-grid; flex:none; }
+html:not(.lvl-android) .reader[data-sidebar="open"] .reader__bar > [data-reader="sidebar"] { display:none; }
+@media (min-width:901px) {
+  html:not(.lvl-android) .reader[data-sidebar="open"] .reader__bar { grid-template-columns:minmax(0,1fr) auto auto; }
+}
+html:not(.lvl-android) .reader :is(.reader__side,.reader__bar,.reader__foot) {
+  --reader-fg:#fff; --reader-muted:rgba(255,255,255,.62); --reader-line:rgba(255,255,255,.12);
+  --reader-field:#000; --reader-hover:rgba(255,255,255,.08); --reader-active:rgba(255,255,255,.16);
+  background:#000; color:#fff;
+}
+html:not(.lvl-android) .reader .reader__sheet,
+html:not(.lvl-android) .reader .reader__sheet-select-row select,
+html:not(.lvl-android) .reader .reader__sheet-action,
+html:not(.lvl-android) .reader .reader__choice:not([aria-pressed="true"]) { background:#000; color:#fff; color-scheme:dark; }
+html:not(.lvl-android) .reader select,
+html:not(.lvl-android) .reader select option { background-color:#000; color:#fff; color-scheme:dark; }
+html:not(.lvl-android) .reader .reader__select::picker(select) { background:#000; color:#fff; }
+.reader__facts a { color:inherit; text-decoration:underline; text-underline-offset:3px; }
+
+/* Desktop top bar: back, chapters and fullscreen sit together at the start,
+   the title follows and the page arrows stay at the end, on one row. Page
+   size lives in Reader settings. */
+html:not(.lvl-android) .reader__bar { display:flex; align-items:center; gap:4px; }
+html:not(.lvl-android) .reader__bar > .reader__tools { order:1; }
+html:not(.lvl-android) .reader__bar > .reader__heading { order:2; flex:1 1 auto; min-width:0; margin-left:8px; }
+html:not(.lvl-android) .reader__bar > .reader__pager { order:3; flex:none; }
+
+/* Ctrl + wheel zoom (reader.js sets --reader-zoom and data-zoomed). Sizes, not
+   a transform, so a zoomed page scrolls to every edge; "safe" centering keeps
+   an overflowing page reachable from its start. */
+.reader[data-zoomed] .reader__stage { justify-content:safe center; align-items:safe center; }
+.reader[data-zoomed][data-fit="width"] .reader__stage, .reader[data-zoomed][data-fit="original"] .reader__stage { align-items:flex-start; }
+.reader[data-zoomed][data-fit="height"] .reader__spread { flex:none; height:calc(100% * var(--reader-zoom, 1)); max-height:none; max-width:none; }
+.reader[data-zoomed][data-fit="height"] .reader__spread .reader__page { max-width:none; }
+.reader[data-zoomed][data-fit="width"] .reader__spread { flex:none; width:calc(100% * var(--reader-zoom, 1)); max-width:none; }
+.reader[data-zoomed][data-fit="original"] .reader__spread { zoom:var(--reader-zoom, 1); }
+.reader[data-layout="vertical"][data-zoomed] :is(img.reader__page, .reader__page, .reader__bridge-fragment) { width:calc(min(100%, 900px) * var(--reader-zoom, 1)); max-width:none; }
+.reader[data-layout="vertical"][data-zoomed][data-fit="original"] .reader__page { width:auto; zoom:var(--reader-zoom, 1); }

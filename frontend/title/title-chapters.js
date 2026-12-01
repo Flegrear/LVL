@@ -225,7 +225,7 @@ function catalogChapterMarkup(view, season, episode, saved) {
       <div class="catalog-chapter-copy">
         <span class="catalog-chapter-code">${facts}${badges}</span>
         <strong>${escapeHtml(episode.name)}</strong>
-        ${episode.overview ? `<p>${escapeHtml(episode.overview)}</p>` : ""}
+        ${episode.overview ? `<p data-see-more>${escapeHtml(episode.overview)}</p>` : ""}
       </div>
       <div class="catalog-chapter-actions">
         <button class="ui-btn ui-btn--primary ui-btn--sm catalog-chapter-play" type="button" aria-label="${escapeHtml(playLabel)}"${upcoming && !group ? " disabled" : ""}>${icon("play")}<span>${action}</span></button>
@@ -283,7 +283,7 @@ function streamMetaParts(stream, sizeDetail = "") {
   ].filter(Boolean);
 }
 
-export function catalogStreamRowMarkup(stream, index, { seriesKey = null, compact = false, contentType = null, requestSerial = null } = {}) {
+export function catalogStreamRowMarkup(stream, index, { seriesKey = null, compact = false, contentType = null, requestSerial = null, moviePlay = false } = {}) {
   const releaseName = String(stream.title || "Torrent source").split("\n")[0];
   const kind = catalogSourceKindPresentation({ ...stream, contentType: contentType || stream.contentType });
   const isMovie = (contentType || stream.contentType) === "movie";
@@ -295,9 +295,10 @@ export function catalogStreamRowMarkup(stream, index, { seriesKey = null, compac
       ${metaMarkup([isMovie ? "" : kind.label, ...streamMetaParts(stream, size)])}
       ${streamProviderBadges(stream)}
     </div>
+    <div class="catalog-stream-actions">${isMovie && moviePlay ? buttonMarkup({ label: "Play", variant: "primary", size: "sm", icon: "play", className: "catalog-play-movie" }) : ""}
     ${isMovie && sourceInLibrary(stream)
       ? buttonMarkup({ label: "Added", variant: "ghost", size: "sm", icon: "check", className: "catalog-add-stream", attrs: { disabled: true } })
-      : buttonMarkup({ label: kind.action, variant: index === 0 ? "primary" : "secondary", size: "sm", icon: "plus", className: "catalog-add-stream" })}
+      : buttonMarkup({ label: kind.action, variant: isMovie && moviePlay ? "secondary" : index === 0 ? "primary" : "secondary", size: "sm", icon: "plus", className: "catalog-add-stream" })}</div>
   </article>`;
 }
 

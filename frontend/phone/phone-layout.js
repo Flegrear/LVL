@@ -149,7 +149,12 @@ export function startPhoneLayout(win = globalThis.window) {
   // While a text field has focus the on-screen keyboard shrinks the page, and the bar
   // would sit on top of it, so it steps aside until typing ends.
   const apply = () => root.classList.toggle("phone-nav-hidden", query.matches && (state.hidden || typing));
-  const show = () => { state = { hidden: false, lastY: win.scrollY || 0 }; apply(); };
+  // Off the phone layout there is nothing to show again, so a desktop click
+  // never reads the scroll position (that would force a layout mid-navigation).
+  const show = () => {
+    if (!query.matches && !state.hidden) return;
+    state = { hidden: false, lastY: win.scrollY || 0 }; apply();
+  };
   const onScroll = () => {
     if (pending || disposed || !query.matches) return;
     pending = true;

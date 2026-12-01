@@ -187,6 +187,11 @@ export function createExtSources({ db, now = Date.now, defaults = DEFAULT_FAVORI
 
   // LVL's own engine for an extension (MangaFox, Kagane), by package; null: the extension runs.
   const support = (pkg) => (PACKAGE_ENGINES[pkg] ? { theme: PACKAGE_ENGINES[pkg] } : null);
+  // Favorites whose ID their trusted repository no longer lists, each with the
+  // one source in the same extension and language that replaced it. Shown as
+  // Update; the person confirms, and the rekey route verifies it again.
+  const replacements = new Map(); // old source ID -> { id, name }
+  let listingSeen = false;
   const view = (row) => {
     if (!row) return null;
     const current = support(row.pkg);
@@ -288,9 +293,33 @@ export function createExtSources({ db, now = Date.now, defaults = DEFAULT_FAVORI
         db.prepare(`INSERT INTO comic_ext_source_aliases
           (old_id, new_id, pkg, repo, verified_at) VALUES (?, ?, ?, ?, ?)`)
           .run(oldId, nextId, old.pkg, old.repo, now());
+        replacements.delete(oldId);
         return { sourceId: nextId, migratedChapters: chapters.length };
       });
     },
+    // The source that replaced each favorite whose ID the repository dropped.
+    // Only a fresh, trusted listing of the favorite's own repository counts, and
+    // only when that extension lists exactly one unused source in its language.
+    noteListing(extensions, { trustedRepositories = [] } = {}) {
+      listingSeen = true;
+      const trusted = new Set(trustedRepositories.map((repo) => String(repo.id)));
+      const listed = new Set(extensions.flatMap((ext) => (ext.sources || []).map((source) => String(source.id))));
+      for (const row of favoritesQuery.all()) {
+        replacements.delete(row.source_id);
+        if (listed.has(row.source_id) || !trusted.has(row.repo)) continue;
+        const owners = extensions.filter((ext) => ext.pkg === row.pkg && ext.repo === row.repo);
+        if (owners.length !== 1) continue;
+        const matches = (owners[0].sources || []).filter((source) => {
+          const id = String(source.id);
+          return SOURCE_ID.test(id) && id !== row.source_id && String(source.lang || "") === row.lang
+            && !favoriteQuery.get(id) && !sourceAlias.get(id) && /^https?:\/\/[^/\s]+/.test(String(source.baseUrl || ""));
+        });
+        if (matches.length === 1)
+          replacements.set(row.source_id, { id: String(matches[0].id), name: String(matches[0].name || owners[0].name || row.name).slice(0, 120) });
+      }
+    },
+    replacementFor: (sourceId) => replacements.get(String(sourceId)) || null,
+    listingSeen: () => listingSeen,
     // A provider URL redirect can be committed only with an explicit verified
     // mapping. Never infer identity from matching chapter number or title.
     recordChapterRedirect(sourceId, previousPath, nextPath, { confirmed = false, proof = "" } = {}) {

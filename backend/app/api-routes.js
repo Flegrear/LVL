@@ -116,11 +116,24 @@ async function animeDiscoverEndpoint(req, res, url) {
   if (req.method !== "GET") return methodNotAllowed(res, ["GET"]);
   try {
     const result = await animeDiscovery.discover(url.searchParams);
-    json(res, 200, result, { "Cache-Control": "private, max-age=60" });
+    // The client-ID request must not outlive the ID being saved.
+    json(res, 200, result, { "Cache-Control": result.setup ? "no-store" : "private, max-age=60" });
   } catch (error) {
-    json(res, 503, { error: error.message || "AniList discovery is temporarily unavailable" });
+    // A status marks something the user can fix (a refused MyAnimeList client ID, a short search).
+    json(res, error.status || 503, { error: error.message || "Anime discovery is temporarily unavailable", ...(error.code ? { code: error.code } : {}) });
   }
   return true;
+}
+
+// The MyAnimeList client ID for the Anime grid: { clientId } saves it once
+// MyAnimeList accepts it, an empty one removes it.
+async function animeMalClientIdEndpoint(req, res) {
+  try {
+    const body = await readJsonBody(req, 4096);
+    json(res, 200, await animeDiscovery.setMalClientId(body?.clientId));
+  } catch (error) {
+    json(res, error.status || error.statusCode || 503, { error: error.message || "Could not save the client ID", ...(error.code ? { code: error.code } : {}) });
+  }
 }
 
 async function torrentEndpoint(req, res, url, torrentMatch) {
@@ -257,6 +270,7 @@ const API_ROUTES = [
   { path: "/api/catalog/meta", handle: catalogMeta },
   { path: "/api/streams", handle: searchStreams },
   { path: "/api/anime/discover", handle: animeDiscoverEndpoint },
+  { path: "/api/anime/mal-client-id", handle: postOnly(animeMalClientIdEndpoint) },
 ];
 
 export async function handleApi(req, res, url) {

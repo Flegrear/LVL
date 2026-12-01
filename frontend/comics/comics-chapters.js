@@ -52,7 +52,12 @@ export function createChapterCandidateGate(container) {
 
 // Flat, ordered chapters from the index: [{ chapter, volume, title, volumeTitle, cover }]
 export function flattenIndex(index) {
-  return (index?.volumes || []).flatMap((group) => group.chapters.map((item) => ({ chapter: item.chapter, volume: group.volume, title: item.title || "", volumeTitle: group.title || "", cover: group.cover || "" })));
+  return (index?.volumes || []).flatMap((group) => group.chapters.map((item) => ({
+    chapter: item.chapter, volume: group.volume, title: item.title || "",
+    volumeTitle: group.title || "", cover: group.cover || "",
+    // Only pass through a provider/index date when one actually exists.
+    date: item.date ?? item.publishedAt ?? null,
+  })));
 }
 
 // The volume of a chapter the index doesn't list (sources add chapter 0, parts like
@@ -94,30 +99,89 @@ export function mergeSourceChapters(indexItems, extra = []) {
   const known = new Set(indexItems.map(keyOf));
   const indexByNumber = new Map();
   for (const item of indexItems) indexByNumber.set(item.chapter, (indexByNumber.get(item.chapter) || 0) + 1);
-  const titles = new Map(extra.filter((item) => item?.chapter && item.title).map((item) => [keyOf(item), item.title]));
+  const titles = new Map(extra.filter((item) => item?.chapter !== null
+    && item?.chapter !== undefined && String(item.chapter) !== "" && item.title)
+    .map((item) => [keyOf(item), item.title]));
+  const dates = new Map(extra.filter((item) => item?.chapter !== null && item?.chapter !== undefined
+    && (item.date !== null && item.date !== undefined || item.publishedAt !== null && item.publishedAt !== undefined))
+    .map((item) => [keyOf(item), item.date ?? item.publishedAt]));
   const indexHasVolumes = indexItems.some((item) => item.volume);
-  const titled = titles.size ? indexItems.map((item) => {
-    if (item.title) return item;
+  const titled = titles.size || dates.size ? indexItems.map((item) => {
     const exact = titles.get(keyOf(item));
     const unlabelled = indexByNumber.get(item.chapter) === 1 ? titles.get(unitKey({ chapter: item.chapter })) : null;
-    return exact || unlabelled ? { ...item, title: exact || unlabelled } : item;
+    const date = dates.get(keyOf(item)) ?? (indexByNumber.get(item.chapter) === 1
+      ? dates.get(unitKey({ chapter: item.chapter })) : null);
+    return (!item.title && (exact || unlabelled)) || (!item.date && date)
+      ? { ...item, ...(!item.title && (exact || unlabelled) ? { title: exact || unlabelled } : {}),
+        ...(!item.date && date ? { date } : {}) } : item;
   }) : indexItems;
   const added = [];
   for (const item of extra) {
-    if (!item?.chapter) continue;
+    if (item?.chapter === null || item?.chapter === undefined || String(item.chapter) === "") continue;
     // An unlabelled source record cannot introduce a second volume for a
     // number already in the index. Equally, an explicit V2C1 must not be
     // swallowed just because the index has V1C1.
-    if (!item.volume && indexByNumber.has(item.chapter)) continue;
-    const volume = item.volume || (indexHasVolumes ? neighbourVolume(indexItems, item.chapter) : null);
+    if ((item.volume === null || item.volume === undefined || String(item.volume) === "")
+      && indexByNumber.has(item.chapter)) continue;
+    const volume = item.volume !== null && item.volume !== undefined && String(item.volume) !== ""
+      ? item.volume : (indexHasVolumes ? neighbourVolume(indexItems, item.chapter) : null);
     const key = unitKey({ chapter: item.chapter, volume });
     if (known.has(key)) continue;
     known.add(key);
-    added.push({ chapter: item.chapter, volume, title: item.title || "", volumeTitle: "", cover: "", fromSource: true });
+    added.push({ chapter: item.chapter, volume, title: item.title || "", volumeTitle: "", cover: "",
+      date: item.date ?? item.publishedAt ?? null, fromSource: true });
   }
   if (!added.length) return titled;
   const rank = (item) => (item.volume === null || item.volume === undefined || item.volume === "" ? Number.POSITIVE_INFINITY : Number(item.volume));
   return [...titled, ...added].sort((a, b) => rank(a) - rank(b) || Number(a.chapter) - Number(b.chapter));
+}
+
+// A failed provider is unknown, not missing. Only a successful, fully
+// represented list can establish that a numbered chapter is absent.
+export function annotateMissingSourceChapters(items, availability) {
+  const rows = items.map(item => ({ ...item, missingSources: [] }));
+  const sources = availability?.sources || [];
+  const units = availability?.units || [];
+  const keys = new Set(rows.map(unitKey));
+  const byNumber = new Map();
+  for (const item of rows) byNumber.set(String(item.chapter), (byNumber.get(String(item.chapter)) || 0) + 1);
+  const complete = [];
+  for (const source of sources) {
+    if (source.error || !source.sourceId || !source.name || sources.filter(other => other.sourceId === source.sourceId).length !== 1) continue;
+    const listed = units.filter(unit => unit.sourceId === source.sourceId);
+    if (!listed.length || listed.length !== source.chapters) continue;
+    const sourceKeys = new Set(listed.map(unitKey));
+    const unvolumed = new Set(listed.filter(unit => !unit.volume).map(unit => String(unit.chapter)));
+    const numbered = new Set(listed.filter(unit => unit.volume).map(unit => String(unit.chapter)));
+    const numbers = [...new Set(listed.map(unit => Number(unit.chapter)).filter(n => Number.isInteger(n) && n > 0))].sort((a,b) => a-b);
+    const flat = listed.every(unit => !unit.volume);
+    complete.push({ source, sourceKeys, unvolumed, numbered, numbers, flat });
+    // Only infer interior whole-number gaps for a single unvolumed sequence.
+    // Never manufacture a source ID, a readable unit, or an end-of-series count.
+    if (flat && rows.every(item => !item.volume)) {
+      if (numbers.length >= 2 && numbers.at(-1) - numbers[0] <= 3000) {
+        for (let n = numbers[0]+1; n < numbers.at(-1); n++) {
+          const chapter = String(n), key = unitKey({ chapter });
+          if (keys.has(key) || sourceKeys.has(key) || rows.length >= items.length + 3000) continue;
+          keys.add(key);
+          rows.push({ chapter, volume:null, title:"", volumeTitle:"", cover:"", inferredMissing:true, missingSources:[] });
+          byNumber.set(chapter, 1);
+        }
+      }
+    }
+  }
+  for (const { source, sourceKeys, unvolumed, numbered, numbers, flat } of complete) {
+    for (const item of rows) {
+      const chapter = String(item.chapter);
+      if (sourceKeys.has(unitKey(item)) || (byNumber.get(chapter) === 1 && unvolumed.has(chapter))) continue;
+      // Explicit volume numbers are not interchangeable.
+      if (!item.volume && numbered.has(chapter)) continue;
+      if (item.inferredMissing && (!flat || numbers.length < 2 || Number(chapter) <= numbers[0] || Number(chapter) >= numbers.at(-1))) continue;
+      item.missingSources.push(source.name);
+    }
+  }
+  const rank = item => item.volume ? Number(item.volume) : Infinity;
+  return rows.sort((a,b) => rank(a)-rank(b) || Number(a.chapter)-Number(b.chapter));
 }
 
 // Flat mode is chronological across mixed, missing or ambiguous volumes; it
@@ -148,17 +212,77 @@ export function chapterPresentation(items, { grouped = true, descending = false 
 
 // The whole chapter row opens the selected chapter; only its Sources control
 // uses a separate action. Read state is reflected in the chapter typography.
-export function chapterRowMarkup(item, { read, available, onDisk, flat = false, selectable = false, selected = false, selecting = false, key = "" } = {}) {
-  const label = t("Chapter {number}", { number: item.chapter });
+export function chapterRowMarkup(item, { read, available, onDisk, flat = false, selectable = false, selected = false, selecting = false, key = "", compactAndroid = false } = {}) {
+  const hasNumber = item.chapter !== null && item.chapter !== undefined && String(item.chapter).trim() !== "";
+  const label = compactAndroid && !hasNumber ? item.title || t("Chapter") : t("Chapter {number}", { number: item.chapter });
   const details = flat && item.volume ? [t("Volume {number}", { number: item.volume })] : [];
   const facts = details.length ? metaMarkup(details) : "";
+  const missing = (item.missingSources || []).map(name => `<small class="comic-chapter-missing"><span aria-hidden="true">!</span> ${escapeHtml(t("Chapter missing from {source}", { source:name }))}</small>`).join("");
+  const published = compactAndroid ? sourceChapterDate(item.date ?? item.publishedAt, { strict: true }) : "";
   const sourcesLabel = available === 1 ? t("1 source") : available ? t("{count} sources", { count: available }) : t("Sources");
-  return `<li class="catalog-chapter comic-chapter-row${read ? " is-watched" : ""}${onDisk ? " is-saved" : ""}" data-chapter="${escapeHtml(item.chapter)}" data-volume="${escapeHtml(item.volume || "")}" data-chapter-key="${escapeHtml(key)}">`
-    + `<div class="catalog-chapter-row">${selecting ? `<button class="comic-chapter-open" type="button" data-comic-select-chapter aria-label="${escapeHtml(t("Select chapter {number}", { number: item.chapter }))}" aria-pressed="${selected}"${selectable ? "" : " disabled"}></button><input type="checkbox" data-chapter-select aria-label="${escapeHtml(t("Select chapter {number}", { number: item.chapter }))}"${selected ? " checked" : ""}${selectable ? "" : " disabled"} />` : `<button class="comic-chapter-open" type="button" data-comic-open-chapter aria-label="${escapeHtml(t("Read") + " " + (item.title || label) + (read ? " · " + t("Read") : ""))}"></button>`}<span class="comic-chapter-number" aria-hidden="true">${escapeHtml(item.chapter)}</span>`
-    + `<div class="catalog-chapter-copy"><strong>${escapeHtml(item.title || label)}</strong>${facts ? `<span class="catalog-chapter-code">${facts}</span>` : ""}</div>`
+  return `<li class="catalog-chapter comic-chapter-row${compactAndroid ? " comic-chapter-row--compact" : ""}${read ? " is-watched" : ""}${onDisk ? " is-saved" : ""}" data-chapter="${escapeHtml(item.chapter)}" data-volume="${escapeHtml(item.volume ?? "")}" data-chapter-key="${escapeHtml(key)}">`
+    + `<div class="catalog-chapter-row">${selecting ? `<button class="comic-chapter-open" type="button" data-comic-select-chapter aria-label="${escapeHtml(t("Select chapter {number}", { number: item.chapter }))}" aria-pressed="${selected}"${selectable ? "" : " disabled"}></button><input type="checkbox" data-chapter-select aria-label="${escapeHtml(t("Select chapter {number}", { number: item.chapter }))}"${selected ? " checked" : ""}${selectable ? "" : " disabled"} />` : `<button class="comic-chapter-open" type="button" data-comic-open-chapter aria-label="${escapeHtml(t("Read") + " " + (compactAndroid ? label : item.title || label) + (read ? " · " + t("Read") : ""))}"></button>`}${compactAndroid ? "" : `<span class="comic-chapter-number" aria-hidden="true">${escapeHtml(item.chapter)}</span>`}`
+    + `<div class="catalog-chapter-copy"><strong title="${escapeHtml(item.title || label)}">${escapeHtml(compactAndroid ? label : item.title || label)}</strong>${compactAndroid ? (facts ? `<span class="catalog-chapter-code">${facts}</span>` : "") + (published ? `<small class="comic-chapter-date">${escapeHtml(published)}</small>` : "") : facts ? `<span class="catalog-chapter-code">${facts}</span>` : ""}${missing}</div>`
     + `<div class="catalog-chapter-actions">`
     + `<button class="ui-btn ui-btn--ghost ui-btn--sm catalog-chapter-toggle" type="button" data-comic-chapter-sources aria-expanded="false"><span>${escapeHtml(sourcesLabel)}</span>${icon("chevron-down")}</button></div></div>`
     + `<div class="catalog-chapter-sources" hidden></div></li>`;
+}
+
+// Unsaved source previews use the provider's ACTUAL returned chapter records,
+// not a guessed AniList volume index or the saved-work availability endpoint.
+// These rows are intentionally read-only: no reader ID, progress, Add or mark
+// action is fabricated for a work that has never been saved.
+function sourceChapterDate(value, { strict = false } = {}) {
+  if (value === null || value === undefined || value === "") return "";
+  const raw = String(value).trim();
+  if (strict) {
+    // Provider timestamps must be identifiable as epoch seconds/milliseconds;
+    // short chapter numbers, bare years, decimals and relative labels are NOT
+    // dates. A date string must include a real calendar day (and, optionally,
+    // a canonical time), rather than trusting Date's permissive text parser.
+    const epoch = /^\d{9,10}$|^\d{12,13}$/.test(raw);
+    const calendar = /^((?:19|20|21)\d{2})-(0[1-9]|1[0-2])-([0-2]\d|3[01])(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)?)?$/.exec(raw);
+    if (!epoch && !calendar) return "";
+    if (calendar) {
+      const validDay = new Date(Date.UTC(Number(calendar[1]), Number(calendar[2]) - 1, Number(calendar[3])));
+      if (validDay.getUTCFullYear() !== Number(calendar[1])
+        || validDay.getUTCMonth() + 1 !== Number(calendar[2])
+        || validDay.getUTCDate() !== Number(calendar[3])) return "";
+    }
+    const at = epoch
+      ? new Date(Number(raw) * (raw.length <= 10 ? 1000 : 1))
+      : new Date(Date.UTC(Number(calendar[1]), Number(calendar[2]) - 1, Number(calendar[3])));
+    if (!Number.isFinite(at.getTime()) || at.getUTCFullYear() < 1970
+      || at.getUTCFullYear() > 2200) return "";
+    // Date-only and midnight-UTC provider values must not shift to the prior
+    // day merely because the Android device uses a negative UTC offset.
+    return at.toLocaleDateString(globalThis.document?.documentElement?.lang || undefined, {
+      year: "numeric", month: "short", day: "numeric", timeZone: "UTC",
+    });
+  }
+  const numeric = Number(value);
+  const at = Number.isFinite(numeric) && numeric > 0
+    ? new Date(numeric < 100_000_000_000 ? numeric * 1000 : numeric)
+    : new Date(String(value));
+  if (Number.isFinite(at.getTime()) && at.getTime() > 0 && at.getUTCFullYear() >= 1970
+    && at.getUTCFullYear() <= 2200)
+    return at.toLocaleDateString(globalThis.document?.documentElement?.lang || undefined, {
+      year: "numeric", month: "short", day: "numeric",
+    });
+  return !strict && typeof value === "string" ? value.slice(0, 60) : "";
+}
+export function previewSourceChapterListMarkup(chapters = []) {
+  if (!Array.isArray(chapters) || !chapters.length) return "";
+  return `<ol class="comic-preview-chapters" aria-label="${escapeHtml(t("Source chapters"))}">`
+    + chapters.map((chapter) => {
+      const name = String(chapter?.title || "").trim();
+      const number = chapter?.chapter !== null && chapter?.chapter !== undefined && String(chapter.chapter) !== ""
+        ? t("Chapter {number}", { number: String(chapter.chapter) }) : "";
+      const published = sourceChapterDate(chapter?.date ?? chapter?.publishedAt, { strict: true });
+      const volume = chapter?.volume != null && chapter.volume !== "" ? t("Volume {number}", { number: chapter.volume }) : "";
+      return `<li class="comic-preview-chapter"><strong title="${escapeHtml(name || number || t("Chapter"))}">${escapeHtml([volume, number || name || t("Chapter")].filter(Boolean).join(" · "))}</strong>`
+        + (published ? `<span>${escapeHtml(published)}</span>` : "") + "</li>";
+    }).join("") + "</ol>";
 }
 
 function candidatesMarkup(candidates, canChoose) {
@@ -252,6 +376,7 @@ export function mountChapterList(container, options) {
   const countVolumes = () => new Set(all.map((item) => item.volume).filter(Boolean)).size;
   let volumeCount = countVolumes();
   const phoneQuery = globalThis.matchMedia?.("(max-width:680px)") || null;
+  const compactAndroid = Boolean(container.closest?.("#view-title:has(.comic-detail-hero)"));
   let groupByVolume = groupPreference(workId, { phone: phoneQuery?.matches === true });
   const grouped = () => groupByVolume;
   // Volumes start closed; "Not in a volume yet" (the newest
@@ -356,7 +481,7 @@ export function mountChapterList(container, options) {
             ?? 0)
           : (duplicated(item.chapter) ? 0 : state.available[item.chapter] || 0);
         return chapterRowMarkup(item, { read: isRead(item), readPending: state.readPending, available: sourceCount + (local ? 1 : 0), onDisk: local, flat: !grouped(),
-          selecting: state.selecting, selectable: unitsFor(item).length > 0, selected: state.selected.has(keyOf(item)), key: keyOf(item) });
+          selecting: state.selecting, selectable: unitsFor(item).length > 0, selected: state.selected.has(keyOf(item)), key: keyOf(item), compactAndroid });
       }).join("");
     }).join("");
     const status = state.availabilityError || state.failedSources.length
@@ -578,7 +703,7 @@ export function mountChapterList(container, options) {
       state.failedSources = (result.sources || []).filter((source) => source.error).map((source) => source.name || source.sourceId || t("Source")).slice(0, 8);
       state.available = result.counts || {};
       state.availableByUnit = result.countsByUnit || null;
-      all = mergeSourceChapters(indexItems, result.chapters || []);
+      all = annotateMissingSourceChapters(mergeSourceChapters(indexItems, result.chapters || []), result);
       state.units = result.units || [];
       volumeCount = countVolumes();
       if (container.isConnected && isCurrentMount()) paint();
@@ -586,6 +711,7 @@ export function mountChapterList(container, options) {
     } catch (error) {
       if (request !== availabilityRequest || !isCurrentMount()) return { ok: false, superseded: true };
       state.availabilityError = String(error?.message || t("Couldn't load chapters."));
+      all = all.filter(item => !item.inferredMissing).map(item => ({ ...item, missingSources: [] }));
       if (container.isConnected && isCurrentMount()) paint();
       return { ok: false, error: state.availabilityError };
     }
@@ -595,8 +721,8 @@ export function mountChapterList(container, options) {
   void loadAvailability();
   return {
     dispose: mountOwner.close,
-    get chapters() { return all; },
-    get readingOrder() { return chapterPresentation(all, { grouped: grouped() }).flatMap((group) => group.items); },
+    get chapters() { return all.filter(item => !item.inferredMissing); },
+    get readingOrder() { return chapterPresentation(all, { grouped: grouped() }).flatMap((group) => group.items).filter(item => !item.inferredMissing); },
     get sort() { return state.sort; },
     get groupByVolume() { return groupByVolume; },
     setSort,
@@ -615,7 +741,7 @@ export function mountChapterList(container, options) {
     // Opens the chapter using the same control as tapping its row.
     async read(chapter, volume = null) {
       if (!isCurrentMount() || !container.isConnected) return;
-      const matches = all.filter((item) => item.chapter === chapter);
+      const matches = all.filter((item) => !item.inferredMissing && item.chapter === chapter);
       // An explicit volume must never fall through to another volume. With an
       // unknown volume, a duplicate chapter number needs an explicit choice.
       const target = volume === null

@@ -216,6 +216,12 @@ foreach ($required in @('lvl-ext-runner.jar', 'lib', 'runtime\bin\java.exe', 'ru
 }
 Copy-Item -LiteralPath $runnerDist -Destination (Join-Path $payloadRoot 'ext-runner') -Recurse
 
+# Source checks use the existing Windows WebView2 runtime, not a bundled
+# browser or an unrestricted process. Build the exact reviewed native sources
+# into the already transaction-managed runtime directory.
+& $node (Join-Path $projectRoot 'scripts\build-source-sandbox.mjs') --webview --out (Join-Path $runtimeDir 'source-browser')
+if ($LASTEXITCODE -ne 0) { throw 'Isolated source browser compilation failed.' }
+
 # Launcher uses installed marker to isolate data/profile and bundled runtime.
 $marker = [ordered]@{
   schemaVersion = 1

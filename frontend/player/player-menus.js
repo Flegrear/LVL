@@ -6,7 +6,7 @@ import { $ as app$ } from "../app/dom.js";
 import {
   absolutePlaybackSeconds, clearPlayerControlsHideTimer, openTranscodeAt, playerIsPlaying,
   restartTranscodeAt, resumePlayback, revealPlayerControls, schedulePlayerControlsHide,
-  setPlayerLoading, stopPlayerLoadingAnimation,
+  setPlayerLoading, stopPlayerLoadingAnimation, usesDesktopPlayerControls,
 } from "./player-core.js";
 import {
   currentSourceTracks, normalizeTrackLanguage, preferredSourceTracks, rememberSeriesAudioTrack,
@@ -36,14 +36,17 @@ export let audioOutputMode = ["auto", "stereo", "surround"].includes(storedAudio
 export let preferredAudioLanguage = "";
 
 export function closePlayerPopovers(except = null) {
+  let closed = false;
   const speedMenu = $("#player-speed-menu");
   if (speedMenu && speedMenu !== except) {
+    closed ||= !speedMenu.hidden;
     speedMenu.hidden = true;
     $("#speed-select")?.setAttribute("aria-expanded", "false");
   }
   ["#player-source-menu", "#player-audio-menu", "#player-subtitle-menu"].forEach((selector) => {
     const node = $(selector);
     if (node && node !== except) {
+      closed ||= !node.hidden;
       node.hidden = true;
       if (selector === "#player-subtitle-menu") {
         $("#player-toggle-subs")?.setAttribute("aria-expanded", "false");
@@ -51,6 +54,9 @@ export function closePlayerPopovers(except = null) {
       }
     }
   });
+  // Outside clicks and Escape must release the idle hold. Do not reset
+  // the timer on unrelated document clicks when no menu was open.
+  if (closed && usesDesktopPlayerControls()) schedulePlayerControlsHide();
 }
 
 export function renderPlayerSubtitleMenu() {
@@ -108,6 +114,7 @@ export function renderPlayerSourceMenu() {
     if (!target) return;
     const resumeAtSeconds = absolutePlaybackSeconds();
     menu.hidden = true;
+    if (usesDesktopPlayerControls()) schedulePlayerControlsHide();
     void playLibraryEpisode(target.entry.id, Number(target.episode.fileIndex), { resumeAtSeconds });
   }));
 }
@@ -185,6 +192,7 @@ export function renderPlayerAudioMenu() {
     const index = Number(button.dataset.audioIndex);
     if (!Number.isInteger(index) || !tracks[index]) return;
     menu.hidden = true;
+    if (usesDesktopPlayerControls()) schedulePlayerControlsHide();
     // A click on the currently playing Original/Dub track is still an explicit
     // preference. Store it even when no transcode/switch is necessary.
     if (index === state.selectedAudioTrack) {

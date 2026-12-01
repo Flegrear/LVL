@@ -46,6 +46,53 @@ export function comicsSwitchMarkup(on) {
     + `<span class="ui-switch__track" aria-hidden="true"></span><span class="settings-learning-copy"><strong>${escapeHtml(t("Enable Comics"))}</strong></span></label></section>`;
 }
 
+function adultFilterMarkup(settings) {
+
+  const known = typeof settings?.showAdult === "boolean";
+  const filtered = known && settings.showAdult === false;
+  return `<section class="settings-card comics-card comics-settings__adult"><div class="settings-card__head"><h2>${escapeHtml(t("Content"))}</h2></div>`
+    + `<label class="ui-switch settings-switch-row"><input type="checkbox" data-comics-filter-adult data-focus-key="comics-filter-adult"`
+    + ` data-comics-adult-original="${filtered}"${filtered ? " checked" : ""}${known ? "" : " disabled"} />`
+    + `<span class="ui-switch__track" aria-hidden="true"></span><span class="settings-learning-copy"><strong>${escapeHtml(t("Filter adult content"))}</strong>`
+    + `<small>${escapeHtml(t("Hide adult-rated comics and explicitly marked titles in Discover and Sources. Existing Library entries are kept."))}</small>`
+    + `</span></label>`
+    + (known ? "" : `<p class="settings-hint is-error">${escapeHtml(t("Couldn't load Comics preferences. Try reopening Settings."))}</p>`)
+    + `</section>`;
+}
+
+async function saveAdultFilter(panel, adult, state) {
+  const before = adult.dataset.comicsAdultOriginal === "true";
+  if (adult.disabled || state.adultSave) { adult.checked = before; return; }
+  const requested = adult.checked;
+  ++state.adultEpoch;
+  state.adultValue = !before;
+  adult.setAttribute("aria-busy", "true");
+  // The lock belongs to the panel, not a replaceable checkbox.
+  const operation = Promise.resolve().then(() => comicsApi.saveSettings({ showAdult: !requested }));
+  state.adultSave = operation;
+  try {
+    const saved = await operation;
+    if (typeof saved?.showAdult !== "boolean") throw new Error(t("Could not verify the saved content preference."));
+    state.adultValue = saved.showAdult;
+    panel.ownerDocument.dispatchEvent(new CustomEvent("comics:adult-filter-change", {
+      detail: { showAdult: saved.showAdult },
+    }));
+    if (panel.isConnected) for (const group of panel.querySelectorAll(".comics-settings__group"))
+      group.dispatchEvent(new Event("comics:adult-filter-refresh"));
+  } catch (error) {
+    if (panel.isConnected) toast(error.message);
+  } finally {
+    if (state.adultSave === operation) state.adultSave = null;
+    const current = panel.querySelector("[data-comics-filter-adult]");
+    for (const checkbox of new Set([adult, current])) {
+      if (!checkbox?.isConnected) continue;
+      checkbox.checked = state.adultValue === false;
+      checkbox.dataset.comicsAdultOriginal = String(checkbox.checked);
+      checkbox.removeAttribute("aria-busy");
+    }
+  }
+}
+
 // Import from Mihon or Tachiyomi: choose the backup, see what joins, then import (backend/comics/mihon-import.js).
 const number = (value) => Number(value || 0).toLocaleString(document.documentElement.lang || undefined);
 const BACKUP_TYPES = ".tachibk,.gz,.proto,application/gzip,application/x-gzip,application/octet-stream";
@@ -78,7 +125,7 @@ function importBodyMarkup(job) {
     t("{count} comics in the backup's library ({file}).", { count: number(p.entries), file: job.file || t("backup") }),
     t("{count} found on AniList, {inLibrary} of them already in your Library.", { count: number(p.onAniList), inLibrary: number(p.inLibrary) }),
     p.fromSources ? t("{count} aren't on AniList. They join as comics read from their source: {titles}.", { count: number(p.fromSources), titles: (p.notMatched || []).join(", ") + (p.fromSources > (p.notMatched || []).length ? "…" : "") }) : "",
-    p.adult ? t("{count} adult titles are left out. Turn on Show adult content below to import them.", { count: number(p.adult) }) : "",
+    p.adult ? t("{count} adult titles are left out. Turn off Filter adult content to import them.", { count: number(p.adult) }) : "",
     t("{read} chapters read, {open} in progress.", { read: number(p.read), open: number(p.inProgress) }),
     p.sources?.length ? t("Sources: {names}.", { names: p.sources.join(", ") }) + (p.newFavorites?.length ? ` ${t("New favorite sources: {names}.", { names: p.newFavorites.join(", ") })}` : "") : "",
     p.missingSources?.length ? t("Not in your repositories: {names}. Add their repository, then import again to read them here.", { names: p.missingSources.join(", ") }) : "",
@@ -226,7 +273,7 @@ async function addPickedFiles(input, panel, rerender) {
 // extraSections: [async (panel) => void], used by the sources step.
 export async function renderComicsSettings(panel, ctx, { extraSections = [] } = {}) {
   if (!panel) return;
-  const state = settingsRequests.get(panel) || { revision: 0 };
+  const state = settingsRequests.get(panel) || { revision: 0, adultEpoch: 0, adultSave: null, adultValue: null };
   settingsRequests.set(panel, state);
   const revision = ++state.revision;
   // Feature settings own a dedicated tab panel; a response from a previous
@@ -239,6 +286,11 @@ export async function renderComicsSettings(panel, ctx, { extraSections = [] } = 
       if (picker) {
         await addPickedFiles(picker, panel, () => renderComicsSettings(panel, ctx, { extraSections }));
         if (panel.isConnected) ctx.refreshLibrary?.();
+        return;
+      }
+      const adult = event.target.closest("[data-comics-filter-adult]");
+      if (adult) {
+        await saveAdultFilter(panel, adult, state);
         return;
       }
       const box = event.target.closest("[data-comics-enabled]");
@@ -312,22 +364,33 @@ export async function renderComicsSettings(panel, ctx, { extraSections = [] } = 
       return undefined;
     });
   }
-  const settings = await comicsApi.settings().catch(() => null);
+  const adultEpoch = state.adultEpoch;
+  let settings = await comicsApi.settings().catch(() => null);
+  const settingsKnown = Boolean(settings);
+  const reconcileAdultRead = async () => {
+    const pending = state.adultSave;
+    if (pending) await pending.catch(() => {});
+    if ((pending || adultEpoch !== state.adultEpoch) && typeof state.adultValue === "boolean")
+      settings = { ...settings, showAdult: state.adultValue };
+  };
+  await reconcileAdultRead();
   if (!isCurrent()) return false;
-  if (settings) setComicsEnabled(settings.enabled !== false);
-  if (!comicsEnabled()) return replaceFocusedMarkup(panel, comicsSwitchMarkup(false));
+  if (settingsKnown) setComicsEnabled(settings.enabled !== false);
+  if (!comicsEnabled()) return replaceFocusedMarkup(panel, comicsSwitchMarkup(false) + adultFilterMarkup(settings));
   let folders;
   try { folders = await comicsApi.folders(); }
   catch (error) {
-    if (isCurrent()) replaceFocusedMarkup(panel, `${comicsSwitchMarkup(true)}<p class="is-error">${escapeHtml(error.message)}</p>`);
+    await reconcileAdultRead();
+    if (isCurrent()) replaceFocusedMarkup(panel, `${comicsSwitchMarkup(true)}${adultFilterMarkup(settings)}<p class="is-error">${escapeHtml(error.message)}</p>`);
     return false;
   }
+  await reconcileAdultRead();
   if (!isCurrent()) return false;
   // Extra source settings may contain drafts owned by their own controller.
   const extraBefore = panel.querySelector(".comics-settings__extra");
   const focus = panel.ownerDocument.activeElement;
   if (extraBefore?.contains(focus) && focus.matches('input, textarea, [contenteditable="true"]')) return false;
-  replaceFocusedMarkup(panel, `${comicsSwitchMarkup(true)}${importCardMarkup()}${foldersMarkup(folders)}<div class="comics-settings__extra"></div>`);
+  replaceFocusedMarkup(panel, `${comicsSwitchMarkup(true)}${adultFilterMarkup(settings)}${importCardMarkup()}${foldersMarkup(folders)}<div class="comics-settings__extra"></div>`);
   void mountImport(panel.querySelector("[data-mihon-import]"), ctx);
   const extra = panel.querySelector(".comics-settings__extra");
   for (const section of extraSections) {

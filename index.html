@@ -47,6 +47,7 @@
     <link rel="icon" href="/icon.svg?v=2" type="image/svg+xml" sizes="any" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2" sizes="180x180" />
     <link rel="manifest" href="/site.webmanifest?v=2" />
+    <link rel="preload" href="/frontend/fonts/inter/InterVariable.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/ui.css" />
     <link rel="stylesheet" href="/calendar.css" />
@@ -57,7 +58,7 @@
     </style>
   </head>
   <body>
-    <div class="app-shell">
+    <div class="app-shell" data-active-view="home">
       <aside id="app-primary-nav" class="app-sidebar" aria-label="Primary navigation" data-i18n-aria-label="Primary navigation">
         <div class="sidebar-head">
           <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-label="Expand navigation" aria-expanded="false" aria-controls="app-primary-nav" title="Expand navigation" data-i18n-title="Expand navigation" data-i18n-aria-label="Expand navigation">
@@ -94,7 +95,7 @@
           <div class="nav-settings-actions">
             <button class="nav-btn" data-view="settings" title="Settings" aria-label="Settings" data-i18n-title="Settings" data-i18n-aria-label="Settings">
               <span class="nav-key">07</span>
-              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h10"/><circle cx="17" cy="7" r="2"/><path d="M20 7h0"/><path d="M4 17h3"/><circle cx="10" cy="17" r="2"/><path d="M13 17h7"/><path d="M4 12h6"/><circle cx="13" cy="12" r="2"/><path d="M16 12h4"/></svg></span>
+              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m10 3-.7 2.5-2 .9L5 5.2 3.2 8.3 5 10v4l-1.8 1.7L5 18.8l2.3-1.2 2 .9L10 21h4l.7-2.5 2-.9 2.3 1.2 1.8-3.1L19 14v-4l1.8-1.7L19 5.2l-2.3 1.2-2-.9L14 3z"/><circle cx="12" cy="12" r="3"/></svg></span>
               <span class="nav-label" data-i18n="SETTINGS">SETTINGS</span>
             </button>
             <button id="sidebar-notifications" class="nav-notification-btn" type="button" aria-label="Notifications" title="Notifications" aria-haspopup="true" aria-expanded="false" aria-controls="app-notifications-popover">
@@ -405,7 +406,7 @@
         <section id="view-library" class="view">
           <div class="lib-page">
             <h1 class="ui-visually-hidden" data-i18n="Library">Library</h1>
-            <aside class="lib-status-sidebar" aria-label="Filter Library by status">
+            <aside hidden class="lib-status-sidebar" aria-label="Filter Library by status">
               <h2 class="lib-status-sidebar__heading">MY LISTS</h2>
               <div id="library-status-filter" class="lib-status-list" role="group" aria-label="Watch status">
                 <button class="lib-status-option" type="button" data-library-status="any" aria-pressed="true"><span>All statuses</span><span class="lib-status-count" data-library-status-count="any"></span></button>
@@ -431,7 +432,7 @@
                 <label class="ui-search lib-search">
                   <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
                   <span class="ui-visually-hidden" data-i18n="Filter your library">Filter your library</span>
-                  <input id="library-search" class="ui-search__input" type="search" placeholder="Filter your library" autocomplete="off" data-i18n-placeholder="Filter your library" />
+                  <input id="library-search" class="ui-search__input" type="search" placeholder="Filter Library or paste magnet" autocomplete="off" data-i18n-placeholder="Filter Library or paste magnet" />
                 </label>
                 <label class="learn-select lib-sort"><span data-i18n="Sort">Sort</span>
                   <select id="library-sort">
@@ -444,7 +445,10 @@
                     <option value="progress">Most progress</option>
                   </select>
                 </label>
-                <button id="library-add-magnet" class="ui-btn ui-btn--secondary ui-btn--sm" type="button">Add magnet</button>
+                <label class="learn-select lib-sort"><span data-i18n="Status">Status</span><select id="library-status-select" aria-label="Library status" data-i18n-aria-label="Library status">
+                  <option value="any">All statuses</option><option value="CURRENT">Watching</option><option value="COMPLETED">Completed</option><option value="PLANNING">Planning</option><option value="PAUSED">Paused</option><option value="DROPPED">Dropped</option><option value="REPEATING">Rewatching</option>
+                </select></label>
+                <button id="library-add-magnet" class="ui-btn ui-btn--secondary ui-btn--sm" type="button" data-i18n="Add magnet">Add magnet</button>
                 <div class="lib-more">
                   <button id="library-more" class="ui-icon-btn" type="button" aria-label="More library actions" aria-haspopup="menu" aria-expanded="false" aria-controls="library-more-menu" data-i18n-aria-label="More library actions"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg></button>
                   <div id="library-more-menu" class="ui-menu lib-menu" role="menu" aria-labelledby="library-more" hidden>
@@ -457,6 +461,7 @@
                 </div>
               </div>
             </div>
+            <section id="library-magnet-preview" class="lib-magnet-preview" hidden aria-label="Magnet contents"><p id="library-magnet-feedback" role="status" aria-live="polite"></p><div id="library-magnet-files"></div><div id="library-magnet-actions"></div></section>
             <section id="library-continue" class="lib-continue" aria-label="Continue watching" hidden data-i18n-aria-label="Continue watching"></section>
             <div id="library-list" class="ui-grid lib-grid" aria-live="polite"></div>
             <section id="library-recommendations" class="library-recommendations-section" aria-label="Recommended next" data-i18n-aria-label="Recommended next"></section>
@@ -479,6 +484,7 @@
 
         <section id="view-settings" class="view">
           <div class="learn-page settings-page">
+            <button id="settings-return-title" type="button" class="ui-btn ui-btn--secondary ui-btn--sm" hidden data-i18n="Back to title">Back to title</button>
             <div id="settings-tabs" class="ui-tabs learn-tabs" role="tablist" aria-label="Settings" data-i18n-aria-label="Settings">
               <button id="settings-tab-general" class="ui-tab" type="button" role="tab" data-value="general" aria-selected="true" aria-controls="settings-panel-general" tabindex="0" data-i18n="General">General</button>
 
@@ -968,6 +974,7 @@
     <div id="library-context-menu" class="ui-menu library-context-menu" role="menu" aria-label="Title actions" hidden data-i18n-aria-label="Title actions">
       <button class="ui-menu__item" type="button" role="menuitem" data-library-action="mark-watched">Mark as watched</button>
       <div class="library-season-actions" data-library-season-actions hidden></div>
+      <div class="library-magnet-actions" data-library-magnet-actions hidden></div>
       <button class="ui-menu__item" type="button" role="menuitem" data-library-action="custom-image" data-i18n="Choose a poster image">Choose a poster image</button>
       <button class="ui-menu__item" type="button" role="menuitem" data-library-action="fetch-image" data-i18n="Find another poster">Find another poster</button>
       <button class="ui-menu__item" type="button" role="menuitem" data-library-action="rename" data-i18n="Rename">Rename</button>

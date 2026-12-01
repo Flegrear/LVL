@@ -44,7 +44,19 @@ export function relatedVideoTitles(a, b) {
 export function createVideoComics({ db, now = Date.now, local, linked }) {
   db.exec(`CREATE TABLE IF NOT EXISTS comic_video_links (work_id TEXT NOT NULL, video_id TEXT NOT NULL, video_type TEXT NOT NULL, video_title TEXT NOT NULL,
       origin INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, PRIMARY KEY (work_id, video_id));
-    CREATE TABLE IF NOT EXISTS comic_source_titles (work_id TEXT PRIMARY KEY, video_id TEXT NOT NULL, cover_url TEXT NOT NULL DEFAULT '', cover_source TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`);
+    CREATE TABLE IF NOT EXISTS comic_source_titles (work_id TEXT PRIMARY KEY, video_id TEXT NOT NULL, cover_url TEXT NOT NULL DEFAULT '', cover_source TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+    -- Local presentation association only; never rewrites a work ID or adds a
+    -- comic.library/sync claim. Distinct from the file-ownership match table.
+    CREATE TABLE IF NOT EXISTS comic_source_anilist_matches (
+      work_id TEXT PRIMARY KEY, anilist_id INTEGER NOT NULL, matched_at INTEGER NOT NULL
+    );
+    -- Separate explicit source-information choice, bound to one exact existing
+    -- linked provider title and its verified signed repository generation.
+    -- This is local presentation state, not a synced comic.library work.
+    CREATE TABLE IF NOT EXISTS comic_source_info_optins (
+      work_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, manga_path TEXT NOT NULL,
+      proof TEXT NOT NULL, link_revision INTEGER NOT NULL, accepted_at INTEGER NOT NULL
+    )`);
   const q = {
     linksOf: db.prepare("SELECT * FROM comic_video_links WHERE video_id = ?"),
     origins: db.prepare("SELECT * FROM comic_video_links WHERE origin = 1"),
@@ -59,9 +71,38 @@ export function createVideoComics({ db, now = Date.now, local, linked }) {
     addTitle: db.prepare("INSERT OR IGNORE INTO comic_source_titles (work_id, video_id, created_at) VALUES (?, ?, ?)"),
     cover: db.prepare("UPDATE comic_source_titles SET cover_url = ?, cover_source = ? WHERE work_id = ?"),
     usedBy: db.prepare("SELECT DISTINCT work_id FROM comic_work_sources WHERE kind = ? AND source_id = ? AND manga_id = ?"),
+    sourceMatch: db.prepare("SELECT anilist_id FROM comic_source_anilist_matches WHERE work_id = ?"),
+    setSourceMatch: db.prepare(`INSERT INTO comic_source_anilist_matches (work_id, anilist_id, matched_at)
+      SELECT ?, ?, ? WHERE EXISTS (
+        SELECT 1 FROM comic_source_titles t JOIN comic_local_titles l ON l.id = t.work_id
+        WHERE t.work_id = ? AND l.status <> 'NONE'
+          AND EXISTS (SELECT 1 FROM comic_work_sources s WHERE s.work_id = t.work_id AND s.kind = 'ext')
+          AND NOT EXISTS (SELECT 1 FROM comic_files f WHERE f.work_id = t.work_id)
+      ) ON CONFLICT(work_id) DO UPDATE SET anilist_id = excluded.anilist_id, matched_at = excluded.matched_at`),
+    clearSourceMatch: db.prepare("DELETE FROM comic_source_anilist_matches WHERE work_id = ?"),
+    sourceInfo: db.prepare("SELECT source_id, manga_path, proof, link_revision FROM comic_source_info_optins WHERE work_id = ?"),
+    setSourceInfo: db.prepare(`INSERT INTO comic_source_info_optins (work_id, source_id, manga_path, proof, link_revision, accepted_at)
+      SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (
+        SELECT 1 FROM comic_source_titles t JOIN comic_local_titles l ON l.id = t.work_id
+        WHERE t.work_id = ? AND l.status <> 'NONE'
+          AND EXISTS (SELECT 1 FROM comic_work_sources s WHERE s.work_id = t.work_id
+            AND s.kind = 'ext' AND s.source_id = ? AND s.manga_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM comic_files f WHERE f.work_id = t.work_id)
+      ) ON CONFLICT(work_id) DO UPDATE SET source_id = excluded.source_id,
+        manga_path = excluded.manga_path, proof = excluded.proof,
+        link_revision = excluded.link_revision, accepted_at = excluded.accepted_at`),
   };
   const sourceCount = (workId) => linked.list(workId).length;
   const isSourceTitle = (workId) => Boolean(q.title.get(String(workId)));
+  // An errored archive is still owned: a source-only metadata match must not
+  // bypass the legacy file match/migration path by ignoring unreadable files.
+  const eligibleSourceMatch = (workId) => {
+    const owner = String(workId);
+    const row = /^local-[0-9a-f]{12}$/.test(owner) ? local.localTitle(owner) : null;
+    return Boolean(row && row.status !== NOT_IN_LIBRARY && isSyncableSourceTitleKey(row.series_key)
+      && isSourceTitle(owner) && !local.hasLocalFiles(owner)
+      && linked.list(owner).some((link) => link.kind === "ext"));
+  };
 
   // The page's draft: a source title for this video with no sources yet (made when asked).
   function draftFor(video, { create = false } = {}) {
@@ -120,6 +161,48 @@ export function createVideoComics({ db, now = Date.now, local, linked }) {
   return {
     draftFor, comicsFor, originOf, linkTarget, linkedFirst, isSourceTitle,
     sourceTitle: (workId) => q.title.get(String(workId)) || null,
+    eligibleSourceMatch,
+    sourceInfoReceipt(workId) {
+      const owner = String(workId);
+      if (!eligibleSourceMatch(owner)) return null;
+      const stored = q.sourceInfo.get(owner);
+      if (!stored || !/^[0-9a-f]{64}$/.test(String(stored.proof))
+        || Number(stored.link_revision) !== Number(linked.revision?.(owner) ?? 0)) return null;
+      const link = linked.list(owner).find((item) => item.kind === "ext"
+        && item.sourceId === stored.source_id && item.mangaId === stored.manga_path);
+      return link ? { sourceId: stored.source_id, mangaPath: stored.manga_path,
+        proof: stored.proof, link } : null;
+    },
+    saveSourceInfo(workId, verified) {
+      const owner = String(workId);
+      if (!eligibleSourceMatch(owner) || !verified
+        || !/^[0-9a-f]{64}$/.test(String(verified.proof || ""))) return null;
+      const link = linked.list(owner).find((item) => item.kind === "ext"
+        && item.sourceId === verified.sourceId && item.mangaId === verified.mangaPath);
+      if (!link) return null;
+      const wrote = q.setSourceInfo.run(owner, verified.sourceId, verified.mangaPath,
+        verified.proof, linked.revision?.(owner) ?? 0, now(),
+        owner, verified.sourceId, verified.mangaPath).changes;
+      return wrote ? { workId: owner, sourceInfo: true } : null;
+    },
+    matchedAnilistId: (workId) => {
+      if (!eligibleSourceMatch(workId)) return null;
+      const id = q.sourceMatch.get(String(workId))?.anilist_id;
+      return Number.isSafeInteger(id) && id > 0 && id <= 9_999_999_999 ? id : null;
+    },
+    // Only a local display association changes. Existing reader progress,
+    // local status, source link, saved cover, files and AniList Library stay put.
+    matchSourceTitle(workId, anilistId) {
+      const owner = String(workId);
+      if (!eligibleSourceMatch(owner)) return null;
+      if (anilistId === null) q.clearSourceMatch.run(owner);
+      else {
+        if (!Number.isSafeInteger(anilistId) || anilistId < 1 || anilistId > 9_999_999_999)
+          throw new Error("Invalid AniList identifier");
+        if (!q.setSourceMatch.run(owner, anilistId, now(), owner).changes) return null;
+      }
+      return { workId: owner, matchedAnilistId: anilistId };
+    },
     // A comic imported from Mihon that AniList doesn't have (no video): its cover comes from the source.
     importTitle(workId, { cover = "", sourceId = "" } = {}) {
       q.addTitle.run(String(workId), "", now());

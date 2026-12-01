@@ -83,12 +83,16 @@ async function foxDesktopPages(site, path) {
 // integrity token and a per-chapter access token, like the extension does.
 const KAGANE_INTEGRITY = new Map(); // base -> { token, exp }
 async function kaganeIntegrity(site) {
-  const known = KAGANE_INTEGRITY.get(site.base);
+  const key = site.sessionKey();
+  const known = KAGANE_INTEGRITY.get(key);
   if (known && known.exp - 30_000 > Date.now()) return known.token;
   await site.send(`${site.base}/`).catch(() => null);
   const data = (await site.ok(`${site.base}/api/integrity`, { json: "", accept: "application/json" })).json();
   if (!data?.token) throw fail("Kagane didn't give a reading token");
-  KAGANE_INTEGRITY.set(site.base, { token: String(data.token), exp: Number(data.exp) * 1000 || Date.now() + 5 * 60_000 });
+  if (site.sessionKey() !== key) throw fail("Source session changed while reading");
+  for (const [id, value] of KAGANE_INTEGRITY) if (value.exp <= Date.now()) KAGANE_INTEGRITY.delete(id);
+  if (KAGANE_INTEGRITY.size >= 32) KAGANE_INTEGRITY.delete(KAGANE_INTEGRITY.keys().next().value);
+  KAGANE_INTEGRITY.set(key, { token: String(data.token), exp: Number(data.exp) * 1000 || Date.now() + 5 * 60_000 });
   return String(data.token);
 }
 const KAGANE_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

@@ -1,7 +1,8 @@
 import { buttonMarkup, escapeHtml, refreshImages, toast } from "../ui/ui.js";
 import { t } from "../ui/ui-i18n.js";
 import { comicsApi } from "./comics-api.js";
-import { readSourceChoice, reconcileFavoriteSource, sourceChoice, sourceChoices, watchFavoriteSource } from "./comics-source-filter.js";
+import { readSourceChoice, reconcileFavoriteSource, selectFavoriteSource, sourceChoice, sourceChoices, watchFavoriteSource } from "./comics-source-filter.js";
+import { favoriteSourceLabels } from "./comics-sources.js";
 
 export function createProviderSession(fetchPage) {
   let revision = 0;
@@ -61,47 +62,103 @@ const card = (item, opened) => `<article class="comic-provider-card"><div class=
     "data-provider-add": item.path,
   } })}</div></article>`;
 
-export const providerBrowserMarkup = () => `<section class="comic-provider" data-comic-provider aria-label="${escapeHtml(t("Browse a source"))}">
+export const providerBrowserMarkup = ({ standalone = false } = {}) => `<section class="comic-provider" data-comic-provider aria-label="${escapeHtml(t("Browse a source"))}">
   <div class="comic-provider__header"><h2>${escapeHtml(t("Browse a source"))}</h2><span>${escapeHtml(t("Choose a provider to see its titles."))}</span></div>
-  <div class="comic-provider__tools"><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm comic-provider__choose-source" data-provider-open-filter>${escapeHtml(t("Select source in filters"))}</button>
+  <div class="comic-provider__tools">${standalone
+    ? `<label class="comic-provider__standalone-source">${escapeHtml(t("Source"))}<select data-provider-source-select aria-label="${escapeHtml(t("Choose source"))}"><option value="">${escapeHtml(t("Loading…"))}</option></select></label>`
+    : `<button type="button" class="ui-btn ui-btn--ghost ui-btn--sm comic-provider__choose-source" data-provider-open-filter>${escapeHtml(t("Select source in filters"))}</button>`}
   <div class="comic-provider__modes" role="group" aria-label="${escapeHtml(t("Browse mode"))}">
   ${["popular", "latest", "search"].map((mode) => `<button type="button" class="ui-btn ui-btn--sm ui-btn--ghost" data-provider-mode="${mode}" aria-pressed="${mode === "popular"}">${escapeHtml(t(({ popular: "Popular", latest: "Latest", search: "Search" })[mode]))}</button>`).join("")}</div>
   <form data-provider-query role="search" hidden><input type="search" maxlength="80" aria-label="${escapeHtml(t("Search this source"))}" placeholder="${escapeHtml(t("Search this source"))}" /><button type="submit" class="ui-btn ui-btn--primary ui-btn--sm">${escapeHtml(t("Search"))}</button></form></div>
-  <p class="comic-provider__status" role="status" aria-live="polite"></p><div class="comic-provider__grid"></div>
+  <p class="comic-provider__status" role="status" aria-live="polite"></p>${standalone ? `
+  <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-provider-retry hidden>${escapeHtml(t("Try again"))}</button>
+  <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-provider-retry-sources hidden>${escapeHtml(t("Try again"))}</button>
+  <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" data-provider-manage-sources hidden>${escapeHtml(t("Add favorite sources in Settings › Comics."))}</button>` : ""}
+  <div class="comic-provider__grid"></div>
   <div class="comic-provider__footer"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-provider-more hidden>${escapeHtml(t("Load more"))}</button></div>
   </section>`;
 
-export function mountProviderBrowser(section, ctx) {
+export function mountProviderBrowser(section, ctx, { standalone = false, isCurrent = () => true } = {}) {
   if (!section) return;
+  // The existing Android panel still calls this favorite-only browser. Route
+  // just that mounted Sources panel to the new full directory, without
+  // changing the desktop provider or the caller's synchronous disposal API.
+  if (standalone && section.closest('.desktop-comics-panel[data-comics-tab="sources"]')) {
+    const holder = section.parentElement;
+    let disposed = false;
+    let cleanup = null;
+    void import("./desktop-comics-sources.js").then(({ mountDesktopComicsSources }) => {
+      if (disposed || !holder?.isConnected || !isCurrent()) return;
+      cleanup = mountDesktopComicsSources(holder, ctx, { isCurrent });
+    }).catch((error) => {
+      if (!disposed && section.isConnected && isCurrent()) {
+        const message = section.querySelector(".comic-provider__status");
+        if (message) message.textContent = String(error?.message || t("Couldn't load sources."));
+      }
+    });
+    return {
+      dispose() { disposed = true; cleanup?.(); },
+      // The Android directory independently owns the single pull-refresh
+      // listener after it mounts; do not issue a second catalog fetch.
+      refresh() {},
+    };
+  }
   const queryForm = section.querySelector("[data-provider-query]");
   const status = section.querySelector(".comic-provider__status");
   const grid = section.querySelector(".comic-provider__grid");
   const more = section.querySelector("[data-provider-more]");
+  const retry = section.querySelector("[data-provider-retry]");
+  const retrySources = section.querySelector("[data-provider-retry-sources]");
+  const manageSources = section.querySelector("[data-provider-manage-sources]");
   const session = createProviderSession((params) => comicsApi.providerBrowse(params));
   let sources = new Map();
   let selectedSource = readSourceChoice();
   let favoritesLoaded = false;
   let favoriteRevision = 0;
+  let favoriteError = "";
   let generation = 0;
+  let choiceInitialized = false;
+  const sourceSelect = standalone ? section.querySelector("[data-provider-source-select]") : null;
   const localListeners = new AbortController();
   const opened = new Map();
   const currentSource = () => sources.get(selectedSource);
+  const active = () => section.isConnected && sourceLifecycle.isActive() && isCurrent();
+  const paintSelect = () => {
+    if (!sourceSelect) return;
+    const choices = sourceChoices([...sources.values()]);
+    const labels = favoriteSourceLabels(choices);
+    const markup = choices.length
+      ? choices.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(labels.get(String(item.id)))}</option>`).join("")
+      : `<option value="">${escapeHtml(t(favoritesLoaded ? "No favorite sources yet" : "Loading…"))}</option>`;
+    if (sourceSelect.dataset.options !== markup) {
+      sourceSelect.innerHTML = markup;
+      sourceSelect.dataset.options = markup;
+    }
+    sourceSelect.disabled = !choices.length;
+    if (choices.length && choices.some((item) => String(item.id) === selectedSource))
+      sourceSelect.value = selectedSource;
+  };
   const paint = () => {
-    if (!section.isConnected) return;
+    if (!active()) return;
+    paintSelect();
     const state = session.snapshot();
     for (const mode of section.querySelectorAll("[data-provider-mode]")) mode.setAttribute("aria-pressed", String(mode.dataset.providerMode === state.mode));
     queryForm.hidden = state.mode !== "search";
     const source = currentSource();
-    const summary = state.error || (state.loading ? t("Loading…") : !sources.size && favoritesLoaded ? t("Add favorite sources in Settings › Comics.") :
+    const summary = favoriteError || state.error || (state.loading ? t("Loading…") : !sources.size && favoritesLoaded ? t("Add favorite sources in Settings › Comics.") :
       !source ? t("Choose a source to browse.") : state.loaded ? t("{count} titles", { count: state.items.length }) : t("Choose Popular, Latest or Search."));
     status.textContent = [summary, ...(!state.loading && !state.error ? [state.warning, state.compatibilityWarning].filter(Boolean) : [])].join(" ");
-    status.classList.toggle("is-error", Boolean(state.error));
+    status.classList.toggle("is-error", Boolean(state.error || favoriteError));
+    if (retry) retry.hidden = !state.error || state.loading;
+    if (retrySources) retrySources.hidden = !favoriteError;
+    if (manageSources) manageSources.hidden = !favoritesLoaded || sources.size > 0;
     grid.innerHTML = state.items.map((item) => card(item, opened.get(`${state.sourceId}\n${item.path}`) || item.workId)).join("");
     more.hidden = !state.hasNextPage || Boolean(state.error);
     more.disabled = state.loading;
     refreshImages(grid);
   };
   const load = async (append = false) => {
+    if (!active()) return;
     if (!currentSource()) return paint();
     const mode = section.querySelector("[data-provider-mode][aria-pressed=true]")?.dataset.providerMode || "popular";
     const query = queryForm.querySelector("input").value.trim();
@@ -115,11 +172,15 @@ export function mountProviderBrowser(section, ctx) {
     const promise = append ? session.more() : session.load({ sourceId: selectedSource, mode, query });
     paint();
     await promise;
-    if (request === generation && sourceLifecycle.isActive()) paint();
+    if (request === generation && active()) paint();
   };
   const applyChoice = (id, { fromFavorites = false } = {}) => {
-    const next = sourceChoice(id, [...sources.values()]);
-    if (!fromFavorites && next === selectedSource) return;
+    const options = [...sources.values()];
+    const next = sourceChoice(id, options) || (standalone ? String(options[0]?.id || "") : "");
+    // Desktop's existing source picker refreshes after an authoritative
+    // favorites reload; Android standalone avoids duplicate equivalent loads.
+    if (next === selectedSource && (standalone ? choiceInitialized : !fromFavorites)) { paint(); return; }
+    choiceInitialized = true;
     selectedSource = next;
     ++generation;
     session.reset({ sourceId: selectedSource, mode: session.snapshot().mode });
@@ -132,22 +193,45 @@ export function mountProviderBrowser(section, ctx) {
       ++favoriteRevision;
       sources = new Map(sourceChoices(event.detail.favorites).map((item) => [String(item.id), item]));
       favoritesLoaded = true;
+      favoriteError = "";
     }
-    if (favoritesLoaded) applyChoice(event.detail?.sourceId || "");
+    if (favoritesLoaded && active()) applyChoice(event.detail?.sourceId || "");
   };
   const sourceLifecycle = watchFavoriteSource(section, onSourceChanged, () => {
     localListeners.abort();
     ++generation;
     session.reset({ sourceId: "", mode: session.snapshot().mode });
   });
-  const initialFavoritesRevision = favoriteRevision;
-  comicsApi.favorites().then(({ favorites = [] }) => {
-    if (!sourceLifecycle.isActive() || initialFavoritesRevision !== favoriteRevision) return;
-    sources = new Map(sourceChoices(favorites).map((item) => [String(item.id), item]));
-    favoritesLoaded = true;
-    applyChoice(reconcileFavoriteSource([...sources.values()]), { fromFavorites: true });
-  }).catch((error) => { if (sourceLifecycle.isActive()) status.textContent = error.message; });
+  const fetchFavorites = () => {
+    if (!active()) return;
+    const revision = favoriteRevision;
+    favoriteError = "";
+    paint();
+    void comicsApi.favorites().then(({ favorites = [] }) => {
+      if (!active() || revision !== favoriteRevision) return;
+      sources = new Map(sourceChoices(favorites).map((item) => [String(item.id), item]));
+      favoritesLoaded = true;
+      applyChoice(reconcileFavoriteSource([...sources.values()]), { fromFavorites: true });
+    }).catch((error) => {
+      if (!active() || revision !== favoriteRevision) return;
+      favoriteError = error?.message || t("Couldn't load sources.");
+      paint();
+    });
+  };
+  fetchFavorites();
   section.addEventListener("click", async (event) => {
+    if (!active()) return;
+    if (event.target.closest("[data-provider-retry-sources]")) return fetchFavorites();
+    if (event.target.closest("[data-provider-retry]")) return void load();
+    if (event.target.closest("[data-provider-manage-sources]")) {
+      if (Boolean(globalThis.LvlAndroid) || /\bLVL-Android\//.test(globalThis.navigator?.userAgent || "")) {
+        ctx?.switchView?.("comics", { query: "?tab=sources", historyMode: "push" });
+        return;
+      }
+      ctx?.switchView?.("settings");
+      section.ownerDocument.querySelector("#settings-tab-comics")?.click();
+      return;
+    }
     if (event.target.closest("[data-provider-open-filter]")) {
       const home = section.closest(".comics-home-body");
       const disclosure = home?.querySelector(".phone-catalog-disclosure");
@@ -156,7 +240,7 @@ export function mountProviderBrowser(section, ctx) {
       const source = home?.querySelector("[data-comic-browser-source-filter] summary");
       if (!source) {
         status.textContent = t(!favoritesLoaded ? "Comics filters are still loading."
-          : !sources.size ? "Add favorite sources in Settings › Comics." : "Comics filters are still loading.");
+          : !sources.size ? (Boolean(globalThis.LvlAndroid) ? "Choose favorites in Comics › Sources." : "Add favorite sources in Settings › Comics.") : "Comics filters are still loading.");
         return;
       }
       source?.focus({ preventScroll: true });
@@ -184,13 +268,23 @@ export function mountProviderBrowser(section, ctx) {
     try {
       const reply = await comicsApi.providerAdd({ sourceId, path: item.path, title: item.title, cover: item.cover });
       opened.set(`${sourceId}\n${item.path}`, reply.workId);
-      if (!sourceLifecycle.isActive() || request !== generation || sourceId !== selectedSource) return;
+      if (!active() || request !== generation || sourceId !== selectedSource) return;
       paint();
       if (!section.isConnected) return;
       await ctx?.openFeatureTitle?.({ feature: "comics", item: reply.workId });
     } catch (error) { toast(error.message); button.disabled = false; }
   }, { signal: localListeners.signal });
-  queryForm.addEventListener("submit", (event) => { event.preventDefault(); void load(); }, { signal: localListeners.signal });
+  queryForm.addEventListener("submit", (event) => { event.preventDefault(); if (active()) void load(); }, { signal: localListeners.signal });
+  sourceSelect?.addEventListener("change", () => {
+    if (!active()) return;
+    selectFavoriteSource(sourceSelect.value, [...sources.values()]);
+  }, { signal: localListeners.signal });
   paint();
+  session.dispose = () => sourceLifecycle.dispose();
+  session.refresh = () => {
+    if (!active()) return;
+    if (favoriteError || !favoritesLoaded || !currentSource()) fetchFavorites();
+    else void load();
+  };
   return session;
 }

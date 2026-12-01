@@ -13,6 +13,8 @@ const REQUIRED_APP = Object.freeze(['app.js', 'index.html', 'server.js', 'packag
 const WINDOWS_BUILD = Object.freeze([
   'package-lock.json', 'launcher/Launcher.cs', 'launcher/LvlUpdater.cs',
   'launcher/LvlPopup.cs', 'runtime/update-apply.mjs',
+  'launcher/LvlSourceSandbox.cs', 'launcher/LvlSourceWebView.cs', 'launcher/LvlSourceCheck.cs',
+  'scripts/build-source-sandbox.mjs', 'scripts/build-popup.mjs',
   'runtime/windows-install-transaction.mjs', 'installer/notices.mjs',
   'installer/setup.iss', 'installer/build.ps1', 'installer/stage.mjs',
   'installer/verify.mjs', 'scripts/release-inputs.mjs',

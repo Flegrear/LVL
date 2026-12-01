@@ -132,6 +132,16 @@ export function normalizeHomeCategory(value, fallback = "all") {
   return HOME_CATEGORIES.some((category) => category.id === value) ? value : fallback;
 }
 
+// When a saved catalog answer was fetched: "today at 14:05", "30 Nov at 14:05"
+// or "earlier" when the time is unknown.
+export function savedWhen(at, { now = Date.now(), locale } = {}) {
+  const date = new Date(Number(at) || 0);
+  if (!(Number(at) > 0) || Number.isNaN(date.getTime())) return "earlier";
+  const time = date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  return date.toDateString() === new Date(now).toDateString()
+    ? `today at ${time}` : `${date.toLocaleDateString(locale, { day: "numeric", month: "short" })} at ${time}`;
+}
+
 export function categoryNoun(category) {
   return HOME_CATEGORIES.find((item) => item.id === category)?.noun || "titles";
 }
@@ -464,7 +474,7 @@ function libraryKind(item, animeIds) {
  * options.isInLibrary(meta): keeps saved titles out of "Discover".
  * Returns { category, hero: meta[], rows: [{ id, title, subtitle?, variant, ranked?, items }], total }.
  * Row variants: "poster" | "wide" (catalog metas) and "library" (Library items). ranked: true marks the
- * Top 10 row: a normal poster row whose cards carry a small position tag.
+ * Top 10 row, shown as a normal poster row in ranking order.
  */
 export function buildHomeFeed(catalog, { category = "all", seed = 0, isInLibrary = () => false, library = [], currentYear = new Date().getFullYear() } = {}) {
   const lists = catalogLists(catalog);
@@ -478,9 +488,9 @@ export function buildHomeFeed(catalog, { category = "all", seed = 0, isInLibrary
   const push = (row, min = 4) => {
     if (row.items.length >= min) rows.push(row);
   };
-  // A saved catalog can be served during upstream 504s/timeouts, and Cinemeta
-  // does not supply a weekly ranking timestamp. Keep this label truthful.
-  const topRow = (id, items, label) => ({ id, title: `Top ${items.length} ${label}`, subtitle: "Catalog ranking", variant: "poster", ranked: true, items });
+  // No "this week" claim: a saved catalog can be served during upstream
+  // 504s/timeouts, and Cinemeta does not supply a ranking date.
+  const topRow = (id, items, label) => ({ id, title: `Top ${items.length} ${label}`, variant: "poster", ranked: true, items });
 
   if (selected === "all") {
     push(topRow("top-tv", lists.tv.slice(0, TOP_LIMIT), "TV shows"), 3);

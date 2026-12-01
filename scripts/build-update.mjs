@@ -271,6 +271,7 @@ function changedEntries(repoRoot, oldCommit) {
 // dist/node_modules artifact) must fail closed as ordinary source-review errors.
 const reviewedNativeSources = new Set([
   "launcher/Launcher.cs", "launcher/LvlUpdater.cs", "launcher/LvlPopup.cs",
+  "launcher/LvlSourceSandbox.cs", "launcher/LvlSourceWebView.cs", "launcher/LvlSourceCheck.cs",
   "installer/build.ps1", "installer/notices.mjs", "installer/setup.iss",
   "installer/stage.mjs", "installer/verify.mjs",
   "runtime/update-apply.mjs", "runtime/windows-install-transaction.mjs",

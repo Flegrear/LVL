@@ -79,11 +79,21 @@ export async function anilistSettingsSection(holder, ctx) {
 }
 
 // Home "Comics" tab: newest chapters for titles you're reading.
-export async function newChaptersShelf(ctx) {
+export async function loadNewChapterUpdates(ctx, { signal } = {}) {
   const langs = sourceLanguages(ctx.preferences?.() || {}, {});
-  const response = await fetch(`/api/comics/updates?${new URLSearchParams({ langs: langs.join(",") })}`, { signal: AbortSignal.timeout(60_000) });
-  if (!response.ok) return "";
-  const { items = [] } = await response.json();
+  const timeout = AbortSignal.timeout(60_000);
+  const requestSignal = signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal || timeout;
+  const response = await fetch(`/api/comics/updates?${new URLSearchParams({ langs: langs.join(",") })}`, { signal: requestSignal });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.error || `Couldn't load updates (HTTP ${response.status})`);
+  if (!Array.isArray(payload.items)) throw new Error("Couldn't read chapter updates.");
+  return payload.items;
+}
+
+export async function newChaptersShelf(ctx) {
+  let items;
+  try { items = await loadNewChapterUpdates(ctx); }
+  catch { return ""; } // Home's optional shelf remains non-blocking.
   const cards = items.map((item) => comicCardMarkup(item.entry.work, ctx, { badge: t("Chapter {number}", { number: item.chapter.chapter }) })).filter(Boolean);
   return cards.length ? shelfMarkup({ id: "comics-new", title: t("New chapters"), cards }) : "";
 }

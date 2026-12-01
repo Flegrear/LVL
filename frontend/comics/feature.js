@@ -1,6 +1,8 @@
-// Comics, registered in frontend/features/registry.js. No sidebar
-// section: comics live in Home's top bar, the main Library (Comics filter and
-// "All"), Settings › Comics and title pages: a manga opens on its anime's title
+// Comics, registered in frontend/features/registry.js. Desktop keeps Comics
+// in Home's top bar, the main Library (Comics filter and "All"), Settings ›
+// Comics and title pages. Android adds a separate /comics four-section destination
+// that reuses the real saved Library and existing updates/provider/discovery APIs.
+// A manga opens on its anime's title
 // page with the Manga chip open, or on its own title page (/title?f=comics&item=…).
 // /comic?id=…&read=<file>&page=<n> is the reader, over whichever page opened it.
 import { toast } from "../ui/ui.js";
@@ -15,7 +17,7 @@ import { createReaderProgressQueue, orderedReaderSourceChoices, readerChapterPos
 import { canReplayReaderProgress, createReaderProgressJournal, matchesReaderProgressReceipt, readerProgressChainProof, reconcileReaderProgressGeneration } from "../reader/progress-journal.js";
 import { COMIC_SETTINGS_SECTIONS, COMIC_HOME_SECTIONS, COMIC_HOOKS, TITLE_SECTIONS } from "./comics-extensions.js";
 import { sourceLanguages } from "./comics-sources.js";
-import { flattenIndex, mergeSourceChapters } from "./comics-chapters.js";
+import { annotateMissingSourceChapters, flattenIndex, mergeSourceChapters } from "./comics-chapters.js";
 import { preloadChapterImages, requestChapterPreloadJson } from "./comics-chapter-preload.js";
 import { knownAnimeCatalog, matchLibraryAnime, openComic as openComicTitle } from "./comics-links.js";
 import { comicTitleSubject, comicTitles, loadComicTitle } from "./comics-title-subject.js";
@@ -196,7 +198,16 @@ export function resumeExpectation(search = "") {
 const comicUrl = (id, read, at = null) => `?id=${encodeURIComponent(id)}${read ? `&read=${read}${at === null || at === undefined ? "" : `&page=${Number(at) || 0}`}` : ""}`;
 
 function openComic(ctx, id, options) {
-  openedFrom = ctx.viewActive("library") ? "library" : "home";
+  // Keep the dedicated Comics destination highlighted when a saved
+  // Collection card, Discover result or Updates entry opens its title/reader.
+  openedFrom = ctx.viewActive("library") ? "library" : ctx.viewActive("comics") ? "comics" : "home";
+  // Workspace cards open their own Comics title, not an associated video.
+  // Legacy Home and Library retain their existing franchise navigation.
+  if (openedFrom === "comics") {
+    const key = comicKey(id);
+    if (key) return ctx.openFeatureTitle({ feature: "comics", item: key, ...options });
+    return;
+  }
   return openComicTitle(ctx, id, options);
 }
 
@@ -209,19 +220,45 @@ function readerData(id, ctx) {
     try { return await comicsApi.availability(id, sourceLanguages(ctx.preferences?.() || {}, known?.comic || {})); }
     catch { return null; }
   });
+  const chapterDisplayReady = loading.then(async (known) => {
+    const items = flattenIndex(known?.index);
+    const availability = await availabilityReady;
+    return annotateMissingSourceChapters(mergeSourceChapters(items, availability?.chapters || []), availability);
+  });
   page.data = {
     id,
     loaded: loading,
     availabilityReady,
     // The title page's list: the index plus chapters only the chosen sources have (0, 21.5).
-    chaptersReady: loading.then(async (known) => {
-      const items = flattenIndex(known?.index);
-      const availability = await availabilityReady;
-      return mergeSourceChapters(items, availability?.chapters || []);
-    }),
+    chapterDisplayReady,
+    chaptersReady: chapterDisplayReady.then(list => list.filter(item => !item.inferredMissing)),
     get comic() { return comicTitles.get(id)?.comic || {}; },
   };
   return page.data;
+}
+
+// Use the exact provider chapter already verified by the reader endpoint.
+// An extension's opaque IDs and cross-origin paths are not browser URLs.
+export function readerSourceSite(favorite, path) {
+  try {
+    const base = new URL(favorite?.baseUrl);
+    let address = String(path || "");
+    if (address.startsWith("/~r/")) address = decodeURIComponent(address.slice(4));
+    if (!/^https?:\/\//i.test(address) && !/^\/(?!\/)/.test(address)) return "";
+    const url = new URL(address, base);
+    if (!["https:", "http:"].includes(url.protocol) || url.origin !== base.origin || url.username || url.password) return "";
+    return url.href;
+  } catch { return ""; }
+}
+
+async function readerSourceAddress(availabilityReady, sourceId, readerId) {
+  if (!sourceId || sourceId === "local") return "";
+  const available = await availabilityReady;
+  const units = (available?.units || []).filter(unit => unit.id === readerId && unit.sourceId === sourceId);
+  const links = (available?.sources || []).filter(link => link.sourceId === sourceId && !link.error);
+  if (units.length !== 1 || links.length !== 1) return "";
+  const favorite = (await comicsApi.favorites()).favorites?.find(item => String(item.id) === sourceId);
+  return readerSourceSite(favorite, units[0].path) || readerSourceSite(favorite, links[0].mangaId);
 }
 
 function closeReader() {
@@ -434,9 +471,10 @@ async function prepareReader(section, ctx, route, isAllowed, target = null, targ
       page: info.pageRebased ? info.file?.progress?.page ?? 0 : route.page,
       comic: data.comic,
       chapter: currentChapter, volume: currentVolume, cascadeNotice,
-      chapters: chaptersReady,
+      chapters: data.chapterDisplayReady || chaptersReady,
       sourceUnits: data.availabilityReady,
       source: known.source || info.source || (route.read.startsWith("f") ? t("Your file") : ""),
+      sourceSite: readerSourceAddress(data.availabilityReady, verifiedSourceId, route.read).catch(() => ""),
       sources: currentChapter !== null || route.read.startsWith("ex-") ? async () => {
         if (!owns()) return [];
         const now = readerNames.get(readerNameKey(route.id, route.read)) || known;
@@ -755,8 +793,13 @@ function installEvents(ctx) {
     const control = event.target.closest("[data-comics-action]");
     if (control) {
       const action = control.dataset.comicsAction;
-      // Our own Home tab: goes through core's tab handling like a click would.
-      if (action === "browse") return document.querySelector("#home-tab-comics")?.click();
+      // Android's dedicated Comics route has Discover; desktop retains the
+      // original Home Comics tab and its existing search/browse controls.
+      if (action === "browse") {
+        if (document.querySelector('.nav-btn[data-view="comics"]'))
+          return ctx.switchView("comics", { query: "?tab=discover" });
+        return document.querySelector("#home-tab-comics")?.click();
+      }
       if (action === "retry") return ctx.switchView(ctx.viewActive("comic") ? "comic" : ctx.viewActive("library") ? "library" : "home", { historyMode: "replace" });
       return undefined;
     }
@@ -777,10 +820,34 @@ function installEvents(ctx) {
   });
 }
 
+// The desktop workspace is registered separately. Share the one
+// existing delegated Comics event handler; never install a competing listener.
+export { installEvents as installComicsEvents };
+
 export const comicsFeature = Object.freeze({
   id: "comics",
   styles: ["/frontend/comics/comics.css", "/frontend/reader/reader.css"],
-  translations: { es: COMICS_ES },
+  translations: { es: { ...COMICS_ES,
+    Collection: "Colección", Updates: "Actualizaciones", Discover: "Descubrir",
+    "Comics sections": "Secciones de cómics", Category: "Categoría",
+    Uncategorized: "Sin categoría", "New category": "Nueva categoría",
+    Create: "Crear", Rename: "Renombrar", Delete: "Eliminar",
+    "Confirm delete": "Confirmar eliminación", Save: "Guardar",
+    "Rename category": "Renombrar categoría", "Category for {title}": "Categoría de {title}",
+    "Categories are stored on this device only.": "Las categorías se guardan solo en este dispositivo.",
+    "Categories can't be changed on this device.": "No se pueden modificar categorías en este dispositivo.",
+    "Couldn't save categories on this device.": "No se pudieron guardar las categorías en este dispositivo.",
+    "Couldn't create a category on this device.": "No se pudo crear una categoría en este dispositivo.",
+    "Choose a unique category name.": "Elegí un nombre único para la categoría.",
+    "Deleting a category moves its comics to Uncategorized.": "Al eliminar una categoría, sus cómics pasan a Sin categoría.",
+    "No comics in this group.": "No hay cómics en este grupo.", Other: "Otros",
+    "Collection actions": "Acciones de colección",
+    "Manage categories": "Administrar categorías", "Select all": "Seleccionar todo",
+    "Remove from Collection": "Quitar de la colección", "selected": "seleccionados",
+    "comics from your Comics Library? Local files are kept.": "cómics de tu biblioteca? Los archivos locales se conservan.",
+    "The comic was not removed.": "El cómic no se quitó.",
+    "Chapter updates": "Actualizaciones de capítulos",
+  } },
   views: [{
     id: "comic", route: "/comic", label: "Comic", keepQuery: true, nav: false,
     navHighlight: () => openedFrom,

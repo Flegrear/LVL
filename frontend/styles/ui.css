@@ -7,10 +7,10 @@
  */
 
 :root {
-  /* Surfaces */
+  /* Surfaces. Resting fills are pure black; elements keep their outlines. -2 and -3 are hover, open and selected states. */
   --ui-bg: var(--black, #000);
-  --ui-bg-raised: var(--ink, #050505);
-  --ui-surface: #080808;
+  --ui-bg-raised: var(--ui-bg);
+  --ui-surface: var(--ui-bg);
   --ui-surface-2: var(--panel-2, #0d0d0d);
   --ui-surface-3: #121212;
   /* Raised source thumbnails retain their translucent Comics fallback. */
@@ -46,7 +46,7 @@
   /* Type */
   --ui-font-sans: var(--font-sans, sans-serif);
   --ui-font-mono: var(--font-mono, monospace);
-  --ui-type-card-title: 600 13px/1.3 var(--ui-font-sans);
+  --ui-type-card-title: 600 12px/1.3 var(--ui-font-sans);
   --ui-type-row-title: 500 15px/1.3 var(--ui-font-sans);
   /* Shape and depth */
   --ui-radius-xs: 4px;
@@ -341,8 +341,8 @@
   background-origin: border-box;
   transition: background-color var(--ui-medium) ease, border-color var(--ui-medium) ease;
 }
+/* Scrolled: a solid fill, with no line under the bar. */
 .ui-topbar.is-solid {
-  border-bottom-color: var(--ui-line);
   background-color: rgba(0, 0, 0, .94);
   background-image: none;
   -webkit-backdrop-filter: blur(14px);
@@ -480,7 +480,7 @@ select.ui-input option { background: var(--ui-surface-2); color: var(--ui-text);
   height: 22px;
   border: 1px solid var(--ui-line-hover);
   border-radius: var(--ui-radius-pill);
-  background: var(--ui-surface-3);
+  background: var(--ui-bg);
   transition: background-color var(--ui-fast) ease, border-color var(--ui-fast) ease;
 }
 .ui-switch__track::after {
@@ -593,7 +593,7 @@ input.ui-range:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2p
   color: var(--ui-bg);
   font: 700 10px/1 var(--ui-font-sans);
 }
-.ui-count--quiet { background: var(--ui-surface-3); color: var(--ui-text-2); box-shadow: inset 0 0 0 1px var(--ui-line-strong); }
+.ui-count--quiet { background: var(--ui-bg); color: var(--ui-text-2); box-shadow: inset 0 0 0 1px var(--ui-line-strong); }
 
 .ui-meta {
   display: flex;
@@ -657,7 +657,7 @@ input.ui-range:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2p
   border: 1px solid var(--ui-line-strong);
   border-bottom-width: 2px;
   border-radius: 5px;
-  background: var(--ui-surface-2);
+  background: var(--ui-bg);
   color: var(--ui-text-2);
   font: 600 11px/1 var(--ui-font-mono);
 }
@@ -724,12 +724,12 @@ input.ui-range:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2p
 .ui-card:hover .ui-card__shade,
 .ui-card:focus-within .ui-card__shade { opacity: 1; }
 .ui-card:hover .ui-card__media { box-shadow: 0 0 0 1px rgba(255, 255, 255, .22), var(--ui-shadow-1); }
-.ui-card__body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; max-width: 100%; padding: 10px 2px 0; }
+.ui-card__body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; max-width: 100%; padding: 10px 2px 0; text-align: center; }
 .ui-card__body.ui-card__hit:focus-visible { outline: 2px solid var(--ui-text); outline-offset: 3px; }
 .ui-card__body.ui-card__hit:hover .ui-card__title { text-decoration: underline; text-underline-offset: 2px; }
 .ui-card__title { min-width: 0; overflow: hidden; color: var(--ui-text); font: var(--ui-type-card-title); text-overflow: ellipsis; white-space: nowrap; }
 .ui-card__meta { display: block; min-width: 0; max-width: 100%; overflow: hidden; }
-.ui-card__meta .ui-meta { width: 100%; flex-wrap: nowrap; overflow: hidden; }
+.ui-card__meta .ui-meta { width: 100%; flex-wrap: nowrap; justify-content: center; overflow: hidden; }
 .ui-card__meta .ui-meta > * { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .ui-card__text {
   display: -webkit-box;
@@ -823,6 +823,14 @@ input.ui-range:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2p
   backdrop-filter: blur(8px);
 }
 .ui-card__rank ~ .ui-card__badge { top: 40px; }
+/* A blurred backdrop gives each element its own compositor layer. Hundreds of
+   card buttons and rank tags made every Home frame slow (Layerize took
+   100-350 ms per tab switch). Card buttons blur only while their card is
+   hovered or focused, and a darker fill stands in for the blur otherwise. */
+.ui-card .ui-icon-btn--glass { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(0, 0, 0, .68); }
+.ui-card:hover .ui-icon-btn--glass,
+.ui-card:focus-within .ui-icon-btn--glass { -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+.ui-card .ui-card__rank { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(0, 0, 0, .8); }
 
 .ui-grid {
   display: grid;
@@ -976,7 +984,8 @@ input.ui-range:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2p
   width: 44px;
   height: 44px;
   border-radius: 50%;
-  background: var(--ui-surface-3);
+  background: var(--ui-bg);
+  box-shadow: inset 0 0 0 1px var(--ui-line-strong);
   color: var(--ui-text);
 }
 .ui-empty__icon .ui-icon { width: 20px; height: 20px; }
@@ -1024,7 +1033,7 @@ input.ui-range:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2p
   padding: 12px 16px 12px 14px;
   border: 1px solid var(--ui-line-strong);
   border-radius: var(--ui-radius-md);
-  background: rgba(13, 13, 13, .97);
+  background: rgba(0, 0, 0, .97);
   color: var(--ui-text);
   font: 500 13px/1.4 var(--ui-font-sans);
   box-shadow: var(--ui-shadow-2);
@@ -1105,7 +1114,7 @@ input.ui-range:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2p
   padding: 14px 16px;
   border: 1px solid var(--ui-line-strong);
   border-radius: var(--ui-radius-lg);
-  background: rgba(14, 14, 14, .98);
+  background: rgba(0, 0, 0, .98);
   color: var(--ui-text-2);
   font: 400 13px/1.55 var(--ui-font-sans);
   text-align: left;
@@ -1147,7 +1156,7 @@ input.ui-range:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2p
     padding: 6px;
     border: 1px solid var(--ui-line-strong);
     border-radius: var(--ui-radius-lg);
-    background: #0f0f0f;
+    background: #000;
     color: var(--ui-text);
     box-shadow: var(--ui-shadow-2);
     overflow: auto;
@@ -1273,3 +1282,31 @@ dialog.ui-dialog::backdrop { background: rgba(0, 0, 0, .8); -webkit-backdrop-fil
   .ui-pip.is-running::after,
   .ui-toast { animation: none; }
 }
+
+/* See more… (frontend/ui/see-more.js). The script cuts the text itself, so a
+   painted element drops any CSS clamp; until then it is clamped to its lines. */
+[data-see-more]:not([data-see-more-ready]) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--see-more-lines, 3);
+  overflow: hidden;
+}
+[data-see-more][data-see-more-ready] {
+  display: block !important;
+  overflow: visible !important;
+  -webkit-line-clamp: unset !important;
+  max-height: none !important;
+}
+.see-more {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ui-text, #fff);
+  font: inherit;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.see-more:hover { text-decoration: underline; text-underline-offset: 3px; }
+.see-more:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 4px; }

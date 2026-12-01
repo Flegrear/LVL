@@ -60,15 +60,36 @@ export function connectHost(socketPath, connect = (target) => net.connect(target
   return proc;
 }
 
-export function createExtRunner({ home = runnerHome(), java = runnerJava(home), dataDir, spawnImpl = spawn, idleMs = IDLE_MS, log = console,
-  hostSocket = process.env.LVL_EXT_HOST_SOCKET || "", connectImpl = connectHost } = {}) {
+export function createExtRunner({ home, java, dataDir, spawnImpl = spawn, idleMs = IDLE_MS, log = console,
+  hostSocket = process.env.LVL_EXT_HOST_SOCKET || "", connectImpl = connectHost,
+  discoverHome = runnerHome, discoverJava = runnerJava, clock = Date.now } = {}) {
   let child = null, ready = null, nextId = 0, generation = null;
   let retiring = null, retirementTimer = null, idleTimer = null;
   let lastUsed = 0, lastError = "", cancelSupported = false, quarantinedHost = false;
   const pending = new Map();
   const stderr = [];
   const loaded = new Map();
-  const available = () => Boolean(dataDir && (hostSocket || (home && java)));
+  // Resolve the local distribution only when it is needed. A dev server
+  // started before the runner was built must not permanently advertise all
+  // extension-only sources as unsupported. Explicit null remains disabled
+  // (e.g. Android's host adapter); an admitted distribution is pinned.
+  const autoHome = home === undefined, autoJava = java === undefined;
+  let nextDiscovery = -Infinity;
+  const available = () => {
+    if (!dataDir) return false;
+    if (hostSocket) return true;
+    if (home && java) return true;
+    if ((!autoHome && !home) || (!autoJava && !java)) return false;
+    const now = clock();
+    if (now < nextDiscovery) return false;
+    nextDiscovery = now + 2000;
+    const foundHome = autoHome ? discoverHome() : home;
+    const foundJava = autoJava ? discoverJava(foundHome) : java;
+    if (!foundHome || !foundJava) return false;
+    home = foundHome;
+    java = foundJava;
+    return true;
+  };
 
   function settle(id, entry, error, value) {
     if (pending.get(id) !== entry) return;

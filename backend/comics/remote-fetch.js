@@ -10,6 +10,7 @@ import http from "node:http";
 import https from "node:https";
 import dns from "node:dns";
 import net from "node:net";
+import os from "node:os";
 import zlib from "node:zlib";
 import { createSiteCookieJar } from "./site-cookie-jar.js";
 
@@ -72,6 +73,38 @@ export function isPublicAddress(address) {
   if (first === 0x2001 && (words[1] === 0x0002 || (words[1] & 0xfff0) === 0x0010 || (words[1] & 0xfff0) === 0x0020))
     return false; // benchmarking and protocol-assignment ranges
   return !(first === 0x2001 && words[1] === 0x0db8); // documentation
+}
+
+// Global unicast is not necessarily remote: a host can have a public IPv6
+// address and neighbors on that same LAN. Reject directly attached subnets
+// as well as the reserved ranges above. Do not treat a default (/0) VPN
+// route as a LAN; a fresh interface snapshot is used at each socket admission.
+export function sourceAddressPolicy(interfaces = os.networkInterfaces) {
+  const blocked = new net.BlockList();
+  for (const entries of Object.values(interfaces())) for (const entry of entries || []) {
+    const address = String(entry.address || "").split("%")[0];
+    const family = net.isIP(address);
+    if (!family) continue;
+    const type = family === 4 ? "ipv4" : "ipv6";
+    blocked.addAddress(address, type);
+    const match = /\/(\d+)$/.exec(String(entry.cidr || ""));
+    const prefix = match ? Number(match[1]) : 0;
+    if (prefix > 0 && prefix <= (family === 4 ? 32 : 128)) blocked.addSubnet(address, prefix, type);
+  }
+  return address => {
+    if (!isPublicAddress(address)) return false;
+    const type = net.isIP(address) === 4 ? "ipv4" : "ipv6";
+    if (blocked.check(address, type)) return false;
+    // Treat the legacy IPv4-compatible form like its embedded IPv4 address.
+    if (type === "ipv6") {
+      const words = ipv6Words(address);
+      if (words && words.slice(0,5).every(word => word === 0) && (words[5] === 0 || words[5] === 0xffff)) {
+        const embedded = [words[6] >> 8, words[6] & 255, words[7] >> 8, words[7] & 255].join(".");
+        if (blocked.check(embedded, "ipv4")) return false;
+      }
+    }
+    return true;
+  };
 }
 
 export function checkUrl(value) {
@@ -255,16 +288,24 @@ function hasClientBoundFields(value, depth = 0) {
 }
 
 export function createRemoteFetch({ lookup = dns.lookup, transport = { http, https }, limits = {}, now = Date.now, userAgent = BROWSER_UA,
+  interfaces = os.networkInterfaces,
   sleep = null, verifyRepositoryMigration = null } = {}) {
   const config = { ...LIMITS, ...limits };
   const jar = createSiteCookieJar({ now });
   const pace = hostPacer({ gapMs: config.gapMs, perHost: config.perHost, now });
   // Validate even injected DNS implementations at the final socket lookup.
-  const checkedLookup = safeLookup(lookup);
 
   function once(url, { method, headers, body, timeoutMs, maxBytes, signal }) {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) { reject(abortFailure(signal)); return; }
+      const allowed = sourceAddressPolicy(interfaces);
+      const host = url.hostname.replace(/^\[|\]$/g, "");
+      // Node does not call lookup for numeric literals.
+      if (net.isIP(host) && !allowed(host)) {
+        reject(Object.assign(new Error("Local source addresses aren't fetched"), { status:400, code:"EPRIVATE" }));
+        return;
+      }
+      const checkedLookup = safeLookup(lookup, allowed);
       const lib = url.protocol === "https:" ? transport.https : transport.http;
       let settled = false;
       let request;

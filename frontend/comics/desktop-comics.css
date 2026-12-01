@@ -1,0 +1,336 @@
+/* Desktop Comics view: four compact tabs below the existing shared header.
+   Scoped to the dedicated Comics route. */
+/* Import only panel CSS whose module does not already install its stylesheet.
+   Collection, Updates and Sources own lazy once-only links on their tab mounts; no
+   duplicate loader/request or global style registration is needed here. */
+@import url("./desktop-comics-discover.css");
+@import url("./desktop-comics-card.css");
+/* Reserve the combined pinned header/index when a Comics control scrolls into
+   focus or is deep-linked. This does not affect any other route. */
+
+#view-comics.desktop-comics-route .desktop-comics-page {
+  --comics-ink: #f4f4f4;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 0 var(--ui-gutter, 24px) 40px;
+}
+/* Use the very same .ui-tabs / .ui-tab typography and underline as Home.
+   There is no independent colored tray behind the four entries. */
+#view-comics .desktop-comics-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  background: transparent;
+}
+.desktop-comics-tabs[hidden] { display: none !important; }
+.desktop-comics-tabs::-webkit-scrollbar { display: none; }
+#view-comics.desktop-comics-route .desktop-comics-panel {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 120px;
+  padding: 14px 0 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-panel:focus-visible {
+  outline: 1px solid #888;
+  outline-offset: 4px;
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-tools {
+  display: grid;
+  gap: 7px;
+  margin: 0 0 19px;
+}
+#view-comics.desktop-comics-route .desktop-comics-category-create {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-category-create label { flex: 1; min-width: 0; }
+#view-comics.desktop-comics-route :is(.desktop-comics-category-create, .desktop-comics-category-rename) input {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  height: 40px;
+  padding: 0 11px;
+  border: 1px solid #3b3b3b;
+  border-radius: 8px;
+  background: #000;
+  color: #f5f5f5;
+  font: 500 13px/1.3 var(--font-sans);
+}
+#view-comics.desktop-comics-route :is(.desktop-comics-category-create, .desktop-comics-category-rename, .desktop-comics-group-actions) button {
+  flex: none;
+  min-height: 36px;
+  padding: 7px 9px;
+  border: 1px solid #414141;
+  border-radius: 8px;
+  background: #000;
+  color: #e7e7e7;
+  font: 600 11px/1.2 var(--font-sans);
+  cursor: pointer;
+}
+#view-comics.desktop-comics-route :is(.desktop-comics-category-create, .desktop-comics-category-rename) button:disabled {
+  color: #666;
+  cursor: not-allowed;
+}
+#view-comics.desktop-comics-route .desktop-comics-category-hint,
+#view-comics.desktop-comics-route .desktop-comics-category-notice {
+  margin: 0;
+  color: #8e929f;
+  font: 500 11px/1.4 var(--font-sans);
+}
+#view-comics.desktop-comics-route .desktop-comics-category-notice { color: #d7c4a5; }
+#view-comics.desktop-comics-route .desktop-comics-collection-groups {
+  display: grid;
+  gap: 24px;
+  align-content: start;
+  min-width: 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-group { min-width: 0; }
+#view-comics.desktop-comics-route .desktop-comics-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: 7px;
+  margin: 0 0 13px;
+  padding: 0 0 10px;
+  border-bottom: 1px solid #282828;
+}
+#view-comics.desktop-comics-route .desktop-comics-group-head h2 {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--comics-ink);
+  font: 650 17px/1.25 var(--font-sans);
+}
+#view-comics.desktop-comics-route .desktop-comics-group-count {
+  color: #868686;
+  font: 600 11px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+#view-comics.desktop-comics-route .desktop-comics-group-actions {
+  display: flex;
+  margin-left: auto;
+  gap: 6px;
+}
+#view-comics.desktop-comics-route .desktop-comics-category-rename {
+  display: flex;
+  flex: 1 1 100%;
+  min-width: 0;
+  gap: 6px;
+}
+#view-comics.desktop-comics-route .desktop-comics-category-rename input { flex: 1 1 auto; }
+#view-comics.desktop-comics-route .desktop-comics-status { min-width: 0; }
+#view-comics.desktop-comics-route .desktop-comics-status + .desktop-comics-status {
+  margin-top: 16px;
+}
+#view-comics.desktop-comics-route .desktop-comics-status h3 {
+  margin: 0 0 10px;
+  color: #b8b8b8;
+  font: 600 12px/1.3 var(--font-sans);
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+  gap: 17px 8px;
+  width: 100%;
+  min-width: 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-item { min-width: 0; }
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__hit { position: relative; }
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__media { border-radius: 8px; }
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__img {
+  object-fit: contain;
+  object-position: center;
+  transform: none;
+  background: #101010;
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__body {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  gap: 4px;
+  padding: 19px 9px 9px;
+  pointer-events: none;
+  background: linear-gradient(180deg, transparent, rgba(0,0,0,.38) 48%, rgba(0,0,0,.76));
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__title {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: normal;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.25;
+  text-shadow: 0 1px 3px #000;
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__meta .ui-meta {
+  max-height: 17px;
+  overflow: hidden;
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__meta .ui-meta > * {
+  color: #d2d2d2;
+  background: none;
+  padding: 0;
+  font-size: 10px;
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__badge { top: 7px; left: 7px; }
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__progress {
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 3px;
+  border-radius: 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-collection-item .ui-card__actions { top: 5px; right: 5px; }
+#view-comics.desktop-comics-route .desktop-comics-card-category {
+  display: grid;
+  gap: 3px;
+  margin: 5px 0 0;
+  min-width: 0;
+  color: #96999d;
+  font: 500 10px/1.2 var(--font-sans);
+}
+#view-comics.desktop-comics-route .desktop-comics-card-category select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 35px;
+  padding: 0 4px;
+  border: 1px solid #3a3a3a;
+  border-radius: 7px;
+  background: #000;
+  color: #dfdfdf;
+  font: 500 10px/1.2 var(--font-sans);
+}
+#view-comics.desktop-comics-route .desktop-comics-group-empty,
+#view-comics.desktop-comics-route .desktop-comics-collection-loading {
+  color: #898989;
+  margin: 8px 0;
+  font: 500 12px/1.5 var(--font-sans);
+}
+#view-comics.desktop-comics-route .desktop-comics-panel-error {
+  display: grid;
+  gap: 14px;
+  justify-items: start;
+  color: #f1b0b0;
+}
+#view-comics.desktop-comics-route :is(input, select, button):focus-visible {
+  outline: 2px solid white;
+  outline-offset: 2px;
+}
+
+/* Secondary panels retain their real Comics provider / AniList components. */
+#view-comics.desktop-comics-route .desktop-comics-panel > .comic-provider {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-panel > .comic-browser {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+#view-comics.desktop-comics-route .comic-provider__tools { align-items: center; }
+#view-comics.desktop-comics-route .comic-provider__standalone-source { flex: 1 1 100%; min-width: 0; }
+#view-comics.desktop-comics-route .comic-provider__standalone-source select { width: 100%; }
+#view-comics.desktop-comics-route .comic-provider__modes { display: flex; flex-wrap: nowrap; width: 100%; gap: 6px; }
+#view-comics.desktop-comics-route .comic-provider__modes .ui-btn { flex: 1 1 0; min-width: 0; min-height: 40px; padding-inline: 5px; }
+#view-comics.desktop-comics-route .anime-browser-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+  gap: 16px 9px;
+}
+#view-comics.desktop-comics-route .anime-browser-card { min-width: 0; overflow-wrap: anywhere; }
+#view-comics.desktop-comics-route .anime-browser-card > strong { font-size: 12px; }
+#view-comics.desktop-comics-route .anime-browser-card > span:last-child { font-size: 10px; }
+#view-comics.desktop-comics-route .anime-browser-art img { object-fit: contain; transform: none; background: #101010; }
+#view-comics.desktop-comics-route .anime-browser-filters[data-phone-catalog-enhanced="true"] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+  align-items: end;
+}
+#view-comics.desktop-comics-route .anime-browser-filters[data-phone-catalog-enhanced="true"][hidden] { display: none !important; }
+#view-comics.desktop-comics-route .anime-browser-filters[data-phone-catalog-enhanced="true"] > label {
+  min-width: 0;
+  width: 100%;
+}
+#view-comics.desktop-comics-route .anime-browser-filters[data-phone-catalog-enhanced="true"] > .ui-btn {
+  width: fit-content;
+  max-width: 100%;
+}
+#view-comics.desktop-comics-route .anime-browser-filters[data-phone-catalog-enhanced="true"] > [data-comic-browser-reset] {
+  display: none !important;
+}
+#view-comics.desktop-comics-route .desktop-comics-updates {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+#view-comics.desktop-comics-route .desktop-comics-panel-heading { display: grid; gap: 5px; }
+#view-comics.desktop-comics-route .desktop-comics-panel-heading h2 {
+  margin: 0;
+  color: #f0f0f0;
+  font: 650 18px/1.2 var(--font-sans);
+}
+#view-comics.desktop-comics-route .desktop-comics-panel-heading p { margin: 0; }
+#view-comics.desktop-comics-route .desktop-comics-updates [data-comics-updates-status] {
+  margin: 0;
+  color: #a4a4a4;
+  font: 500 12px/1.45 var(--font-sans);
+}
+#view-comics.desktop-comics-route .desktop-comics-updates [data-comics-updates-status].is-error {
+  color: #f3a6a6;
+}
+#view-comics.desktop-comics-route .desktop-comics-updates-list {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+#view-comics.desktop-comics-route .desktop-comics-update {
+  display: grid;
+  grid-template-columns: minmax(78px, 106px) minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  padding: 0 0 14px;
+  border-bottom: 1px solid #292929;
+}
+#view-comics.desktop-comics-route .desktop-comics-update > .ui-card { width: 100%; }
+#view-comics.desktop-comics-route .desktop-comics-update .ui-card__body { padding-top: 6px; }
+#view-comics.desktop-comics-route .desktop-comics-update .ui-card__title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  font-size: 12px;
+}
+#view-comics.desktop-comics-route .desktop-comics-update-details {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 10px;
+  min-width: 0;
+  padding-top: 5px;
+}
+#view-comics.desktop-comics-route .desktop-comics-update-details p {
+  margin: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+#view-comics.desktop-comics-route .anime-browser-grid { gap: 18px; }
+

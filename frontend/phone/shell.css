@@ -78,7 +78,7 @@
     border-radius: 12px;
     padding: 8px;
     border: 1px solid #333;
-    background: #080808;
+    background: #000;
     box-shadow: 0 12px 35px rgba(0,0,0,.85);
   }
   html.phone-shell-active .app-topbar .catalog-search-shell .catalog-search-panel {

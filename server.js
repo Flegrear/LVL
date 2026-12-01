@@ -16,7 +16,7 @@ import { createRecsStore } from "./backend/recommendations/recs-store.js";
 import { createRecsService } from "./backend/recommendations/recs-service.js";
 import { createAniListClient } from "./backend/integrations/anilist.js";
 import { createReleaseCalendarService } from "./backend/catalog/calendar-releases.js";
-import { createAnimeDiscoveryService } from "./backend/catalog/anime-discovery.js";
+import { createAnimeDiscoveryService, createAnimeDiscoveryStore } from "./backend/catalog/anime-discovery.js";
 import { createAppDatabase } from "./backend/persistence/app-db.js";
 import { createServerFeatureHost } from "./backend/features/feature-host.js";
 import { SERVER_FEATURES } from "./backend/features/registry.js";
@@ -88,7 +88,16 @@ export const releaseCalendar = createReleaseCalendarService({
   tvmazeEndpoint: process.env.LANGUAGE_VIDEO_LEARNER_TVMAZE_SCHEDULE_URL || undefined,
   tmdbEndpoint: process.env.LANGUAGE_VIDEO_LEARNER_TMDB_URL || undefined,
 });
-export const animeDiscovery = createAnimeDiscoveryService({ endpoint: process.env.LANGUAGE_VIDEO_LEARNER_ANILIST_URL || undefined });
+// Tests can point each Anime-grid source at a local server; they then skip the request spacing.
+const animeDiscoveryEndpoints = {
+  endpoint: process.env.LANGUAGE_VIDEO_LEARNER_ANILIST_URL || undefined,
+  kitsuEndpoint: process.env.LANGUAGE_VIDEO_LEARNER_KITSU_URL || undefined,
+  malEndpoint: process.env.LANGUAGE_VIDEO_LEARNER_MAL_URL || undefined,
+};
+export const animeDiscovery = createAnimeDiscoveryService(Object.values(animeDiscoveryEndpoints).some(Boolean)
+  ? animeDiscoveryEndpoints
+  // At most one Anime-grid request a second to each source, well under AniList's rate limit.
+  : { minGapMs: 1000 });
 // One AniList client (one request queue and rate limit) for recommendations and features.
 const anilistClient = createAniListClient(process.env.LANGUAGE_VIDEO_LEARNER_ANILIST_URL ? { endpoint: process.env.LANGUAGE_VIDEO_LEARNER_ANILIST_URL, minGapMs: 0 } : {});
 // Picks are matched to catalog titles with the same search the Add a title dialog uses.
@@ -162,6 +171,7 @@ export const mime = {
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
   ".png": "image/png",
+  ".woff2": "font/woff2",
   ".mp4": "video/mp4",
   ".mkv": "video/x-matroska",
   ".webm": "video/webm",
@@ -439,6 +449,11 @@ function initializeOwnedRuntime() {
   // No application database, recommendation schema migration or cache mutation
   // can occur in the losing process when another LVL owns this port.
   appDatabase = createAppDatabase(path.join(appDataRoot, "language-video-learner.sqlite3"));
+  // The Anime grid keeps its last good answers here, and the user's MyAnimeList client ID.
+  animeDiscovery.attach({
+    store: createAnimeDiscoveryStore(appDatabase.sqlite),
+    malClientId: { get: () => appDatabase.getMeta("anime_mal_client_id") || "", set: (value) => appDatabase.setMeta("anime_mal_client_id", value) },
+  });
   recsStore = createRecsStore({ db: appDatabase.sqlite, getMeta: appDatabase.getMeta, setMeta: appDatabase.setMeta });
   recs = createRecsService({
     store: recsStore,

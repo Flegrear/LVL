@@ -26,7 +26,7 @@ export const MODULES = Object.freeze([
 ]);
 
 function run(command, commandArgs, options = {}) {
-  const result = spawnSync(command, commandArgs, { stdio: "inherit", timeout: 20 * 60_000, shell: false, ...options });
+  const result = spawnSync(command, commandArgs, { stdio: "inherit", timeout: 20 * 60_000, shell: false, windowsHide: true, ...options });
   if (result.status !== 0) throw new Error(`${path.basename(command)} ${commandArgs.slice(0, 3).join(" ")} failed (${result.status ?? result.error?.message})`);
 }
 
@@ -46,7 +46,7 @@ const jlinkName = () => (process.platform === "win32" ? "jlink.exe" : "jlink");
 function runtimeProps(runtime) {
   const java = path.join(runtime, "bin", process.platform === "win32" ? "java.exe" : "java");
   if (!fs.existsSync(java)) return {};
-  const probe = spawnSync(java, ["-XshowSettings:properties", "-version"], { encoding: "utf8", timeout: 60_000 });
+  const probe = spawnSync(java, ["-XshowSettings:properties", "-version"], { encoding: "utf8", timeout: 60_000, windowsHide: true });
   return Object.fromEntries([...`${probe.stderr}${probe.stdout}`.matchAll(/^\s+([\w.]+) = (.*)$/gm)].map((match) => [match[1], match[2].trim()]));
 }
 
@@ -58,7 +58,7 @@ function sizeOf(target) {
 }
 const mb = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
-function notice() {
+export function notice() {
   return [
     "LVL extension runner",
     "",
@@ -84,7 +84,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   console.log(`JDK: ${home}`);
   if (!args.has("--skip-fetch")) run(process.execPath, [path.join(here, "fetch.mjs")]);
   const gradlew = path.join(here, ".vendor", "suwayomi", process.platform === "win32" ? "gradlew.bat" : "gradlew");
-  run(gradlew, ["-p", here, "dist", "--console=plain", "--no-daemon"], { env: { ...process.env, JAVA_HOME: home }, shell: process.platform === "win32" });
+  run(gradlew, ["-p", here, "dist", "--console=plain", "--no-daemon",
+    ...(args.has("--offline") ? ["--offline", "--max-workers=2", "-Pkotlin.compiler.execution.strategy=in-process"] : [])],
+    { env: { ...process.env, JAVA_HOME: home }, shell: process.platform === "win32" });
   if (!args.has("--skip-runtime")) {
     const runtime = path.join(dist, "runtime");
     // build/dist/runtime is this script's own output.

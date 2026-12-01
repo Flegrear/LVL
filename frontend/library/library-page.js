@@ -19,7 +19,8 @@ import { $, $$ } from "../app/dom.js";
 import { viewActive } from "../app/navigation.js";
 import { closePopupMenu, contextMenuPosition, isNativeTextMenuTarget, openMenuState, openPopupMenu } from "../ui/popup-menu.js";
 import { explicitUnwatchCompletionArmed } from "../player/audio-sync.js";
-import { playLibraryEpisode } from "../player/torrent-playback.js";
+import { observePlaybackMetadataSession, openMagnetDialog, playLibraryEpisode, resolveTorrentMagnet, retirePlaybackMetadataReservation, sortedVideoFiles } from "../player/torrent-playback.js";
+import { playbackSessionReservationOwner, torrentResourceKey } from "../player/playback-intent.js";
 import { watchTrackingStatus } from "../watch/watch-page.js";
 import {
   explicitlyUnwatchedChapter, manuallyWatchedChapter, resolveChapterManualIntent, pendingAniListUnwatches,
@@ -28,7 +29,7 @@ import {
 import { catalogChapterList, catalogChapterLists, libraryArtCached } from "../watch/episode-navigation.js";
 import {
   buildLibrarySeries, findLibrarySeriesByKey, groupLibraryChapters, librarySeriesChapterCount, librarySeriesKey,
-  librarySourceDetails, updateLibrarySeriesEntries,
+  librarySourceDetails, librarySeriesForEntry, updateLibrarySeriesEntries,
 } from "./library-data.js";
 import { largePosterUrl, openLibrarySeries, refreshTitlePage } from "../title/title-page.js";
 import { renderLibraryRecommendations } from "../home/home-page.js";
@@ -150,6 +151,58 @@ export function libraryDialogChaptersMarkup(series, rerender) {
     <ol class="lib-chapter-list" aria-label="${escapeHtml(`${series.title}, ${current.label}`)}">${current.chapters.map((chapter) => libraryDialogChapterMarkup(series, chapter, thumbs)).join("")}</ol>`;
 }
 
+// Copy only links already saved for this exact work. Keep the original URI
+// (including its trackers) and offer each distinct saved link explicitly.
+export function libraryMagnetChoices(series) {
+  const seen = new Set();
+  return (series?.sources || []).flatMap((entry) => {
+    const magnet = entry?.magnet;
+    const hash = torrentResourceKey(magnet);
+    if (!hash || seen.has(magnet)) return [];
+    seen.add(magnet);
+    const release = String(entry.sourceMeta?.releaseName || entry.rawName || hash);
+    return [{ magnet, release }];
+  });
+}
+
+function renderLibraryMagnetActions(series) {
+  const holder = $("#library-context-menu [data-library-magnet-actions]");
+  if (!holder) return;
+  const choices = libraryMagnetChoices(series);
+  holder.replaceChildren();
+  holder.hidden = !choices.length;
+  choices.forEach(({ magnet, release }, index) => {
+    const button = holder.ownerDocument.createElement("button");
+    button.type = "button";
+    button.className = "ui-menu__item";
+    button.setAttribute("role", "menuitem");
+    button.dataset.libraryAction = "copy-magnet";
+    button.dataset.libraryMagnet = magnet;
+    const label = choices.length === 1 ? "Copy magnet link" : "Copy magnet link: {source}";
+    const params = choices.length === 1 ? {} : { source: `${index + 1}. ${release}` };
+    button.dataset.i18n = label;
+    if (choices.length > 1) button.dataset.i18nParams = JSON.stringify(params);
+    button.textContent = t(label, params);
+    button.title = button.textContent;
+    holder.append(button);
+  });
+}
+
+export async function copyLibraryMagnet(series, magnet, clipboard = globalThis.navigator?.clipboard) {
+  if (!libraryMagnetChoices(series).some((choice) => choice.magnet === magnet)) {
+    toast(t("This magnet link is no longer saved."), { tone: "error" });
+    return false;
+  }
+  try {
+    await clipboard.writeText(magnet);
+    toast(t("Magnet link copied"));
+    return true;
+  } catch {
+    toast(t("Could not copy the magnet link."), { tone: "error" });
+    return false;
+  }
+}
+
 export function openLibraryContextMenu(event, seriesKey, { anchor = null } = {}) {
   if (isNativeTextMenuTarget(event)) return;
   event?.preventDefault?.();
@@ -162,6 +215,7 @@ export function openLibraryContextMenu(event, seriesKey, { anchor = null } = {})
   if (watchedAction) watchedAction.textContent = series?.sources.some((entry) => Number(entry.watchedTitleAt) > 0)
     ? "Mark as not watched" : "Mark as watched";
   renderLibrarySeasonActions(series);
+  renderLibraryMagnetActions(series);
   if (series?.type === "series" && /^tt\d{5,12}$/.test(series.catalogId || "")
     && !catalogChapterLists.get(series.catalogId)?.list) {
     catalogChapterList(series.catalogId, () => {
@@ -226,6 +280,196 @@ export const LIBRARY_VIEW_KEY = "blackline-library-view";
 
 export function saveLibraryView() {
   localStorage.setItem(LIBRARY_VIEW_KEY, JSON.stringify({ filter: libraryView.filter, sort: libraryView.sort, status: libraryView.status }));
+}
+
+// Desktop Library search treats a pasted magnet as an ephemeral, read-only
+// metadata inspection. Unlike the existing magnet dialog, this never calls
+// upsertLibrarySession or creates a Library entry. Every acquired session is
+// retired by its exact private lease on completion or cancellation.
+export function mountDesktopLibraryMagnetSearch() {
+  const page = $("#view-library");
+  const field = $("#library-search");
+  const holder = $("#library-magnet-preview");
+  const feedback = $("#library-magnet-feedback");
+  const files = $("#library-magnet-files");
+  const actions = $("#library-magnet-actions");
+  if (!page || !field || !holder || !feedback || !files || !actions) return { input: () => false, dispose() {} };
+  let pending = null;
+  let delay = 0;
+  let generation = 0;
+  let previewHash = null;
+  const listeners = new AbortController();
+  const validIndex = (value) => (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value)))
+    && Number.isSafeInteger(Number(value)) && Number(value) >= 0;
+  const uniqueFile = (items, value, key) => validIndex(value)
+    && items.filter((item) => validIndex(item?.[key]) && Number(item[key]) === Number(value)).length === 1;
+  const visible = () => viewActive("library") && page.isConnected && libraryView.filter !== "comics";
+  const message = (value, error = false) => {
+    feedback.textContent = t(value);
+    feedback.setAttribute("role", error ? "alert" : "status");
+    feedback.classList.toggle("is-error", error);
+  };
+  const retire = (record) => {
+    if (!record || record.retired) return;
+    record.retired = true;
+    retirePlaybackMetadataReservation(record.reservation, {
+      session: record.session, releaseIfUnused: true, magnet: record.magnet,
+    });
+  };
+  const cancel = ({ leaving = false } = {}) => {
+    ++generation;
+    clearTimeout(delay);
+    delay = 0;
+    const old = pending;
+    pending = null;
+    old?.controller.abort("Library search changed");
+    // A POST that has not returned may still mint its exact acquisition lease.
+    // Its resolver's own finally must retire the reservation after observing it.
+    if (old?.settled) retire(old);
+    if (leaving && /^magnet:/i.test(field.value.trim())) field.value = "";
+    previewHash = null;
+    holder.hidden = true;
+    files.replaceChildren();
+    actions.replaceChildren();
+    message("");
+  };
+  // An entry's display ID or title is never proof that its current magnet
+  // still owns this torrent. Require the saved canonical resource hash.
+  const matchesForHash = (hash) => state.library.filter((entry) => entry && entry.libraryHidden !== true
+    && hash && torrentResourceKey(String(entry.magnet || "")) === hash);
+  const savedForHash = (hash) => {
+    const matches = matchesForHash(hash);
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const showFiles = (items, savedEntry = null, hash) => {
+    previewHash = hash;
+    files.innerHTML = items.map((file) => {
+      const filename = String(file.name || "Video");
+      const index = Number(file.index);
+      const playable = Boolean(savedEntry?.magnet && uniqueFile(savedEntry.episodes || [], index, "fileIndex"));
+      return '<div class="lib-magnet-file"><div><strong title="' + escapeHtml(filename) + '">'
+        + escapeHtml(filename) + '</strong>' + metaMarkup([formatBytes(file.length),
+          file.needsTranscode ? "Converted during playback" : "Video"]) + '</div>'
+        + (playable ? '<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm"'
+        + ' data-library-magnet-play="' + escapeHtml(String(index)) + '">' + escapeHtml(t("Play")) + '</button>' : "")
+        + '</div>';
+    }).join("");
+    holder.dataset.savedLibraryId = savedEntry?.id || "";
+    actions.innerHTML = savedEntry ? buttonMarkup({ label: "Open saved title", variant: "secondary", attrs: { "data-library-magnet-open": "" } })
+      : buttonMarkup({ label: "Add magnet", variant: "secondary", attrs: { "data-library-magnet-add": "" } });
+  };
+  const inspect = async (magnet, hash, ticket) => {
+    if (!visible() || ticket !== generation || torrentResourceKey(field.value.trim()) !== hash) return;
+    const controller = new AbortController();
+    const reservation = playbackSessionReservationOwner.begin(null, magnet);
+    const record = { controller, reservation, magnet, session: null, retired: false, settled: false };
+    pending = record;
+    message("Reading video file metadata…");
+    try {
+      const session = await resolveTorrentMagnet(magnet, (current, seconds) => {
+        if (pending === record && visible() && ticket === generation)
+          message(`${current.state === "resolving-slow" ? "Still reading metadata" : "Reading metadata"}… ${seconds}s`);
+      }, { signal: controller.signal, timeoutMs: 30_000, releaseOnFailure: false,
+        onSession: (received) => {
+          record.session = received;
+          observePlaybackMetadataSession(reservation, received);
+        } });
+      record.session = session;
+      if (pending !== record || ticket !== generation || !visible() || controller.signal.aborted) return;
+      if (!session.infoHash || String(session.infoHash).toLowerCase() !== hash)
+        throw new Error("The returned torrent does not match the pasted hash.");
+      const videos = sortedVideoFiles(Array.isArray(session.files) ? session.files : [])
+        .filter((file) => validIndex(file.index));
+      if (!videos.length) {
+        message("No playable video files were found in this torrent.", true);
+        return;
+      }
+      if (matchesForHash(hash).length > 1) {
+        message("Multiple saved entries match this magnet. Choose the exact title in your Library.", true);
+        return;
+      }
+      const saved = savedForHash(hash);
+      message(saved ? `${saved.displayTitle || saved.title || "Saved title"} · ${videos.length} video files in Library`
+        : `${videos.length} video files found. Nothing has been added to your Library.`);
+      showFiles(videos, saved, hash);
+    } catch (error) {
+      if (pending === record && ticket === generation && visible() && !controller.signal.aborted)
+        message("Could not inspect this magnet. Try another valid video magnet.", true);
+    } finally {
+      record.settled = true;
+      // A rendered file list is a detached metadata snapshot, not a session
+      // consumer. Release its exact acquisition immediately even if the user
+      // leaves the search open; playback always claims a fresh owner.
+      retire(record);
+    }
+  };
+  const input = (raw) => {
+    const value = String(raw || "").trim();
+    cancel();
+    if (!/^magnet:/i.test(value)) return false;
+    holder.hidden = false;
+    delete holder.dataset.savedLibraryId;
+    const hash = torrentResourceKey(value);
+    if (!hash) { message("Invalid or unsupported magnet link. Paste a valid BitTorrent video magnet.", true); return true; }
+    if (matchesForHash(hash).length > 1) {
+      message("Multiple saved entries match this magnet. Choose the exact title in your Library.", true);
+      return true;
+    }
+    const saved = savedForHash(hash);
+    if (saved) {
+      const episodes = (saved.episodes || []).filter((episode) =>
+        validIndex(episode.fileIndex));
+      if (episodes.length) {
+        showFiles(episodes.map((episode) => ({ index: episode.fileIndex, name: episode.name,
+          length: episode.length, needsTranscode: episode.needsTranscode })), saved, hash);
+        message(`${saved.displayTitle || saved.title || "Saved title"} · already in Library`);
+        return true;
+      }
+    }
+    const ticket = generation;
+    message("Checking video metadata…");
+    delay = window.setTimeout(() => void inspect(value, hash, ticket), 250);
+    return true;
+  };
+  holder.addEventListener("click", (event) => {
+    const action = event.target.closest("[data-library-magnet-open], [data-library-magnet-add]");
+    if (action && holder.contains(action) && visible()) {
+      const magnet = field.value.trim(), hash = torrentResourceKey(magnet);
+      if (!hash || hash !== previewHash || holder.hidden) return;
+      if (action.hasAttribute("data-library-magnet-open")) {
+        const entry = savedForHash(hash);
+        const series = entry?.id === holder.dataset.savedLibraryId && librarySeriesForEntry(entry);
+        if (series) { cancel({ leaving: true }); openLibrarySeries(series.routeKey || series.key); }
+      } else {
+        if (matchesForHash(hash).length) { input(magnet); return; }
+        cancel({ leaving: true }); openMagnetDialog();
+        const input = $("#magnet-input"); if (input) input.value = magnet;
+      }
+      return;
+    }
+    const button = event.target.closest("[data-library-magnet-play]");
+    if (!button || !holder.contains(button) || !visible() || holder.hidden) return;
+    const index = Number(button.dataset.libraryMagnetPlay);
+    const hash = torrentResourceKey(field.value.trim());
+    const entry = savedForHash(hash);
+    if (!hash || hash !== previewHash || !entry || entry.id !== holder.dataset.savedLibraryId
+      || !validIndex(button.dataset.libraryMagnetPlay)
+      || !uniqueFile(entry.episodes || [], index, "fileIndex")) return;
+    // The existing Library player owns the new playback intent and its own
+    // metadata reservation synchronously. Only then retire our preview lease.
+    const playing = playLibraryEpisode(entry.id, index);
+    cancel({ leaving: true });
+    void Promise.resolve(playing).catch(() => toast("Could not play this saved video."));
+  }, { signal: listeners.signal });
+  const observer = new MutationObserver(() => {
+    if (!visible() && (pending || !holder.hidden)) cancel({ leaving: true });
+  });
+  observer.observe(page, { attributes: true, attributeFilter: ["class"] });
+  window.addEventListener("pagehide", () => cancel({ leaving: true }), { signal: listeners.signal });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancel({ leaving: true });
+  }, { signal: listeners.signal });
+  return { input, cancel, dispose() { cancel({ leaving: true }); observer.disconnect(); listeners.abort(); } };
 }
 
 // The last episode watched in a series: { entry, episode, progress } or null.
@@ -877,7 +1121,8 @@ export function renderLibrary() {
   const libraryPage = $("#view-library");
   const featureOptions = { query: libraryView.query, sort: libraryView.sort, status: libraryView.status };
   featureOptions.sort = selectedSort;
-  const paintStatusCounts = (counts, labels = {}) => $$("#library-status-filter [data-library-status]").forEach((button) => {
+  const paintStatusCounts = (counts, labels = {}) => {
+    $$("#library-status-filter [data-library-status]").forEach((button) => {
     const key = button.dataset.libraryStatus;
     button.setAttribute("aria-pressed", String(key === libraryView.status));
     const count = button.querySelector("[data-library-status-count]");
@@ -886,9 +1131,19 @@ export function renderLibrary() {
     const name = button.querySelector("span:not([data-library-status-count])");
     if (!name || name === count) return;
     if (button.dataset.coreLabel === undefined) button.dataset.coreLabel = name.textContent;
-    const text = labels[key] ? t(labels[key]) : button.dataset.coreLabel;
+    const text = t(labels[key] || button.dataset.coreLabel);
     if (name.textContent !== text) name.textContent = text;
-  });
+    });
+    const select = $("#library-status-select");
+    if (select) {
+      for (const option of select.options) {
+        const button = $("#library-status-filter [data-library-status='" + option.value + "']");
+        const name = button?.querySelector("span:not([data-library-status-count])")?.textContent || option.textContent;
+        option.textContent = name + (counts[option.value] ? " (" + counts[option.value] + ")" : "");
+      }
+      select.value = libraryView.status;
+    }
+  };
   if (typeof clientFeatures !== "undefined" && clientFeatures.showLibraryFilter(libraryView.filter, list, featureOptions)) {
     lastLibraryMount = null;
     lastLibraryGrouped = null;

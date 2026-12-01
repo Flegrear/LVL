@@ -19,6 +19,72 @@ const SEARCH_LIMIT = 20;
 const SIGNER = /^(?:[0-9a-f]{64}|(?:[0-9a-f]{2}:){31}[0-9a-f]{2})$/i;
 const PACKAGE = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
 const trustFailure = (message) => failure(message, 403, "extension-trust");
+// Some Android app-private filesystems reject hard links even between files
+// in the same directory. Fall back only for explicit link permission/support
+// failures, never for an unknown filesystem error.
+const HARD_LINK_UNAVAILABLE = new Set(["EACCES", "EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+const NO_FOLLOW = fs.constants.O_NOFOLLOW || 0;
+
+// ManhwaBuddy's public search currently returns HTTP 500 for the exact
+// ASCII-apostrophe query reported by the user. The same form accepts the
+// typographic apostrophe. Retry only this ordinary search error, on the
+// exact known provider; never substitute another source, alter paths or
+// retry a browser/access-control refusal.
+export async function searchExtension(runner, source, query, page) {
+  const params = { source: String(source.id), query, page };
+  try { return await runner.call("search", params); }
+  catch (error) {
+    if (source.pkg !== "eu.kanade.tachiyomi.extension.en.manhwabuddy"
+        || source.id !== "397029358682805931"
+        || source.baseUrl?.replace(/\/+$/, "") !== "https://manhwabuddy.com"
+        || typeof query !== "string" || !query.includes("'")
+        || Number(error?.status) !== 500 || error?.code) throw error;
+    return runner.call("search", { ...params, query: query.replaceAll("'", "\u2019") });
+  }
+}
+
+function publishExclusiveCopy(partial, destination) {
+  let fd = null;
+  let owner = null;
+  let complete = false;
+  try {
+    // O_EXCL is the no-clobber equivalent of link()'s EEXIST behavior.
+    // O_NOFOLLOW refuses a symlink destination on Android/Linux.
+    fd = fs.openSync(destination,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NO_FOLLOW, 0o600);
+    owner = fs.fstatSync(fd);
+    const bytes = fs.readFileSync(partial);
+    for (let offset = 0; offset < bytes.length;) {
+      const count = fs.writeSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (count <= 0) throw new Error("Extension cache copy did not make progress");
+      offset += count;
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    complete = true;
+  } catch (error) {
+    // A previously published immutable content-addressed APK is never
+    // replaced; caller must independently verify the destination bytes.
+    if (error?.code === "EEXIST" && fd === null && !owner) return;
+    throw error;
+  } finally {
+    if (fd !== null) {
+      if (!owner) { try { owner = fs.fstatSync(fd); } catch { /* keep original failure */ } }
+      try { fs.closeSync(fd); } catch { /* keep original failure */ }
+    }
+    if (owner && !complete) {
+      // Remove only the incomplete inode created by THIS attempt, never a
+      // concurrent replacement or a previously verified APK.
+      try {
+        const current = fs.lstatSync(destination);
+        if (current.isFile() && !current.isSymbolicLink()
+          && current.dev === owner.dev && current.ino === owner.ino)
+          fs.rmSync(destination);
+      } catch { /* failed partial cannot acquire an admission receipt */ }
+    }
+  }
+}
 
 // Extension URLs are usually site paths ("/series/x"); some are full addresses or ids.
 // Those are kept as "/~r/<encoded>" so LVL's path checks accept them.
@@ -60,7 +126,8 @@ export function runnerChapter(item, mangaTitle = "") {
   };
 }
 
-// runner: createExtRunner(); dir: where APKs are kept; findExtension(pkg) -> trusted repository entry
+// runner: createExtRunner(); dir: where APKs are kept;
+// findExtension(pkg, requestedSource) -> exact repository-owned extension entry.
 // { pkg, version, apk, fingerprint, sources }. Repository identities are mandatory for executable code.
 // remote: LVL's site requests (downloads, and siteCookies for checks).
 export function createRunnerEngine({ runner, dir, findExtension, remote }) {
@@ -80,7 +147,7 @@ export function createRunnerEngine({ runner, dir, findExtension, remote }) {
     return pending;
   };
   async function apkFor(source, { fresh = false } = {}) {
-    const ext = await findExtension(source.pkg);
+    const ext = await findExtension(source.pkg, source);
     if (!ext) throw failure(`${source.extension || source.name} isn't in the repository any more`, 404);
     if (!PACKAGE.test(String(ext.pkg || "")) || ext.pkg !== source.pkg
       || !ext.sources?.some((item) => String(item.id) === String(source.id)))
@@ -144,11 +211,33 @@ export function createRunnerEngine({ runner, dir, findExtension, remote }) {
         const partial = path.join(dir, `${prefix}${randomBytes(12).toString("hex")}.part`);
         try {
           fs.writeFileSync(partial, response.buffer, { flag: "wx" });
-          // Hard-link is exclusive, unlike rename replacement. Another native
-          // borrower can keep its prior accepted APK and no stale .part wins.
+          // Hard-link is exclusive, unlike rename replacement. Android can
+          // reject hard-link creation with EACCES/EPERM/unsupported; an
+          // exclusive copy retains no-clobber semantics in that case.
           try { fs.linkSync(partial, file); }
-          catch (error) { if (error.code !== "EEXIST") throw error; }
-          const published = fs.readFileSync(file);
+          catch (error) {
+            if (error.code !== "EEXIST") {
+              if (!HARD_LINK_UNAVAILABLE.has(error.code)) throw error;
+              publishExclusiveCopy(partial, file);
+            }
+          }
+          // Never trust an EEXIST destination or follow a destination symlink.
+          // Read back from the opened regular inode before native admission.
+          const publishedStat = fs.lstatSync(file);
+          if (!publishedStat.isFile() || publishedStat.isSymbolicLink()
+            || publishedStat.size !== response.buffer.length)
+            throw trustFailure("Cached extension bytes conflict with the verified content address");
+          const readFd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
+          let published;
+          try {
+            const opened = fs.fstatSync(readFd);
+            if (!opened.isFile() || opened.dev !== publishedStat.dev
+              || opened.ino !== publishedStat.ino || opened.size !== response.buffer.length)
+              throw trustFailure("Cached extension bytes conflict with the verified content address");
+            published = fs.readFileSync(readFd);
+          } finally {
+            fs.closeSync(readFd);
+          }
           if (createHash("sha256").update(published).digest("hex") !== digest)
             throw trustFailure("Cached extension bytes conflict with the verified content address");
         } finally {
@@ -286,12 +375,15 @@ export function createRunnerEngine({ runner, dir, findExtension, remote }) {
       if (error.code !== "blocked") throw error;
       if (!remote.siteCookies) throw failure(`${source.name} asks for a browser check (Cloudflare)`, 502, "blocked");
       let jar;
-      try { jar = await remote.siteCookies(source.baseUrl || source.repoBaseUrl); } catch (problem) {
+      try { jar = await remote.siteCookies(source.baseUrl || source.repoBaseUrl, { verificationSource: source }); } catch (problem) {
         throw failure(`${source.name} asks for a browser check (Cloudflare)`, 502, problem.code === "check-open" ? "check-open" : "blocked");
       }
       await runner.call("cookies", { url: source.baseUrl || source.repoBaseUrl, cookies: jar.cookies, userAgent: jar.userAgent });
       try { return await task(); } catch (again) {
-        if (again.code === "blocked") throw failure(`${source.name} asks for a browser check (Cloudflare)`, 502, "blocked");
+        if (again.code === "blocked") {
+          console.log(`Source check: the ${source.name} extension still gets the site's check with ${jar.cookies?.length || 0} cookie(s) from it`);
+          throw failure(`${source.name} asks for a browser check (Cloudflare)`, 502, "blocked");
+        }
         throw again;
       }
     }
@@ -302,7 +394,9 @@ export function createRunnerEngine({ runner, dir, findExtension, remote }) {
     name: "Extension",
     async browse(source, { mode = "popular", query = "", page = 1 } = {}) {
       if (!["popular", "latest", "search"].includes(mode) || !Number.isInteger(page) || page < 1 || page > 20) throw failure("Invalid source page", 400);
-      const result = await using(source, () => runner.call(mode, { source: String(source.id), ...(mode === "search" ? { query } : {}), page }));
+      const result = await using(source, () => mode === "search"
+        ? searchExtension(runner, source, query, page)
+        : runner.call(mode, { source: String(source.id), page }));
       return {
         hasNextPage: Boolean(result?.hasNextPage),
         items: (result?.mangas || []).slice(0, SEARCH_LIMIT).map((manga) => ({
@@ -311,7 +405,7 @@ export function createRunnerEngine({ runner, dir, findExtension, remote }) {
       };
     },
     async search(source, query) {
-      const result = await using(source, () => runner.call("search", { source: String(source.id), query, page: 1 }));
+      const result = await using(source, () => searchExtension(runner, source, query, 1));
       return (result?.mangas || []).slice(0, SEARCH_LIMIT).map((manga) => ({
         path: toLvlPath(manga.url), title: cleanTitle(manga.title), cover: absolute(manga.thumbnail, source.baseUrl),
       })).filter((item) => item.title);

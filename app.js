@@ -13,6 +13,7 @@ import { readUnconfirmedAniListScore, resolveAniListScorePart } from "./frontend
 import { normalizeLearningLocale } from "./shared/settings/language-settings.js";
 import { createCalendarView } from "./frontend/calendar/calendar-view.js";
 import { installUiI18n, registerUiTranslations, t } from "./frontend/ui/ui-i18n.js";
+import { installSeeMore } from "./frontend/ui/see-more.js";
 import { createClientFeatureHost } from "./frontend/features/feature-host.js";
 import { CLIENT_FEATURES } from "./frontend/features/registry.js";
 import {
@@ -47,7 +48,7 @@ import {
   schedulePlayerControlsHide, seekPlayerBy, seekPlayerTo, setPlayerLoading, setPlayerMutePreference,
   showScrubTime, stopRecoveryWatch, syncPlayerSpeed, togglePlayback, transcodeStartAttempt,
   updateCompatControls, updatePlayerPreferenceButtons, watchMediaStatus, wirePlayerSourceButtons,
-  wirePlayerVideoEvents, wireSourceFrameGate,
+  wirePlayerVideoEvents, wireSourceFrameGate, usesDesktopPlayerControls,
 } from "./frontend/player/player-core.js";
 import {
   activeTrack, applyLanguagePreferencesToTracks, currentSourceTracks, preferredSourceTracks,
@@ -99,8 +100,8 @@ import {
   artworkNotice, buildLibrarySeries, fetchArtworkForSeriesKey, updateLibrarySeriesEntries,
 } from "./frontend/library/library-data.js";
 import {
-  closeLibraryContextMenu, confirmLibraryRemoval, customCoverDataUrl, handleLibraryCardAction,
-  isLibraryTitleMarkedWatched, LIBRARY_VIEW_KEY, libraryContextSeriesKey, openLibraryContextMenu,
+  closeLibraryContextMenu, confirmLibraryRemoval, copyLibraryMagnet, customCoverDataUrl, handleLibraryCardAction,
+  isLibraryTitleMarkedWatched, LIBRARY_VIEW_KEY, libraryContextSeriesKey, mountDesktopLibraryMagnetSearch, openLibraryContextMenu,
   openLibraryRemoveDialog, renderLibrary, saveLibraryView, setLibrarySeasonWatched,
   setLibraryTitleWatched, wireLibraryRemoveDialog,
 } from "./frontend/library/library-page.js";
@@ -108,15 +109,15 @@ import { exportLibraryDatabase, mergeImportedLibrary } from "./frontend/library/
 import {
   catalogSeriesView, fitTitleBackdrop, handleTitleAction, handleTitleAniListLink,
   handleTitleMainClick, keepTitleRatingExclusive, libraryTitleIds, openLibrarySeries, openTitlePage,
-  openTitleTrailer, positionTitleRatingBreakdown, refreshTitlePage, renderTitlePage,
+  openTitleSourceContextMenu, openTitleTrailer, positionTitleRatingBreakdown, refreshTitlePage, renderTitlePage,
 } from "./frontend/title/title-page.js";
 import { renderTitleChapters } from "./frontend/title/title-chapters.js";
 import {
   handleCatalogCardAction, HOME_CATALOG_REFRESH_MS, loadHomeCatalog, renderHome,
 } from "./frontend/home/home-page.js";
 import {
-  animeBrowserPrefetchTimer, loadAnimeBrowser, openAnimeBrowserTitle, resolveAnimeBrowserCatalog,
-  wireAnimeBrowserPrefetch,
+  animeBrowserPrefetchTimer, applyAnimeBrowserForm, loadAnimeBrowser, openAnimeBrowserTitle, resolveAnimeBrowserCatalog,
+  saveAnimeBrowserMalClientId, wireAnimeBrowserPrefetch,
 } from "./frontend/home/anime-browser.js";
 import { wireRandomPick } from "./frontend/home/random-pick.js";
 import {
@@ -371,6 +372,7 @@ export const POPUP_HANDOFF = window.__lvlPopupHandoff?.playback ? window.__lvlPo
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(syncWatchEpisodeHeight).observe(frame);
 window.addEventListener("resize", syncWatchEpisodeHeight);
 export const uiLanguage = installUiI18n({ interfaceLanguage: state.interfaceLanguage, baseLanguage: state.baseLanguage });
+installSeeMore();
 export let homeBrowseCategory = (() => {
   // A new Android session starts with the full Library of discovery rows.
   // Desktop keeps its saved category, and in-session tab changes still persist.
@@ -565,15 +567,20 @@ export const libraryView = (() => {
 
 const animeBrowserInitialSeason = ["WINTER", "SPRING", "SUMMER", "FALL"][Math.floor(new Date().getMonth() / 3)];
 export const animeBrowser = {
-  filters: { year: String(new Date().getFullYear()), season: animeBrowserInitialSeason, sort: "POPULARITY_DESC", format: "TV", status: "", genre: "", search: "" },
-  items: [], page: 0, hasNextPage: false, loading: false, loaded: false, error: "", requestId: 0, openRequestId: 0,
+  // source: "anilist" (the default), "kitsu" or "mal".
+  filters: { year: String(new Date().getFullYear()), season: animeBrowserInitialSeason, sort: "POPULARITY_DESC", format: "TV", status: "", genre: "", search: "", source: "anilist" },
+  items: [], page: 0, hasNextPage: false, loading: false, loaded: false, error: "", setup: "", requestId: 0, openRequestId: 0,
 };
 wireAnimeBrowserPrefetch();
 $("#home-rows")?.addEventListener("submit", (event) => {
+  if (event.target.id === "anime-browser-mal") {
+    event.preventDefault();
+    void saveAnimeBrowserMalClientId(event.target);
+    return;
+  }
   if (event.target.id !== "anime-browser-form") return;
   event.preventDefault();
-  const form = new FormData(event.target);
-  for (const key of Object.keys(animeBrowser.filters)) animeBrowser.filters[key] = String(form.get(key) || "");
+  applyAnimeBrowserForm(event.target);
   void loadAnimeBrowser();
 });
 $("#home-rows")?.addEventListener("change", (event) => {
@@ -895,6 +902,7 @@ $("#watch-chapters")?.addEventListener("wheel", (event) => {
   scrollWatchEpisodesOnWheel(event, $("#watch-chapters-body"));
 }, { passive: false, capture: true });
 $("#title-main")?.addEventListener("contextmenu", (event) => {
+  if (openTitleSourceContextMenu(event, { keyboard: event.button !== 2 && event.detail === 0 })) return;
   const item = event.target.closest(".lib-chapter[data-chapter-code], .catalog-chapter[data-chapter-code]");
   // Edge's mouse contextmenu frequently reports detail=0. That value is NOT
   // proof of keyboard activation; a right mouse button is still a pointer.
@@ -902,6 +910,7 @@ $("#title-main")?.addEventListener("contextmenu", (event) => {
 });
 $("#title-main")?.addEventListener("keydown", (event) => {
   if (!(event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))) return;
+  if (openTitleSourceContextMenu(event, { keyboard: true })) return;
   const item = event.target.closest(".lib-chapter[data-chapter-code], .catalog-chapter[data-chapter-code]");
   if (item) openTitleEpisodeContextMenu(event, item, { keyboard: true });
 });
@@ -944,10 +953,12 @@ $("#subtitle-preview-rotate")?.addEventListener("click", () => {
     const holder = target?.closest("#library-list [data-series-key], #library-continue [data-series-key]");
     if (holder) openLibraryContextMenu(event, holder.dataset.seriesKey, { anchor: holder });
   });
+  const magnetSearch = mountDesktopLibraryMagnetSearch();
   bindTabs($("#library-filter"), {
     onChange: (value) => {
       if (catalogSearchIsOpen()) closeCatalogSearch();
       libraryView.filter = ["series", "movie", "anime", ...clientFeatures.libraryFilterIds].includes(value) ? value : "all";
+      if (libraryView.filter === "comics") magnetSearch.cancel?.({ leaving: true });
       saveLibraryView();
       renderLibrary();
     },
@@ -960,12 +971,16 @@ $("#subtitle-preview-rotate")?.addEventListener("click", () => {
     libraryView.query = "";
     const search = $("#library-search");
     if (search) search.value = "";
+    magnetSearch.cancel?.({ leaving: true });
     saveLibraryView();
     renderLibrary();
   });
   let searchTimer = 0;
   $("#library-search")?.addEventListener("input", (event) => {
     window.clearTimeout(searchTimer);
+    if (libraryView.filter !== "comics" && magnetSearch.input(event.target.value)) {
+      libraryView.query = ""; renderLibrary(); return;
+    }
     searchTimer = window.setTimeout(() => {
       libraryView.query = event.target.value.trim();
       renderLibrary();
@@ -975,6 +990,11 @@ $("#subtitle-preview-rotate")?.addEventListener("click", () => {
     libraryView.sort = ["recent", "added", "title", "title-desc", "watched", "unfinished", "progress"].includes(event.target.value) ? event.target.value : "recent";
     saveLibraryView();
     renderLibrary();
+  });
+  $("#library-status-select")?.addEventListener("change", (event) => {
+    const value = event.target.value;
+    if (!["any", ...ANILIST_STATUS_FILTERS, "REPEATING"].includes(value)) return;
+    libraryView.status = value; saveLibraryView(); renderLibrary();
   });
   $("#library-status-filter")?.addEventListener("click", (event) => {
     const button = event.target.closest("[data-library-status]");
@@ -1131,6 +1151,10 @@ $("#library-context-menu").addEventListener("click", (event) => {
   // Activating a menu command returns focus to the invoking card action.
   // A following dialog or file picker can then claim focus deliberately.
   closeLibraryContextMenu({ restoreFocus: true });
+  if (button.dataset.libraryAction === "copy-magnet") {
+    void copyLibraryMagnet(series, button.dataset.libraryMagnet);
+    return;
+  }
   if (!series) return;
   if (button.dataset.libraryAction === "mark-watched") {
     setLibraryTitleWatched(series, !isLibraryTitleMarkedWatched(series));
@@ -1250,10 +1274,15 @@ const playerChrome = $("#compat-controls");
 frame.addEventListener("focusin", (event) => {
   if (playerChrome?.contains(event.target)) revealPlayerControls();
 });
+// A previously mouse-focused control can still receive keyboard input after
+// the bar fades. Reveal it before the first keyboard action is dispatched.
+frame.addEventListener("keydown", (event) => {
+  if (usesDesktopPlayerControls() && playerChrome?.contains(event.target)) revealPlayerControls();
+}, true);
 frame.addEventListener("focusout", (event) => {
   if (!playerChrome?.contains(event.target) || playerChrome.contains(event.relatedTarget)) return;
   queueMicrotask(() => {
-    if (!playerChrome.contains(document.activeElement)) schedulePlayerControlsHide();
+    if (!playerChrome.contains(frame.ownerDocument.activeElement)) schedulePlayerControlsHide();
   });
 });
 frame.addEventListener("click", (event) => {
@@ -1383,6 +1412,7 @@ if (window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches) {
     state.scrubbing = false;
     $("#player-scrub-time").hidden = true;
     if (playerDurationMs() > 0) seekPlayerTo(target);
+    if (usesDesktopPlayerControls()) schedulePlayerControlsHide();
   });
   // A press without a move fires no change event; release the thumb anyway.
   window.addEventListener("pointerup", () => window.setTimeout(endScrub, 60));
@@ -1415,6 +1445,7 @@ $("#player-source-switcher")?.addEventListener("click", (event) => {
   closePlayerPopovers(menu);
   if (willOpen) renderPlayerSourceMenu();
   menu.hidden = !willOpen;
+  if (usesDesktopPlayerControls()) revealPlayerControls();
 });
 $("#player-audio-switcher")?.addEventListener("click", (event) => {
   event.stopPropagation();
@@ -1423,6 +1454,7 @@ $("#player-audio-switcher")?.addEventListener("click", (event) => {
   closePlayerPopovers(menu);
   if (willOpen) renderPlayerAudioMenu();
   menu.hidden = !willOpen;
+  if (usesDesktopPlayerControls()) revealPlayerControls();
 });
 $("#player-mute").addEventListener("click", () => {
   setPlayerMutePreference(!playerWantsMuted());
@@ -1540,6 +1572,7 @@ $("#speed-select").addEventListener("click", () => {
   menu.hidden = !opening;
   player$("#speed-select").setAttribute("aria-expanded", String(opening));
   if (opening) menu.querySelector('[aria-checked="true"]')?.focus();
+  if (usesDesktopPlayerControls()) revealPlayerControls();
 });
 $("#player-speed-menu").addEventListener("click", (event) => {
   const option = event.target.closest("[data-speed]");

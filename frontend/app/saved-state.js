@@ -120,6 +120,8 @@ const APP_DB_TAB_LIBRARY_PENDING_KEY = "blackline-db-library-pending-tab-v1";
 // sessionStorage. The browser cache already owns the pending full Library; only
 // a small, verified pre-edit tracking certificate needs durable storage.
 const APP_DB_LIBRARY_RECOVERY_KEY = "blackline-db-library-tracking-recovery-v1";
+const APP_DB_LIBRARY_NOTICE_BACKUP_KEY = "blackline-library-notice-backup-v1";
+let persistentAppReviewScope = null;
 
 function persistentLibraryCacheFingerprint(value) {
   // Four independent 32-bit lanes tie a sparse certificate to the exact
@@ -415,8 +417,59 @@ function hasPendingLibraryForTab() {
   } catch { return false; }
 }
 
+function libraryReviewScopeFromClaim(claim) {
+  // A complete claim is the strongest scope: it separates profiles as well as
+  // account/sync generations. The notice receipt is *not* an authority token.
+  if (sameLegacyBootstrapAuthority(claim, claim))
+    return "verified:" + persistentLibraryCacheFingerprint(JSON.stringify([
+      claim.profileId, claim.accountFingerprint, claim.syncFingerprint,
+      claim.syncGeneration, claim.accountState,
+    ]));
+  // Without a verified profile/account claim, do not persist suppression.
+  return null;
+}
+
+function currentLibraryReviewIdentity(exportContents = null) {
+  const scope = persistentAppReviewScope;
+  if (!scope) return null; // If no stable storage origin exists, keep warning.
+  try {
+    const contents = typeof exportContents === "string"
+      ? exportContents : JSON.stringify(copyPersistentLibrary(state.library), null, 2);
+    const snapshot = persistentLibraryCacheFingerprint(contents);
+    return snapshot ? { version: 1, scope, snapshot } : null;
+  } catch { return null; }
+}
+
+function downloadedLibraryReviewMatches(identity) {
+  if (!identity) return false;
+  try {
+    const saved = JSON.parse(localStorage.getItem(APP_DB_LIBRARY_NOTICE_BACKUP_KEY) || "null");
+    return saved?.version === 1 && saved.scope === identity.scope
+      && saved.snapshot === identity.snapshot;
+  } catch { return false; }
+}
+
+function rememberDownloadedLibraryReview(identity) {
+  if (!identity) return;
+  try { localStorage.setItem(APP_DB_LIBRARY_NOTICE_BACKUP_KEY, JSON.stringify(identity)); }
+  catch { /* If storage fails, fail open: show the notice on the next visit. */ }
+}
+
+// A bootstrap claim is a snapshot, not a permanent authority. Verify it
+// again at each suppression/export decision, without changing the CAS path
+// or treating a new profile as the owner of an older unsaved copy.
+async function verifyLibraryReviewAuthority(identity) {
+  if (!identity || identity.scope !== persistentAppReviewScope) return false;
+  try {
+    const claim = (await fetchJson("/api/app-state/bootstrap-claim"))?.claim;
+    return identity.scope === persistentAppReviewScope
+      && identity.scope === libraryReviewScopeFromClaim(claim);
+  } catch { return false; }
+}
+
 function alertPersistentLibraryConflict() {
   if (typeof document === "undefined") return;
+  const identity = currentLibraryReviewIdentity();
   const parent = document.querySelector("#view-library .lib-main");
   if (!parent) return;
   let alert = document.getElementById("library-persistence-conflict");
@@ -438,6 +491,16 @@ function alertPersistentLibraryConflict() {
     : "This Library belongs to an unconfirmed account or profile. Download its local copy before switching profiles or retrying recovery.";
   message.append(heading, detail);
   alert.append(message);
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "library-save-notice__dismiss";
+  dismiss.textContent = "×";
+  dismiss.setAttribute("aria-label", "Dismiss Library conflict notice");
+  dismiss.title = "Dismiss notice";
+  dismiss.addEventListener("click", () => { if (alert.contains(dismiss)) alert.remove(); });
+  alert.append(dismiss);
+  const actions = document.createElement("div");
+  actions.className = "library-save-notice__actions";
   const download = document.createElement("button");
   download.type = "button";
   download.className = "ui-btn ui-btn--secondary ui-btn--sm";
@@ -447,16 +510,27 @@ function alertPersistentLibraryConflict() {
     // cannot be proven safe to replay. Let the person retain those exact bytes
     // before choosing the current SQLite Library; no automatic loss occurs.
     const contents = JSON.stringify(copyPersistentLibrary(state.library), null, 2);
+    const reviewIdentity = currentLibraryReviewIdentity(contents);
     const url = URL.createObjectURL(new Blob([contents], { type: "application/json" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `lvl-unsaved-library-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    let link;
+    try {
+      link = document.createElement("a");
+      link.href = url;
+      link.download = `lvl-unsaved-library-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.append(link);
+      link.click();
+    } finally {
+      link?.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    // Only dismiss once the browser has accepted the download click. Keep the
+    // unresolved Library state and replay marker unchanged either way.
+    void verifyLibraryReviewAuthority(reviewIdentity).then((verified) => {
+      if (verified) rememberDownloadedLibraryReview(reviewIdentity);
+    });
+    if (alert.contains(download)) alert.remove();
   });
-  alert.append(download);
+  actions.append(download);
   const recover = document.createElement("button");
   recover.type = "button";
   recover.className = "ui-btn ui-btn--secondary ui-btn--sm";
@@ -468,7 +542,17 @@ function alertPersistentLibraryConflict() {
     } catch { recover.textContent = "Couldn't load saved Library — retry"; }
     finally { recover.disabled = false; }
   });
-  if (persistentAppStateReady) alert.append(recover);
+  if (persistentAppStateReady) actions.append(recover);
+  alert.append(actions);
+  if (downloadedLibraryReviewMatches(identity)) {
+    // Fail open while verifying. A newer alert, edit, or authority change
+    // cannot be hidden by an earlier async response.
+    void verifyLibraryReviewAuthority(identity).then((verified) => {
+      const current = currentLibraryReviewIdentity();
+      if (verified && alert.contains(download) && current?.scope === identity.scope
+        && current.snapshot === identity.snapshot && downloadedLibraryReviewMatches(current)) alert.remove();
+    });
+  }
 }
 
 async function useSavedPersistentLibrary() {
@@ -1278,6 +1362,7 @@ function saveLegacyBootstrapOrigin(claim) {
 }
 
 export async function hydratePersistentAppState() {
+  persistentAppReviewScope = null;
   // Unsaved changes of a section whose browser copy didn't fit can't be recovered from that copy
   // (it holds nothing): keep the database's version instead of replacing it with an empty one.
   for (const key of localCopyUnloaded) {
@@ -1342,6 +1427,7 @@ export async function hydratePersistentAppState() {
     const serverBeforeBootstrap = await fetchJson("/api/app-state");
     const preflight = await fetchJson("/api/app-state/bootstrap-claim");
     const claim = preflight?.claim;
+    persistentAppReviewScope = libraryReviewScopeFromClaim(claim);
     const legacyState = selectLegacyBootstrapState({ alreadyMigrated, server: serverBeforeBootstrap, localSnapshot });
     const dirty = persistentDirtySections().has("library")
       || persistentAppOwnPendingSections.has("library") || hasPendingLibraryForTab();

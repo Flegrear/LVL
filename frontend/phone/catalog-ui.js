@@ -36,6 +36,8 @@ export function discoveryFilterSummary(form, kind, defaults = discoveryDefaults(
   for (const control of controls(form)) {
     const name = control.name;
     if (!Object.hasOwn(defaults, name)) continue;
+    // A filter the chosen source can't use (Season on Kitsu) is hidden and ignored.
+    if (control.closest?.("label[hidden]")) continue;
     const value = String(control.value ?? "");
     const modified = value !== defaults[name];
     if (modified) changed.push(name);

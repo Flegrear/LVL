@@ -789,13 +789,26 @@ export function clearPlayerControlsHideTimer() {
   playerControlsHideTimer = null;
 }
 
+export function usesDesktopPlayerControls() {
+  return !window.LvlAndroid && !frame.ownerDocument.defaultView?.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches;
+}
+
+function playerControlsHeld() {
+  const active = frame.ownerDocument.activeElement;
+  const focused = $("#compat-controls")?.contains(active);
+  // Mouse clicks leave DOM focus on buttons and ranges. Only keyboard-visible
+  // focus should pin the desktop chrome; preserve the existing touch policy.
+  if (!usesDesktopPlayerControls()) return Boolean(focused);
+  if (focused && active?.matches?.(":focus-visible")) return true;
+  if (state.scrubbing) return true;
+  return ["#player-speed-menu", "#player-source-menu", "#player-audio-menu", "#player-subtitle-menu"]
+    .some(selector => frame.querySelector(selector)?.hidden === false);
+}
+
 export function hidePlayerControls() {
   clearPlayerControlsHideTimer();
   if (!frame.classList.contains("has-video")) return;
-  // Keyboard interaction owns the chrome until focus actually leaves it.
-  // An opacity-only hide would otherwise leave invisible tabbable buttons.
-  const chrome = $("#compat-controls");
-  if (chrome?.contains(document.activeElement)) return;
+  if (playerControlsHeld()) return;
   frame.classList.add("controls-hidden");
   notifyPhonePlayerControlsHidden();
 }
@@ -803,7 +816,7 @@ export function hidePlayerControls() {
 export function schedulePlayerControlsHide() {
   clearPlayerControlsHideTimer();
   if (!frame.classList.contains("has-video")) return;
-  if ($("#compat-controls")?.contains(document.activeElement)) return;
+  if (playerControlsHeld()) return;
   playerControlsHideTimer = window.setTimeout(() => hidePlayerControls(), 3000);
 }
 
@@ -3429,6 +3442,7 @@ export function endScrub() {
   state.scrubbing = false;
   $("#player-scrub-time").hidden = true;
   updateCompatControls();
+  if (usesDesktopPlayerControls()) schedulePlayerControlsHide();
 }
 
 export function wirePlayerSourceButtons() {

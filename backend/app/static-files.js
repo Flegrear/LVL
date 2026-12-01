@@ -154,6 +154,7 @@ export function addBuiltInAssets() {
     "frontend/title/title-page.js",
     "frontend/ui/pending-selection.js",
     "frontend/ui/popup-menu.js",
+    "frontend/ui/see-more.js",
     "frontend/updates/app-updates.js",
     "frontend/watch/episode-navigation.js",
     "frontend/watch/watch-page.js",
@@ -178,6 +179,9 @@ export function addBuiltInAssets() {
       PUBLIC_ASSETS.set(`/brand/${name}`, { file: `assets/brand/marks/${name}`, cacheControl: "no-cache" });
     }
   }
+  // Inter 4.1, the app's font (SIL Open Font License, frontend/fonts/inter/LICENSE.txt).
+  for (const name of ["InterVariable.woff2", "InterVariable-Italic.woff2"])
+    PUBLIC_ASSETS.set(`/frontend/fonts/inter/${name}`, { file: `frontend/fonts/inter/${name}`, cacheControl: "no-cache" });
 }
 
 export function serveStatic(req, res, url) {
@@ -202,6 +206,18 @@ export function serveStatic(req, res, url) {
       "Cache-Control": asset.cacheControl,
       "X-Content-Type-Options": "nosniff",
     };
+    // "no-cache" files are revalidated on every load. A validator lets an
+    // unchanged file come back as an empty 304, so the browser reuses its copy
+    // and the code it already compiled (about 2.6 MB of scripts per start).
+    const etag = `W/"${stat.size.toString(36)}-${Math.floor(stat.mtimeMs).toString(36)}"`;
+    if (asset.cacheControl !== "no-store") {
+      headers.ETag = etag;
+      if (String(req.headers["if-none-match"] || "").split(/\s*,\s*/).includes(etag)) {
+        res.writeHead(304, { "Cache-Control": asset.cacheControl, ETag: etag });
+        res.end();
+        return;
+      }
+    }
     if (req.method === "HEAD") {
       res.writeHead(200, headers);
       res.end();

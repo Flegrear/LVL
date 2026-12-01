@@ -18,21 +18,23 @@ import {
   fetchPublicAnimeRelatedMovies, publicCatalogSeasonCounts, verifiedPublicAnimeFranchiseRoot,
 } from "../catalog/title-public-ratings.js";
 import { t } from "../ui/ui-i18n.js";
+import { closePopupMenu, contextMenuPosition, isNativeTextMenuTarget, openMenuState, openPopupMenu, wirePopupMenu } from "../ui/popup-menu.js";
 import {
   CHAPTER_PAGE, clientFeatures, DEFAULT_DOCUMENT_TITLE, libraryDialogView, recsUi, TITLE_STATUS,
   titleSeedMeta, titleView, VIEW_ROUTES, viewScroll,
 } from "../../app.js";
 import { $, $$, setToolStatus } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
-import { lastViewKey, switchView, viewActive } from "../app/navigation.js";
-import { importCatalogStream, openMagnetDialog, playLibraryEpisode } from "../player/torrent-playback.js";
+import { captureMoviePlaybackOrigin, lastViewKey, rememberFailedMoviePlayback, switchView, viewActive } from "../app/navigation.js";
+import { claimPlaybackIntent, importCatalogStream, openMagnetDialog, playLibraryEpisode, retirePlaybackMetadataReservation } from "../player/torrent-playback.js";
+import { playbackIntentOwner, torrentResourceKey } from "../player/playback-intent.js";
 import { markTitleChapterWatched } from "../watch/watched-status.js";
 import {
   catalogChapterList, catalogChapterLists, libraryArtCached, movieArtRecords,
 } from "../watch/episode-navigation.js";
 import {
   addCatalogPlaceholder, buildLibrarySeries, findLibrarySeriesByKey, groupLibraryChapters, librarySeriesChapterCount,
-  librarySeriesKey, resolveCatalogMetaForLibrarySeries, updateLibrarySeriesEntries,
+  libraryEntryById, librarySeriesKey, resolveCatalogMetaForLibrarySeries, updateLibrarySeriesEntries,
 } from "../library/library-data.js";
 import {
   libraryChapterName, libraryDialogChapterMarkup, libraryDialogChaptersMarkup, libraryDialogThumbs,
@@ -130,6 +132,14 @@ export function openHomeTitle(meta) {
     && series.legacyKey === librarySeriesKey(meta.name));
   const existing = exact || (legacy?.length === 1 ? legacy[0] : null);
   openTitlePage({ id: meta.id || existing?.catalogId || "", type: meta.type === "movie" ? "movie" : "series", key: existing?.routeKey || existing?.key || "", meta });
+}
+
+// Start loading a title's details when someone is about to open it (a card
+// hovered or focused for a moment). The title page reads the same shared
+// record, so it opens with them already there or on the way.
+export function prefetchTitleMeta(meta) {
+  const id = String(meta?.id || "");
+  if (/^tt\d{5,12}$/.test(id)) titleMetaFor(meta.type === "movie" ? "movie" : "series", id);
 }
 
 // The Library title the page is about, if any: the one with this catalog id, then the saved key,
@@ -603,7 +613,7 @@ function titleHeroMarkup(subject, info, view, communityRating = null) {
   if (!series && info.id) actions.push(buttonMarkup({ label: "Add to Library", variant: "glass", size: "lg", icon: "plus", attrs: { "data-title-action": "add" } }));
   if (info.trailers.length) actions.push(`<a class="ui-btn ui-btn--glass ui-btn--lg title-trailer" data-trailer-id="${escapeHtml(info.trailers[0].id)}" href="${escapeHtml(titleTrailerUrl(info.trailers[0]))}" target="_blank" rel="noopener noreferrer">${icon("film")}<span>Trailer</span></a>`);
   if (series && !info.id) actions.push(buttonMarkup({ label: "Find this title", variant: "glass", size: "lg", icon: "search", attrs: { "data-title-action": "find-title" } }));
-  if (series && !movie) actions.push(buttonMarkup({ label: "Magnet link", variant: "glass", size: "lg", attrs: { "data-title-action": "magnet" } }));
+  if (series) actions.push(buttonMarkup({ label: "Magnet link", variant: "glass", size: "lg", attrs: { "data-title-action": "magnet" } }));
   if (series) actions.push('<div id="title-watch-status-slot" class="title-watch-status-slot"></div>');
   if (series) actions.push(iconButtonMarkup({ icon: "more", label: `More for ${info.name}`, variant: "glass", attrs: { "data-title-action": "menu", "aria-haspopup": "menu", "aria-expanded": "false" } }));
   const fallbackAttr = (url, shown) => (url && url !== shown ? ` data-fallback-src="${escapeHtml(url)}"` : "");
@@ -621,7 +631,7 @@ function titleHeroMarkup(subject, info, view, communityRating = null) {
         <h1 class="ui-hero__title title-hero__title" id="title-name">${info.logo ? `<img class="ui-hero__logo title-hero__logo" src="${escapeHtml(info.logo)}" alt="" data-ui-logo="" />` : ""}<span class="ui-hero__title-text">${escapeHtml(info.name)}</span></h1>
         <div class="title-hero__facts">${metaMarkup(facts)}<div class="title-hero__scores">${titleRatingMarkup(info)}${titleAniListRatingMarkup(communityRating, { eligible: eligibleForPublicAnimeRating({ mediaKind: series?.mediaKind, genres: info.genres, country: info.country }) })}<div id="title-lvl-rating-slot" class="title-lvl-rating-slot"></div></div></div>
         ${info.genres.length ? `<ul class="title-genres" aria-label="Genres">${info.genres.map((genre) => `<li>${escapeHtml(genre)}</li>`).join("")}</ul>` : ""}
-        ${info.description ? `<p class="title-hero__synopsis">${escapeHtml(info.description)}</p>` : ""}
+        ${info.description ? `<p class="title-hero__synopsis" data-see-more>${escapeHtml(info.description)}</p>` : ""}
         ${info.cast.length && !eligibleForPublicAnimeRating({ mediaKind: series?.mediaKind,
           genres: info.genres, country: info.country }) ? `<p class="title-hero__people"><span>Starring</span> ${escapeHtml(titleListText(info.cast, 4))}</p>` : ""}
         <div class="title-hero__actions">${actions.join("")}</div>
@@ -826,7 +836,82 @@ function titleMovieMarkup(subject, info, meta = null) {
 
 const titleMovieSectionPayload = (subject, info, meta) => ({ meta, info, subject });
 
-// A movie's torrents, looked up only when asked (Find sources), best first.
+// Resolve the actual painted source, never the first torrent or a display name.
+export function titleSourceMagnet(row) {
+  if (!row?.isConnected || !viewActive("title") || !$("#title-main")?.contains(row)) return null;
+  let stream;
+  if (row.matches(".catalog-stream-row[data-stream-index]")) {
+    const view = titleMovieView;
+    if (titleView.type !== "movie" || view?.id !== titleView.id || view?.status !== "ready"
+      || row.dataset.sourceRequest !== String(view.requestSerial)) return null;
+    stream = view.paintedRows?.[Number(row.dataset.streamIndex)];
+  } else if (row.matches(".catalog-stream-row[data-row-index]")) {
+    const view = catalogSeriesView;
+    if (titleView.type === "movie" || !view || view.routeKey !== titleView.routeKey) return null;
+    const chapter = row.closest(".catalog-chapter");
+    const sources = row.closest(".catalog-season-pack-panel")
+      ? (view.packsActive ? view.seasonPacks.get(view.season) : null)
+      : view.sources.get(chapter?.dataset.videoId);
+    if (sources?.status !== "ready" || row.dataset.sourceRequest !== String(sources.requestSerial)) return null;
+    stream = sources.rows?.[Number(row.dataset.rowIndex)];
+  } else if (row.matches(".lib-source, .lib-chapter-row")) {
+    if (row.matches(".lib-chapter-row") && titleView.type !== "movie") return null;
+    const play = row.querySelector(".library-play[data-library-id][data-file-index]");
+    const entry = play && libraryEntryById(play.dataset.libraryId);
+    if (!entry || !entry.episodes?.some(episode => String(episode.fileIndex) === play.dataset.fileIndex)) return null;
+    stream = entry;
+  }
+  const magnet = stream?.magnet;
+  const hash = torrentResourceKey(magnet);
+  return hash && (!stream.infoHash || String(stream.infoHash).toLowerCase() === hash) ? magnet : null;
+}
+
+export function openTitleSourceContextMenu(event, { keyboard = false } = {}) {
+  if (isNativeTextMenuTarget(event) || window.LvlAndroid
+    || window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches) return false;
+  const row = event.target.closest(".catalog-stream-row, .lib-source, .lib-chapter-row");
+  const magnet = titleSourceMagnet(row);
+  if (!magnet) return false;
+  event.preventDefault();
+  const doc = row.ownerDocument;
+  let menu = doc.getElementById("title-source-context-menu");
+  if (!menu) {
+    menu = doc.createElement("div");
+    menu.id = "title-source-context-menu";
+    menu.className = "ui-menu library-context-menu";
+    menu.setAttribute("role", "menu");
+    menu.hidden = true;
+    const item = doc.createElement("button");
+    item.type = "button";
+    item.className = "ui-menu__item";
+    item.setAttribute("role", "menuitem");
+    menu.append(item);
+    wirePopupMenu(menu);
+  }
+  const item = menu.firstElementChild;
+  item.textContent = t("Copy magnet link");
+  const routeKey = titleView.routeKey;
+  item.onclick = async () => {
+    if (openMenuState?.menu !== menu) return;
+    closePopupMenu();
+    if (titleView.routeKey !== routeKey || titleSourceMagnet(row) !== magnet) {
+      toast(t("Could not copy the magnet link."), { tone: "error" });
+      return;
+    }
+    try {
+      await doc.defaultView.navigator.clipboard.writeText(magnet);
+      toast(t("Magnet link copied"));
+    } catch {
+      toast(t("Could not copy the magnet link."), { tone: "error" });
+    }
+  };
+  const press = contextMenuPosition(event, { anchor: row, keyboard });
+  const anchor = event.target.closest("button:not([disabled])") || row.querySelector("button:not([disabled])") || row;
+  openPopupMenu(menu, { anchor, x: press?.x ?? null, y: press?.y ?? null, focusFirst: !press });
+  return true;
+}
+
+// A movie's torrents, looked up once on entry, best first.
 function titleMovieSourcesMarkup(info) {
   const view = titleMovieView?.id === info.id ? titleMovieView : null;
   const head = (title, extra = "") => `<div class="title-section__head"><h2 class="title-section__title" id="title-sources-heading">${escapeHtml(title)}</h2>${extra}</div>`;
@@ -848,10 +933,11 @@ function titleMovieSourcesMarkup(info) {
   const toggle = view.floorOnly
     ? buttonMarkup({ label: `Show all ${view.streams.length}`, variant: "ghost", size: "sm", className: "catalog-movie-all" })
     : buttonMarkup({ label: "Fetch all magnets", variant: "ghost", size: "sm", className: "catalog-fetch-all-movie" });
+  const retry = !view.streams.length ? buttonMarkup({ label: "Try again", variant: "secondary", size: "sm", icon: "refresh", attrs: { "data-title-action": "movie-sources" } }) : "";
   return `${head(title, view.floorOnly ? '<span class="catalog-sources-note">720p or better, 2+ peers</span>' : "")}
-    <div class="title-source-actions">${best}${toggle}</div>
+    <div class="title-source-actions">${best}${toggle}${retry}</div>
     <div class="catalog-stream-list">${view.visible.length
-      ? view.visible.map((stream, index) => catalogStreamRowMarkup(stream, index, { contentType: "movie", requestSerial: view.requestSerial })).join("")
+      ? view.visible.map((stream, index) => catalogStreamRowMarkup(stream, index, { contentType: "movie", requestSerial: view.requestSerial, moviePlay: true })).join("")
       : emptyMarkup({ compact: true, title: view.floorOnly ? "None at 720p or better with 2+ peers" : "No sources found" })}</div>`;
 }
 
@@ -862,19 +948,28 @@ function renderTitleMovieSources() {
   section.innerHTML = titleMovieSourcesMarkup(titleInfo(subject, titleMetaFor(subject.type, subject.id)));
 }
 
-async function loadTitleMovieSources({ scroll = false } = {}) {
+async function loadTitleMovieSources({ scroll = false, force = false, paint = true } = {}) {
   const id = titleView.id;
-  if (!id) return;
+  if (!id || titleView.type !== "movie") return;
+  const previous = titleMovieView?.id === id ? titleMovieView : null;
+  // One lookup per entered movie. Re-renders (metadata, ratings, Library saves)
+  // must not issue new network requests; an explicit Retry can replace errors.
+  if (previous?.status === "loading" || (previous && !force)) {
+    if (scroll) $("#title-sources")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  if (force && previous) retireTitleMovieSelection();
   const routeToken = catalogSeriesToken;
   const request = {
     id, routeToken, requestSerial: ++titleMovieSourceRequestSerial,
-    status: "loading", streams: [], floorOnly: false, error: "", visible: [], paintedRows: [],
+    status: "loading", streams: previous?.streams || [], floorOnly: Boolean(previous?.floorOnly),
+    error: "", visible: [], paintedRows: [],
   };
   const ownsCache = () => titleMovieView === request && titleView.id === id
     && titleView.type === "movie" && catalogSeriesToken === routeToken;
   const mayPaint = () => ownsCache() && viewActive("title");
   titleMovieView = request;
-  if (mayPaint()) renderTitleMovieSources();
+  if (paint && mayPaint()) renderTitleMovieSources();
   if (scroll) $("#title-sources")?.scrollIntoView({ behavior: "smooth", block: "start" });
   try {
     const data = await fetchJson(`/api/streams?type=movie&id=${encodeURIComponent(id)}`);
@@ -887,6 +982,89 @@ async function loadTitleMovieSources({ scroll = false } = {}) {
     request.error = error.message || "The source lookup failed";
   }
   if (mayPaint()) renderTitleMovieSources();
+}
+
+// An explicit movie Play selection reuses the existing playback intent API.
+// Establish the playback intent before any metadata await; a newer selection
+// or route change fences the old result and cannot start hidden playback.
+async function playTitleMovieStream(view, stream, button) {
+  if (stream?.magnet && torrentResourceKey(view.playPending?.magnet) === torrentResourceKey(stream.magnet)
+    && view.playPending?.fileIdx === stream.fileIdx
+    && playbackIntentOwner.canContinue(view.playPending?.intent)) return;
+  if (!stream?.magnet || !torrentResourceKey(stream.magnet)) {
+    setToolStatus(TITLE_STATUS, "The selected source has no usable torrent identity.", true);
+    return;
+  }
+  view.playPending?.controller.abort("another movie quality selected");
+  const claim = claimPlaybackIntent("catalog-source", { magnet: stream.magnet });
+  if (!claim) return;
+  const request = {
+    magnet: stream.magnet, fileIdx: stream.fileIdx, routeKey: titleView.routeKey, requestSerial: view.requestSerial,
+    controller: new AbortController(),
+    intent: claim.intent,
+  };
+  view.playPending = request;
+  const current = () => titleMovieView === view && view.playPending === request
+    && titleView.routeKey === request.routeKey && titleView.type === "movie"
+    && viewActive("title") && !request.controller.signal.aborted
+    && playbackIntentOwner.canContinue(claim.intent);
+  const oldText = button?.querySelector(":scope > span")?.textContent || "Play";
+  let accepted = false;
+  try {
+    if (button?.isConnected) { button.disabled = true; setButtonText(button, "Opening…"); }
+    setToolStatus(TITLE_STATUS, "Opening selected movie quality…");
+    const catalog = titleCatalogMeta();
+    const hash = torrentResourceKey(stream.magnet);
+    if (stream.infoHash && String(stream.infoHash).toLowerCase() !== hash) throw new Error("Source hash mismatch.");
+    if (stream.fileIdx != null && (!Number.isSafeInteger(stream.fileIdx) || stream.fileIdx < 0))
+      throw new Error("The selected source has an invalid file index.");
+    const stored = libraryEntryById(hash);
+    if (stored && torrentResourceKey(stored.magnet) !== hash) throw new Error("Saved source identity mismatch.");
+    // A saved torrent is reusable only for the exact verified movie and BTIH.
+    // A conflicting Library owner must never be relinked by display name.
+    if (stored?.catalogId && (stored.catalogId !== catalog.id || stored.catalogType !== "movie"))
+      throw new Error("This torrent is saved under a different title.");
+    const exactMagnet = torrentResourceKey(stream.magnet);
+    const reusable = stored?.catalogId === catalog.id && stored?.catalogType === "movie"
+      && stored.magnet && torrentResourceKey(stored.magnet) === exactMagnet;
+    const entry = reusable ? stored : await importCatalogStream(catalog, stream, {
+      seriesKey: titleView.key || null, quiet: true, signal: request.controller.signal,
+    });
+    if (!current()) return;
+    if (!entry || String(entry.id || "").toLowerCase() !== hash || torrentResourceKey(entry.magnet) !== hash
+      || entry.catalogId !== catalog.id || entry.catalogType !== "movie")
+      throw new Error("The selected movie torrent could not be verified in your Library.");
+    const files = (entry.episodes || []).filter((episode) =>
+      (typeof episode?.fileIndex === "number" || (typeof episode?.fileIndex === "string" && /^\d+$/.test(episode.fileIndex)))
+      && Number.isSafeInteger(Number(episode.fileIndex)) && Number(episode.fileIndex) >= 0);
+    const index = Number.isInteger(stream.fileIdx) && stream.fileIdx >= 0
+      ? stream.fileIdx : files.length === 1 ? Number(files[0].fileIndex) : null;
+    if (!Number.isSafeInteger(index) || files.filter((file) => Number(file.fileIndex) === index).length !== 1)
+      throw new Error("This torrent contains multiple or changed video files. Choose its exact file from the Library.");
+    // playLibraryEpisode owns the actual storage-budget check, session lease,
+    // child intent and player startup. A successful import is not playback.
+    request.origin = captureMoviePlaybackOrigin(claim.intent);
+    request.handedOff = true;
+    accepted = await playLibraryEpisode(entry.id, index, { parentIntent: claim.intent });
+
+    if (!accepted && current())
+      setToolStatus(TITLE_STATUS, "Could not start the selected movie source. Check the player or Storage budget.", true);
+  } catch (error) {
+    if (current()) setToolStatus(TITLE_STATUS, error.message || "Could not play this source", true);
+  } finally {
+    if (!accepted && request.handedOff) rememberFailedMoviePlayback(request.origin);
+    retirePlaybackMetadataReservation(claim.metadataReservation, { magnet: stream.magnet });
+    if (claim.root) playbackIntentOwner.settle(claim.intent, accepted ? "accepted" : "failed");
+    if (view.playPending === request) view.playPending = null;
+    if (button?.isConnected) { button.disabled = false; setButtonText(button, oldText); }
+  }
+}
+
+export function retireTitleMovieSelection() {
+  const request = titleMovieView?.playPending;
+  if (!request || request.handedOff) return;
+  request.controller.abort("left movie selection");
+  playbackIntentOwner.cancelCurrentForNavigation(request.intent);
 }
 
 function titleMissingMarkup() {
@@ -994,7 +1172,7 @@ function featureTitleHeroMarkup(info) {
         </div>
       </div>
       <div class="comic-detail-hero__scores title-hero__scores">${scores}<div id="title-lvl-rating-slot" class="title-lvl-rating-slot"></div></div>
-      ${info.description ? `<details class="comic-detail-hero__description"><summary>${escapeHtml(info.description)}</summary><p>${escapeHtml(info.description)}</p></details>` : ""}
+      ${info.description ? `<p class="comic-detail-hero__description" data-see-more>${escapeHtml(info.description)}</p>` : ""}
       ${info.genres?.length ? `<ul class="title-genres" aria-label="Genres">${info.genres.map((genre) => `<li>${escapeHtml(genre)}</li>`).join("")}</ul>` : ""}
     </div>
   </div>
@@ -1010,7 +1188,7 @@ function featureTitleHeroMarkup(info) {
         ${info.subtitle ? `<p class="title-hero__subtitle">${escapeHtml(info.subtitle)}</p>` : ""}
         <div class="title-hero__facts">${metaMarkup(info.facts || [])}<div class="title-hero__scores">${scores}<div id="title-lvl-rating-slot" class="title-lvl-rating-slot"></div></div></div>
         ${info.genres?.length ? `<ul class="title-genres" aria-label="Genres">${info.genres.map((genre) => `<li>${escapeHtml(genre)}</li>`).join("")}</ul>` : ""}
-        ${info.description ? `<p class="title-hero__synopsis">${escapeHtml(info.description)}</p>` : ""}
+        ${info.description ? `<p class="title-hero__synopsis" data-see-more>${escapeHtml(info.description)}</p>` : ""}
         <div class="title-hero__actions">${actions}<div id="title-feature-actions" class="title-feature-actions"></div></div>
       </div>
     </div>
@@ -1056,6 +1234,7 @@ export function renderTitlePage() {
   const route = titleRoute();
   const routeKey = `${route.id}|${route.key}|${route.type}|${route.feature}|${route.item}`;
   if (titleView.routeKey !== routeKey) {
+    retireTitleMovieSelection();
     titleView.routeKey = routeKey;
     titleView.featureSection = route.section || "";
     catalogSeriesView = null;
@@ -1099,6 +1278,8 @@ export function renderTitlePage() {
   const detailsReady = !subject.id || meta || !titleMetaState(subject.type, subject.id).pending;
   recsUi.renderTitleRating($("#title-your-rating"), detailsReady ? titleRatingSubject(subject, info, meta) : null);
   const mainChanged = setTitlePart(main, "main", subject.type === "movie" ? titleMovieMarkup(subject, info, meta) : titleChaptersSectionMarkup(subject, meta, view));
+  if (subject.type === "movie" && subject.id && !titleMovieView)
+    void loadTitleMovieSources();
   if (mainChanged) titleRendered.chapters = "";
   // A movie's open feature section (Comics…) is filled by the feature once its markup is new.
   const movieSection = subject.type === "movie" ? main.querySelector(".title-movie-feature .title-feature-section") : null;
@@ -1159,7 +1340,7 @@ export function handleTitleAction(event) {
   else if (action === "menu" && series) openLibraryContextMenu(event, series.routeKey || series.key, { anchor: button });
   else if (action === "find-title" && series) void titleFindCatalogMatch(series, button);
   else if (action === "retry") retryTitleMeta(subject);
-  else if (action === "movie-sources") void loadTitleMovieSources({ scroll: !button.closest("#title-sources") });
+  else if (action === "movie-sources") void loadTitleMovieSources({ scroll: !button.closest("#title-sources"), force: true });
 }
 
 function titleAddToLibrary(subject) {
@@ -1246,6 +1427,12 @@ export function handleTitleMainClick(event) {
     if (!titleMovieView) return;
     titleMovieView.floorOnly = target.matches(".catalog-fetch-all-movie");
     renderTitleMovieSources();
+  } else if (target.matches(".catalog-play-movie")) {
+    const row = target.closest("[data-stream-index]");
+    const view = titleMovieView;
+    const stream = row?.dataset.sourceRequest === String(view?.requestSerial)
+      ? view?.paintedRows?.[Number(row.dataset.streamIndex)] : null;
+    if (stream && viewActive("title") && titleView.type === "movie") void playTitleMovieStream(view, stream, target);
   } else if (target.matches(".catalog-add-stream")) {
     const row = target.closest("[data-stream-index]");
     const stream = row?.dataset.sourceRequest === String(titleMovieView?.requestSerial)

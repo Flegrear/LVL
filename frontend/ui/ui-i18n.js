@@ -13,6 +13,18 @@ const SPANISH = {
   "Keys cleared. OpenSubtitles stays on.": "Claves borradas. OpenSubtitles sigue activo.",
   "Base and target languages must be different.": "El idioma de base y el de aprendizaje deben ser distintos.",
   "Home": "Inicio", "Watch": "Ver", "Library": "Biblioteca", "Study": "Estudiar", "Review": "Repasar", "Tests": "Pruebas", "Settings": "Ajustes",
+  "Back to title": "Volver al título", "All statuses": "Todos los estados", "Library status": "Estado de la biblioteca",
+  "Planning": "Pendiente", "Rewatching": "Volviendo a ver", "Open saved title": "Abrir título guardado",
+  "Add magnet": "Añadir magnet", "Filter Library or paste magnet": "Filtrar biblioteca o pegar magnet",
+  "Copy magnet link": "Copiar enlace magnet", "Copy magnet link: {source}": "Copiar enlace magnet: {source}",
+  "Magnet link copied": "Enlace magnet copiado", "Could not copy the magnet link.": "No se pudo copiar el enlace magnet.",
+  "This magnet link is no longer saved.": "Este enlace magnet ya no está guardado.",
+  "Reading video file metadata…": "Leyendo metadatos de los vídeos…",
+  "Checking video metadata…": "Comprobando metadatos de los vídeos…",
+  "Invalid or unsupported magnet link. Paste a valid BitTorrent video magnet.": "Enlace magnet inválido o no compatible. Pega un magnet de vídeo BitTorrent válido.",
+  "Multiple saved entries match this magnet. Choose the exact title in your Library.": "Varias entradas guardadas coinciden con este magnet. Elige el título exacto en tu biblioteca.",
+  "No playable video files were found in this torrent.": "No se encontraron vídeos reproducibles en este torrent.",
+  "Could not inspect this magnet. Try another valid video magnet.": "No se pudo inspeccionar este magnet. Prueba con otro magnet de vídeo válido.",
   "WORKSPACE": "ESPACIO DE TRABAJO", "Primary navigation": "Navegación principal", "Main navigation": "Menú principal",
   "Expand navigation": "Expandir menú", "Collapse navigation": "Contraer menú", "Browse by type": "Explorar por tipo",
   "All": "Todo", "Movies": "Películas", "TV Shows": "Series", "Series": "Series", "Anime": "Anime", "Movie": "Película", "TV": "TV",
@@ -139,6 +151,7 @@ const SPANISH = {
   "ChatGPT limits how long voice can run each day. This counts the voice time used from this app in the last 24 hours. 3 hours is a rough guide, not ChatGPT's exact limit.": "ChatGPT limita el tiempo de voz disponible cada día. Esto cuenta el tiempo de voz usado desde esta aplicación durante las últimas 24 horas. Las 3 horas son una referencia aproximada, no el límite exacto de ChatGPT.",
   "Your browser turns what you say into text, and the coach checks that text against the target. It can't score accent or tone.": "Tu navegador convierte tu voz en texto y el tutor compara ese texto con el objetivo. No puede evaluar el acento ni el tono.",
   "After the coach answers, the mic turns on again by itself, so you can keep going without clicking.": "Cuando responde el tutor, el micrófono vuelve a activarse automáticamente para que puedas seguir sin hacer clic.",
+  "See more…": "Ver más…", "See less": "Ver menos",
 };
 
 const en = {};

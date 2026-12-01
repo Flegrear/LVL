@@ -22,6 +22,11 @@ const mustExist = [
   // The Comics extension runner (ext-runner/build.mjs) and its own Java runtime.
   'ext-runner/lvl-ext-runner.jar', 'ext-runner/NOTICE.txt',
   'ext-runner/runtime/bin/java.exe', 'ext-runner/runtime/release', 'ext-runner/runtime/legal/java.base/LICENSE',
+  'runtime/source-browser/LVL-SourceSandbox.exe', 'runtime/source-browser/LVL-SourceWebView.exe',
+  'runtime/source-browser/LVL-SourceCheck.exe',
+  'runtime/source-browser/Microsoft.Web.WebView2.Core.dll', 'runtime/source-browser/Microsoft.Web.WebView2.WinForms.dll',
+  'runtime/source-browser/WebView2Loader.dll', 'runtime/source-browser/WEBVIEW2-LICENSE.txt',
+  'runtime/source-browser/WEBVIEW2-NOTICE.txt',
 ];
 
 const forbiddenTop = new Set([
@@ -72,6 +77,8 @@ export function validatePayload(payload, { checkRuntime = false, candidateVersio
   }
   assert.equal(fs.readFileSync(path.join(root, 'LVL.exe')).toString('ascii', 0, 2), 'MZ', 'Launcher must be a Windows PE executable');
   assert.equal(fs.readFileSync(path.join(root, 'runtime', 'node.exe')).toString('ascii', 0, 2), 'MZ', 'Node must be a Windows PE executable');
+  for (const name of mustExist.filter(name => name.startsWith('runtime/source-browser/') && /\.(?:exe|dll)$/.test(name)))
+    assert.equal(fs.readFileSync(path.join(root, name)).toString('ascii', 0, 2), 'MZ', `Invalid source browser PE: ${name}`);
   const installed = checkedJson(path.join(root, 'installed-app.json'));
   const pkg = checkedJson(path.join(root, 'package.json'));
   assertReleaseVersion({ packageVersion: pkg.version, lockVersion: pkg.version,
