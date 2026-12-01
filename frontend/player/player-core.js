@@ -1028,7 +1028,7 @@ function reopenWaitingTorrentSeek(waiting) {
         video, media: state.currentMediaProbe, context: waiting.context,
         android: Boolean(window.LvlAndroid ||
           /\bLVL-Android\//.test(window.navigator?.userAgent || "")),
-        optIn: window.__LVL_EXPERIMENTAL_ORIGINAL_HEVC_MSE === true,
+        optIn: window.__LVL_EXPERIMENTAL_ORIGINAL_HEVC_MSE !== false,
       }));
   }
   clearWaitingTorrentSeek();
@@ -2457,10 +2457,13 @@ function openProgressiveSeekAt(target, { wasPlaying = !video.paused } = {}) {
   return true;
 }
 let remuxMseWarmSeek = null;
-// A failed experimental HEVC decoder is never tried again in the same source
-// load. Reopening a different Watch owner is the only way to make a new
-// explicit opt-in attempt; ordinary native copy stays the one-way fallback.
+// A failed HEVC MSE decoder is never tried again in the same source load.
+// Reopening a different Watch owner is the only way to make a new attempt;
+// ordinary native copy stays the one-way fallback.
 let rejectedOriginalHevcMseOwner = null;
+// Original-copy HEVC MSE is on by default on Android (see remux-mse.js). A
+// comparison run can turn it off for the page with
+// window.__LVL_EXPERIMENTAL_ORIGINAL_HEVC_MSE = false.
 
 function cancelRemuxMseWarmSeek() {
   const warm = remuxMseWarmSeek;
@@ -3402,7 +3405,7 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
       video, media: state.currentMediaProbe, context,
       android: Boolean(window.LvlAndroid ||
         /\bLVL-Android\//.test(window.navigator?.userAgent || "")),
-      optIn: window.__LVL_EXPERIMENTAL_ORIGINAL_HEVC_MSE === true,
+      optIn: window.__LVL_EXPERIMENTAL_ORIGINAL_HEVC_MSE !== false,
     });
   // HEVC may skip hidden preroll only after its own response/init/frame proof
   // has been established by this one original-copy MSE producer.
