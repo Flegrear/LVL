@@ -110,8 +110,7 @@
     background-color: #000 !important;
     color: #fff !important;
   }
-  .catalog-filter-sheet__body .android-comics-discover-controls,
-  .catalog-filter-sheet__body .anime-browser-filters {
+  .catalog-filter-sheet__body .android-comics-discover-controls {
     display: grid !important;
     grid-template-columns: repeat(2,minmax(0,1fr));
     align-items: end;
@@ -121,18 +120,6 @@
     border: 0;
     background: #000;
   }
-  .catalog-filter-sheet__body .anime-browser-filters > label {
-    min-width: 0;
-    width: 100%;
-    flex: none;
-  }
-  .catalog-filter-sheet__body .anime-browser-filters > .ui-btn { justify-self: start; }
-  #view-home .catalog-filter-sheet__body #anime-browser-form > label:first-child {
-    display: grid !important;
-    grid-column: 1 / -1;
-  }
-  /* Keep the real submit button available: it remains the owner of the
-     existing Anime search/apply behavior, including the original FormData. */
   .catalog-filter-sheet__body .android-comics-discover-controls > [data-android-discover-reset] {
     min-height: 40px;
   }
@@ -141,30 +128,13 @@
     border: 0;
     background: #000;
   }
-  .catalog-filter-sheet__body .android-comics-discover-field > .android-select-trigger,
-  .catalog-filter-sheet__body .anime-browser-filters .android-select-trigger {
+  .catalog-filter-sheet__body .android-comics-discover-field > .android-select-trigger {
     width: 100%;
     min-width: 0;
   }
   .catalog-filter-sheet__body :is(label, .android-comics-discover-field) > select {
     width: 100%;
     min-width: 0;
-  }
-  #view-home .phone-catalog-disclosure[data-phone-catalog-kind="anime"] .phone-catalog-disclosure__summary {
-    display: none !important;
-  }
-  #view-home .phone-catalog-disclosure[data-phone-catalog-kind="anime"] {
-    gap: 6px;
-    padding-block: 0;
-  }
-  #view-home .anime-browser:has(> .phone-catalog-disclosure[data-phone-catalog-kind="anime"]) {
-    gap: 10px;
-    padding-top: 10px;
-  }
-  #view-home .phone-catalog-disclosure[data-phone-catalog-kind="anime"] .phone-catalog-disclosure__toggle,
-  #view-home .phone-catalog-disclosure[data-phone-catalog-kind="anime"] .phone-catalog-disclosure__reset {
-    background: #000;
-    color: #fff;
   }
   #view-home .anime-browser-status:empty,
   html.lvl-android #view-comics .android-comics-discover-status:empty {
@@ -174,8 +144,7 @@
     background: #000;
   }
   @media (max-width: 350px) {
-    .catalog-filter-sheet__body .android-comics-discover-controls,
-    .catalog-filter-sheet__body .anime-browser-filters {
+    .catalog-filter-sheet__body .android-comics-discover-controls {
       grid-template-columns: minmax(0, 1fr);
       gap: 8px;
     }

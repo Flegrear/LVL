@@ -59,9 +59,8 @@ export function mountCatalogFilterSheet({
   const originalParent = content.parentNode;
   const originalNext = content.nextSibling;
   const owner = form.closest(".anime-browser") || form;
-  // Comics moves its controls into a dialog *inside* its original form.
-  // Anime moves the entire form into a dialog inside its original .anime-browser.
-  // In both cases native FormData, requestSubmit and delegated events survive.
+  // Comics moves its controls into a dialog *inside* its original form, so
+  // native FormData, requestSubmit and delegated events survive.
   owner.append(dialog);
   let active = false;
   let disposed = false;
