@@ -9,6 +9,7 @@ import { SPEECH_SAMPLE_RATE } from "../../shared/subtitles/subtitle-sync.js";
 import { speechTapeWriter } from "../media/speech-tape.js";
 import { createTranscodePlan, transcodeVideoFilter } from "../../shared/media/media-compat.js";
 import { detectHardwareH264Encoder, hardwareVideoEncodingArgs } from "../media/hardware-transcode.js";
+import { classifyFfmpegFailure, conversionDecoderMissing, conversionDecoderMissingMessage } from "../media/conversion-capability.js";
 import { pruneExitedTranscodes } from "../media/transcode-slot-lifecycle.js";
 import { mediaAdmissionsClosed, stopRegisteredMediaChild } from "../media/media-shutdown.js";
 import { pipeRemuxAhead } from "../media/remux-run-ahead.js";
@@ -270,8 +271,18 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     json(res, 422, { error: "HDR conversion requires tone mapping, unavailable in this Android build" });
     return;
   }
+  // Refuse before FFmpeg starts when the probed source codec has no decoder
+  // in this build (Android has none for AV1, VC-1 or WMV). Starting anyway
+  // fails after the response begins and is blamed on the encoder.
+  const missingDecoder = plan.video.mode === "h264" && media?.video?.codec
+    ? conversionDecoderMissing(ffmpegPath, media.video.codec) : false;
   const videoEncoder = plan.video.mode === "copy" ? "copy" : await videoTranscodeEncoder();
   if (res.destroyed || res.writableEnded) return;
+  if (await missingDecoder) {
+    if (!res.destroyed && !res.writableEnded)
+      json(res, 422, { error: conversionDecoderMissingMessage(media.video.codec) });
+    return;
+  }
   if (!videoEncoder) {
     json(res, 422, { error: "H.264 conversion is unavailable on this Android device" });
     return;
@@ -498,13 +509,15 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     "-i", sourceUrl,
     "-map", explicitCopy ? `0:${media.video.streamIndex}` : "0:v:0",
     ...(explicitCopy && !audioTracks.length ? ["-an"] : ["-map", explicitCopy ? `0:${audioTracks[audioTrackOrder].streamIndex}` : `0:a:${audioTrackOrder}?`]),
-    ...(plan.video.mode === "copy" ? ["-c:v", "copy"] : hardwareVideoEncodingArgs(videoEncoder, media?.video?.height)),
+    ...(plan.video.mode === "copy" ? ["-c:v", "copy"] : hardwareVideoEncodingArgs(videoEncoder, media?.video?.height, media?.video?.frameRate)),
     ...(plan.video.mode === "copy"
       ? (plan.video.tag ? ["-tag:v", plan.video.tag] : [])
       : [
         "-pix_fmt", "yuv420p",
         ...(videoFilter ? ["-vf", videoFilter] : []),
-        ...(encodedAdmission ? ["-force_key_frames", "expr:gte(t,n_forced*2)"] : []),
+        // Two-second keyframes also bound the first fragment of an uncached
+        // libx264 conversion; hardware encoders get the same GOP from -g.
+        ...(encodedAdmission || videoEncoder === "libx264" ? ["-force_key_frames", "expr:gte(t,n_forced*2)"] : []),
         ...(plan.video.toneMapToSdr ? ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"] : []),
       ]),
     "-c:a", plan.audio.codec,
@@ -821,7 +834,8 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
         remuxRecorder.transform.once("close", finalize);
       }
     }
-    if (code && videoEncoder !== "copy" && videoEncoder !== "libx264" && !cancelledByClient) {
+    if (code && videoEncoder !== "copy" && videoEncoder !== "libx264" && !cancelledByClient
+      && classifyFfmpegFailure(stderr, videoEncoder) !== "input") {
       failedHardwareEncoder = videoEncoder;
       failedHardwareEncoderAt = Date.now();
       hardwareProbeRetryAt = failedHardwareEncoderAt + FAILED_ENCODER_RETRY_MS;
