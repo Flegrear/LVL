@@ -16,6 +16,7 @@ import { videoProgressComplete, videoPartialProgress, videoWatchedChoice,
 import { COMIC_TYPES, createComicsData, present } from "./comics-data.js";
 import { createAppRatingRevision } from "./rating-revision.js";
 import { causallyTracked, createSyncCausalLedger } from "./causal-ledger.js";
+import { appRatingKey } from "../recommendations/recs-store.js";
 
 const TITLE_FIELDS = ["title", "displayTitle", "rawName", "seriesKey", "magnet", "coverUrl", "catalogId", "catalogType", "mediaKind", "aliases", "sourceMeta",
   "addedAt", "trackingStatus", "watchedTitleAt", "artworkIndex", "artworkSource", "artworkPinned", "chapterFileIndexes", "chapterLabels", "catalogOnly", "externalSource", "externalId"];
@@ -321,33 +322,39 @@ export function createLocalData({ appState, db, recs, log = console }) {
     throw new Error("The Library kept changing while sync applied changes; it tries again on the next sync");
   }
 
-  function applyRating(change, previous, done) {
-    if (!tableExists("rec_ratings")) return;
+  // The app rating identity an incoming change names: its own value, else the
+  // previous accepted value, else the row stored under its key.
+  function ratingIdentity(change, previous) {
     const value = change.value || previous?.value || {};
     const existing = db.prepare("SELECT * FROM rec_ratings WHERE rating_key = ?").get(change.id);
+    const identity = { catalogId: value.catalogId || existing?.catalog_id || "",
+      seriesKey: value.seriesKey || existing?.series_key || "", season: value.season ?? existing?.season ?? null,
+      kind: value.kind || existing?.kind || null };
+    return { value, existing, identity };
+  }
+
+  function applyRating(change, previous, done) {
+    if (!tableExists("rec_ratings")) return;
+    const { value, existing, identity } = ratingIdentity(change, previous);
     // The sync journal has already selected this record using the full HLC
     // and protected later local edits. The app rating's wall-clock updated_at
     // can be days ahead of a peer and must not veto the accepted record.
     if (existing && existing.source !== "app") return;
-    const identity = { catalogId: value.catalogId || existing?.catalog_id || "",
-      seriesKey: value.seriesKey || existing?.series_key || "", season: value.season ?? existing?.season ?? null,
-      kind: value.kind || existing?.kind || null };
     if (change.value === null) {
       const imported = existing?.provenance_json && JSON.parse(existing.provenance_json)?.source === "anilist";
       // Retiring the old imported/local wire type cannot remove the current
       // other-type rating. Its absent projection is a real tombstone, not a
       // synthetic deletion of the other type.
       if (Boolean(imported) !== (change.type === "rating.imported")) { done.add(change); return; }
-      if (existing && (identity.catalogId || identity.seriesKey))
-        recs.setAppRating({ ...identity, score: null, status: null });
-      else db.prepare("DELETE FROM rec_ratings WHERE rating_key = ? AND source = 'app'").run(change.id);
-      // A kind-namespaced identity must not be marked removed if the producer
-      // resolved a different key or refused the deletion.
-      if (db.prepare("SELECT 1 FROM rec_ratings WHERE rating_key = ?").get(change.id)) return;
+      // A retired legacy key is distinct from its live replacement. The
+      // normal rating writer may migrate keys, so deletion must target only
+      // the exact row named by this tombstone.
+      const removed = db.prepare("DELETE FROM rec_ratings WHERE rating_key = ? AND source = 'app'").run(change.id);
+      if (removed.changes) recs.markRatingsChanged?.();
     } else {
       if (!identity.catalogId && !identity.seriesKey) return;
-      recs.setAppRating({ ...identity, title: value.title || "", kind: value.kind || null, year: value.year ?? null, score: value.score ?? null, status: value.status || null,
-        provenance: value.provenance || null });
+      recs.setAppRating({ ...identity, title: value.title || "", year: value.year ?? null, score: value.score ?? null, status: value.status || null,
+        provenance: value.provenance || null }, { incomingKey: change.id });
     }
     done.add(change);
   }
@@ -362,6 +369,23 @@ export function createLocalData({ appState, db, recs, log = console }) {
     const row = out.find(item => item.type === change.type && item.id === change.id);
     return row ? records.clean(change.type, row.value) : null;
   };
+  // The key this device keeps an incoming change under. An older peer can still
+  // name a record by a verified alias (a re-keyed source, chapter or manga), a
+  // legacy unscoped read key, or an un-namespaced rating key; the stores write
+  // it under the current key, so the proof must follow that key. Rating
+  // deletions only touch the row stored under the incoming key.
+  function targetOf(change, previous) {
+    if (change.type.startsWith("rating.")) {
+      if (!tableExists("rec_ratings")) return null;
+      if (change.value === null) return { id: change.id };
+      const { identity } = ratingIdentity(change, previous);
+      const id = typeof recs.resolveAppRatingKey === "function"
+        ? recs.resolveAppRatingKey(identity, { incomingKey: change.id })
+        : appRatingKey(identity);
+      return id ? { id } : null;
+    }
+    return comics.canonical(change, previous);
+  }
   function applyCausalOne(change, previous, done) {
     // Both producer state and per-field HLC proof must commit together.
     // SAVEPOINT is safe inside the outer journal's BEGIN IMMEDIATE; no
@@ -369,8 +393,43 @@ export function createLocalData({ appState, db, recs, log = console }) {
     db.exec("SAVEPOINT sync_causal_one");
     try {
       if (change.type.startsWith("rating.")) ratingRevision.ensure();
-      const before = projectionOf(change);
-      const decision = causal.probe(causalScope, change, before);
+      // Once an unscoped read deletion has been durably accepted for its
+      // original owner, retrying that same wire event must not resolve it
+      // against a different work's newly materialized compatibility shadow.
+      if (change.type === "comic.read" && change.value === null
+        && change.id.split("/").length === 2
+        && causal.probe(causalScope, change, null) === "already") {
+        db.exec("RELEASE sync_causal_one");
+        done.add(change);
+        return;
+      }
+      const target = targetOf(change, previous);
+      if (!target) {
+        // An unscoped deletion can lose its sole local owner as a result of
+        // applying it. Only an existing durable receipt can acknowledge an
+        // otherwise unresolvable retry.
+        if (change.type === "comic.read" && change.value === null
+          && causal.probe(causalScope, change, null) === "already") done.add(change);
+        db.exec("RELEASE sync_causal_one");
+        return;
+      }
+      if (target.obsolete) {
+        // A retired favorite id after a local verified rekey: the applier
+        // acknowledges it without writing, so there is no projection to prove.
+        const acknowledged = new Set();
+        comics.apply(change, acknowledged, { acceptedBySync: true });
+        db.exec("RELEASE sync_causal_one");
+        if (acknowledged.has(change)) done.add(change);
+        return;
+      }
+      const subject = target.id === change.id ? change : { ...change, id: target.id };
+      const before = projectionOf(subject);
+      // If the producer was rekeyed before this build recorded a canonical
+      // proof, an existing proof under the verified legacy key can still
+      // distinguish an unchanged projection from an unsent local edit.
+      const legacy = subject !== change && !causal.read(causalScope, subject.type, subject.id)
+        ? causal.read(causalScope, change.type, change.id) : null;
+      const decision = causal.probe(causalScope, legacy ? change : subject, before);
       if (decision === "unsupported") {
         db.exec("RELEASE sync_causal_one");
         return; // keep unknown future local metadata and pending remote intact
@@ -380,6 +439,8 @@ export function createLocalData({ appState, db, recs, log = console }) {
         return; // unsent independent local edit wins; remote stays unapplied
       }
       if (decision === "already") {
+        if (legacy && !causal.record(causalScope, { ...subject, at: legacy.accepted_at }, before))
+          throw new Error("A newer causal record already owns this sync item");
         db.exec("RELEASE sync_causal_one");
         done.add(change); // a previously persisted causal proof, not an invented ack
         return;
@@ -387,17 +448,24 @@ export function createLocalData({ appState, db, recs, log = console }) {
       const appliedOne = new Set();
       if (change.type.startsWith("rating."))
         applyRating(change, previous, appliedOne);
-      else comics.apply(change, appliedOne, { acceptedBySync: true });
-      if (!appliedOne.has(change)) {
+      // A legacy read deletion may derive its owner from the last accepted
+      // wire value even after the legacy shadow was removed. Use that same
+      // scoped target for the actual deletion and for its content proof.
+      else comics.apply(change.type === "comic.read" && change.value === null ? subject : change,
+        appliedOne, { acceptedBySync: true });
+      if (!appliedOne.has(change) && !appliedOne.has(subject)) {
         db.exec("ROLLBACK TO sync_causal_one");
         db.exec("RELEASE sync_causal_one");
         return;
       }
-      const after = projectionOf(change);
+      const after = projectionOf(subject);
       if (change.value === null ? after !== null : after === null)
         throw new Error("Producer did not materialize the requested sync record");
-      if (!causal.record(causalScope, change, after))
+      if (!causal.record(causalScope, subject, after))
         throw new Error("A newer causal record already owns this sync item");
+      if (subject !== change && change.type === "comic.read" && change.value === null
+        && !causal.record(causalScope, change, null))
+        throw new Error("A newer causal record already owns the legacy read key");
       db.exec("RELEASE sync_causal_one");
       done.add(change);
     } catch (error) {
@@ -424,6 +492,16 @@ export function createLocalData({ appState, db, recs, log = console }) {
     },
     inspectCausality(type, id) {
       return { item: causal.read(causalScope, type, id), fields: causal.fields(causalScope, type, id) };
+    },
+    canonicalTarget(change, previous) {
+      try { return targetOf(change, previous); }
+      catch { return null; } // ambiguous/unresolvable input stays pending
+    },
+    matchesCausalProjection(type, id, value) {
+      if (!causallyTracked(type)) return false;
+      const accepted = causal.read(causalScope, type, id);
+      return Boolean(accepted && causal.probe(causalScope,
+        { type, id, at: accepted.accepted_at, value }, value) === "already");
     },
     // A first-time join may have an unsent local title (artwork, source data)
     // colliding with a newer accepted AniList display snapshot. Keep the
@@ -471,7 +549,9 @@ export function createLocalData({ appState, db, recs, log = console }) {
       if (library.length) applyLibrary(library, done, onLibraryApplied);
       const isRating = (change) => change.type === "rating.lvl" || change.type === "rating.imported";
       const order = (change) => (isRating(change) ? -1 : COMIC_TYPES.indexOf(change.type));
-      const other = changes.filter((item) => order(item) !== -1 || isRating(item)).sort((a, b) => order(a) - order(b));
+      const other = changes.filter((item) => order(item) !== -1 || isRating(item))
+        .sort((a, b) => order(a) - order(b)
+          || (a.type === b.type ? compareStamps(b.at, a.at) : 0));
       const applyOther = () => {
         for (const change of other) {
           // A change LVL's own stores refuse stays pending instead of failing the whole sync.

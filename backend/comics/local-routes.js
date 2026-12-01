@@ -321,6 +321,8 @@ export async function handleLocalRoutes(req, res, url, deps) {
     if (!hasFiles()) return bad("This title has no local files", 404);
     const status = from.startsWith("local-") ? local.localTitle(from)?.status : null;
     if (anilistId) {
+      try { local.assertRematchRatings?.(from, `anilist-${anilistId}`); }
+      catch (error) { return bad(error.message, error.statusCode || 500); }
       try {
         const entry = await ensureEntry(anilistId, status || "PLANNING", { isCurrent: hasFiles });
         if (!hasFiles()) return bad("This title has no local files", 404);
@@ -328,7 +330,9 @@ export async function handleLocalRoutes(req, res, url, deps) {
           throw new Error("Comic Library metadata is incomplete");
       } catch (error) { return bad(error.message || "Comic Library metadata is unavailable", 502); }
     }
-    const target = local.rematch(from, anilistId ? `anilist-${anilistId}` : null);
+    let target;
+    try { target = local.rematch(from, anilistId ? `anilist-${anilistId}` : null); }
+    catch (error) { return bad(error.message, error.statusCode || 500); }
     if (!target) return bad("This title has no local files", 404);
     return ctx.json(res, 200, { workId: target }), true;
   }

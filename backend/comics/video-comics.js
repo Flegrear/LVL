@@ -59,6 +59,7 @@ export function createVideoComics({ db, now = Date.now, local, linked }) {
     )`);
   const q = {
     linksOf: db.prepare("SELECT * FROM comic_video_links WHERE video_id = ?"),
+    anyLinkOf: db.prepare("SELECT 1 FROM comic_video_links WHERE work_id = ? LIMIT 1"),
     origins: db.prepare("SELECT * FROM comic_video_links WHERE origin = 1"),
     originOf: db.prepare("SELECT * FROM comic_video_links WHERE work_id = ? AND origin = 1"),
     link: db.prepare(`INSERT INTO comic_video_links (work_id, video_id, video_type, video_title, origin, hidden, added_at) VALUES (?, ?, ?, ?, ?, 0, ?)
@@ -106,13 +107,28 @@ export function createVideoComics({ db, now = Date.now, local, linked }) {
 
   // The page's draft: a source title for this video with no sources yet (made when asked).
   function draftFor(video, { create = false } = {}) {
-    const existing = q.titlesOf.all(video.id).find((row) => !sourceCount(row.work_id));
+    const titles = q.titlesOf.all(video.id);
+    const existing = titles.find((row) => {
+      // A synced Library entry may arrive before its source links. A missing
+      // source alone is not proof that the existing work is an unused draft.
+      const owner = local.localTitle(row.work_id);
+      return owner?.status === NOT_IN_LIBRARY
+        && isSyncableSourceTitleKey(owner.series_key)
+        && owner.series_key.startsWith(`video:${video.id}#`)
+        && localIdFor(owner.series_key) === row.work_id
+        && originOf(row.work_id)?.id === video.id
+        && !local.hasLocalFiles(row.work_id)
+        && !sourceCount(row.work_id);
+    });
     if (existing) return existing.work_id;
     if (!create) return null;
-    for (let n = q.titlesOf.all(video.id).length + 1; n < 10_000; n += 1) {
+    for (let n = titles.length + 1; n < 10_000; n += 1) {
       const seriesKey = `video:${video.id}#${n}`;
       const id = localIdFor(seriesKey);
-      if (local.localTitle(id)) continue;
+      // Do not reclaim an ID whose local title is absent but whose source or
+      // video association still survives (for example after partial import).
+      if (local.localTitle(id) || q.title.get(id) || q.anyLinkOf.get(id)
+        || local.hasLocalFiles(id) || sourceCount(id)) continue;
       local.createTitle({ id, title: video.title, seriesKey, status: NOT_IN_LIBRARY });
       q.addTitle.run(id, video.id, now());
       q.link.run(id, video.id, video.type, video.title, 1, now());
