@@ -289,9 +289,16 @@ export function installPhonePlayerControls({
     rowInFullscreen = false;
     closeMore();
     if (hasPopover()) closePopovers?.();
+    // Move back only what is out of place. Re-appending the whole row also
+    // detaches the focused fullscreen button; restoring that focus forces a
+    // synchronous style and layout of the page while the screen rotates,
+    // which dropped 9-20 video frames on a phone.
+    let cursor = row.firstElementChild;
     for (const node of originalRowChildren) {
       node.classList?.remove("phone-fullscreen-extra");
-      row.append(node);
+      while (cursor && (cursor === moreButton || !originalRowChildren.includes(cursor))) cursor = cursor.nextElementSibling;
+      if (node === cursor) { cursor = cursor.nextElementSibling; continue; }
+      row.insertBefore(node, cursor);
     }
     moreButton.remove?.();
     morePanel.remove?.();
@@ -305,7 +312,7 @@ export function installPhonePlayerControls({
     }
     delete row.dataset.fullscreenSingleRow;
     if (focusWasInOverflow) doc.getElementById("player-fullscreen")?.focus?.({ preventScroll: true });
-    else if (focusBeforeRestore?.isConnected && originalRowChildren.some((node) =>
+    else if (focusBeforeRestore !== doc.activeElement && focusBeforeRestore?.isConnected && originalRowChildren.some((node) =>
       node === focusBeforeRestore || node.contains?.(focusBeforeRestore))) focusBeforeRestore.focus?.({ preventScroll: true });
   };
   const syncFullscreenRow = () => {
@@ -372,9 +379,18 @@ export function installPhonePlayerControls({
     translateUi(moreButton);
     for (const node of originalRowChildren) {
       node.classList?.toggle("phone-fullscreen-extra", !inline.has(node));
-      if (!alreadyPlaced) {
-        if (inline.has(node)) row.append(node);
-        else morePanel.append(node);
+    }
+    if (!alreadyPlaced) {
+      // Park extras first, then put inline controls in order, moving only
+      // nodes that are out of place. The focused fullscreen button normally
+      // stays attached, so no focus restore (and its forced layout) is needed.
+      for (const node of originalRowChildren) if (!inline.has(node)) morePanel.append(node);
+      let cursor = row.firstElementChild;
+      for (const node of originalRowChildren) {
+        if (!inline.has(node)) continue;
+        while (cursor && !inline.has(cursor)) cursor = cursor.nextElementSibling;
+        if (node === cursor) { cursor = cursor.nextElementSibling; continue; }
+        row.insertBefore(node, cursor);
       }
     }
     if (nativeFullscreen) {
