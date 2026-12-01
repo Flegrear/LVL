@@ -21,7 +21,13 @@ export function sourceStartupFailureDetail(error) {
   if (error?.code === "player_storage_too_small")
     return "The selected video exceeds the player storage budget. Check Settings, Storage.";
   const status = Number(error?.httpStatus ?? error?.status);
-  if (status === 429) return "The server is busy. Retry this source.";
+  if (status === 429) {
+    // Name the server's limit: "busy" alone hid which one was reached.
+    const reason = String(error?.message || "").trim();
+    return reason && reason.length <= 120 && !/^Request failed/.test(reason)
+      ? `The server is busy (${reason}). Retry this source.`
+      : "The server is busy. Retry this source.";
+  }
   if ([502, 503, 504].includes(status)) return `The service did not complete the request (HTTP ${status}). Retry this source.`;
   if (error?.name === "TimeoutError") return "The source request timed out. Retry this source.";
   if (error?.name === "TypeError" && !Number.isInteger(status)) return "The source request could not reach the server. Retry this source.";

@@ -542,10 +542,16 @@ export async function addCatalogChapterSource(view, chapter, stream, {
   try {
     oldText = buttonText(button);
     if (button) { button.disabled = true; setButtonText(button, "Opening…"); }
+    // A newer selection makes this lookup stale. Stop it at its next poll so
+    // the finally below releases its session now, not when its metadata
+    // arrives (up to 25 s later): a few quick picks otherwise fill the
+    // server's torrent session slots and the newest one is refused.
+    const lookup = new AbortController();
     session = await resolveTorrentMagnet(stream.magnet, (current, elapsed) => {
+      if (!canContinue()) { lookup.abort(new DOMException("Playback selection changed", "AbortError")); return; }
       if (!quiet && canPaint()) setToolStatus(TITLE_STATUS, `Opening ${libraryChapterName({ code }) || code}… ${elapsed} s${current.numPeers ? `, ${current.numPeers} peer${current.numPeers === 1 ? "" : "s"}` : ""}`);
     }, {
-      timeoutMs: 25_000, preferredFileIndex: providerIndex, releaseOnFailure: false,
+      timeoutMs: 25_000, preferredFileIndex: providerIndex, releaseOnFailure: false, signal: lookup.signal,
       onSession: (created) => observePlaybackMetadataSession(metadataReservation, created),
     });
     if (!canContinue()) throw new DOMException("Playback selection changed", "AbortError");

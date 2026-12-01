@@ -875,16 +875,8 @@ export async function resolveTorrentMagnet(magnet, onProgress, { timeoutMs = 0, 
   // per-borrower token. If navigation aborts a response body after the server
   // has created a lease, the frontend can still cancel that exact acquisition.
   // This preserves immediate transport cancellation of the initial POST.
-  const acquisitionId = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : (() => {
-    // Older Chromium WebViews have getRandomValues even when randomUUID is
-    // unavailable outside a secure context. Never fall back to Math.random.
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    bytes[6] = (bytes[6] & 15) | 64;
-    bytes[8] = (bytes[8] & 63) | 128;
-    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-  })();
+  // A refused ID stays refused on the server, so a retry gets a new one.
+  let acquisitionId = newTorrentAcquisitionId();
   let acquiredLease = null;
   let cancellation = null;
   const cancelUnknownAcquisition = () => {
@@ -913,15 +905,29 @@ export async function resolveTorrentMagnet(magnet, onProgress, { timeoutMs = 0, 
   const onAcquisitionAbort = () => { void cancelUnknownAcquisition(); };
   signal?.addEventListener("abort", onAcquisitionAbort, { once: true });
   let session;
-  try {
-    session = await postJson("/api/torrents", {
-      magnet, acquisitionId,
-      ...(Number.isInteger(preferredFileIndex) && preferredFileIndex >= 0 ? { preferredFileIndex } : {}),
-    }, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000) });
-  } catch (error) {
-    signal?.removeEventListener("abort", onAcquisitionAbort);
-    void cancelUnknownAcquisition();
-    throw error;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      session = await postJson("/api/torrents", {
+        magnet, acquisitionId,
+        ...(Number.isInteger(preferredFileIndex) && preferredFileIndex >= 0 ? { preferredFileIndex } : {}),
+      }, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000) });
+      break;
+    } catch (error) {
+      // Trying several sources in a row can fill the server's torrent session
+      // slots while the sources just left are still being released: their
+      // DELETEs reach the server after this POST. Release what this page
+      // abandoned, wait briefly and ask again before reporting the server busy.
+      if (attempt < TORRENT_SESSION_LIMIT_RETRY_MS.length && torrentSessionLimitRefusal(error) && !signal?.aborted) {
+        await flushAbandonedLibrarySessions();
+        if (await abortableDelay(TORRENT_SESSION_LIMIT_RETRY_MS[attempt], signal)) {
+          acquisitionId = newTorrentAcquisitionId();
+          continue;
+        }
+      }
+      signal?.removeEventListener("abort", onAcquisitionAbort);
+      void cancelUnknownAcquisition();
+      throw error;
+    }
   }
   signal?.removeEventListener("abort", onAcquisitionAbort);
   noteTorrentSessionAcquired(session);
@@ -980,6 +986,38 @@ export async function resolveTorrentMagnet(magnet, onProgress, { timeoutMs = 0, 
       await releaseTorrentSession(acquiredLease);
     throw error;
   }
+}
+
+function newTorrentAcquisitionId() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  // Older Chromium WebViews have getRandomValues even when randomUUID is
+  // unavailable outside a secure context. Never fall back to Math.random.
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// Waits before each retry of a POST refused because every torrent session slot
+// was in use (about 5 s in all, then the refusal is shown).
+const TORRENT_SESSION_LIMIT_RETRY_MS = [800, 1500, 2500];
+
+function torrentSessionLimitRefusal(error) {
+  return Number(error?.httpStatus ?? error?.status) === 429
+    && /active torrent sessions reached/i.test(String(error?.message || ""));
+}
+
+// Resolves true after ms, or false as soon as the signal aborts.
+function abortableDelay(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(false); return; }
+    let timer = null;
+    const onAbort = () => { clearTimeout(timer); resolve(false); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(true); }, ms);
+  });
 }
 
 // A Library selection names a saved torrent file, not an arbitrary file in the
