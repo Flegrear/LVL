@@ -70,7 +70,7 @@ export function formatLabel(comic) {
   return ({ KR: "Manhwa", CN: "Manhua", TW: "Manhua" })[comic?.country] || "Manga";
 }
 
-export function comicCardMarkup(comic, ctx, { badge = "", files = 0, read = 0, catalogOnly = false, collectionCard = false } = {}) {
+export function comicCardMarkup(comic, ctx, { badge = "", files = 0, read = 0, catalogOnly = false, collectionCard = false, scoreOnPoster = false } = {}) {
   const key = comicKey(comic?.id && String(comic.id).startsWith("local-") ? comic.id : comic);
   if (!key) return "";
   // read: the highest chapter finished (Library Comics filter only). The chip replaces the
@@ -83,13 +83,19 @@ export function comicCardMarkup(comic, ctx, { badge = "", files = 0, read = 0, c
   const meta = collectionCard ? [] : [tr(ctx, formatLabel(comic)),
     comic.year ? String(comic.year) : "", chapterChip,
     files === 1 ? tr(ctx, "1 file") : files ? tr(ctx, "{count} files", { count: files }) : ""].filter(Boolean);
+  const numericScore = Number(comic.score);
+  const posterScore = collectionCard && scoreOnPoster && Number.isFinite(numericScore) && numericScore > 0 && numericScore <= 10
+    ? numericScore.toFixed(1) : "";
   let html = cardMarkup({
     title: comic.title, image: comic.cover, meta, badge: collectionCard ? "" : badge,
-    // The dedicated Collection keeps its covers free of rating overlays.
+    // Collection covers carry no rating overlay. Android's Collection shows the
+    // score at the poster's top right instead (scoreOnPoster).
     rating: collectionCard ? "" : Number.isFinite(comic.score) && comic.score > 0 ? comic.score.toFixed(1) : "",
     // At least 2%, so one chapter of 224 still shows as started.
     progress: done && total ? Math.min(1, Math.max(0.02, done / total)) : 0,
   }, { inLibrary: Boolean(libraryEntry(key)), actions: !collectionCard });
+  if (posterScore) html = html.replace('<span class="ui-card__shade" aria-hidden="true"></span>',
+    `<span class="ui-card__shade" aria-hidden="true"></span><span class="android-comics-poster-score" title="${escapeHtml(t("Score"))}: ${posterScore}/10">${posterScore}</span>`);
   // Library and selected/local covers keep their own art. Catalog-only
   // portraits opt into a lazy check after the current AniList image decodes.
   const artwork = catalogOnly ? catalogArtworkMark(comic.anilistId, comic.cover) : null;
@@ -277,8 +283,8 @@ export function statusCounts(entries) {
 }
 
 // progress: the Library's Comics filter shows how far you've read (not "All" or Home).
-export const libraryCard = (entry, ctx, { progress = false, collectionCard = false } = {}) => comicCardMarkup(entry.local ? { ...entry.work, id: entry.id } : entry.work, ctx,
-  { badge: tr(ctx, STATUS_LABELS[entry.status] || ""), files: entry.files || 0, read: progress ? entry.readChapters || 0 : 0, collectionCard });
+export const libraryCard = (entry, ctx, { progress = false, collectionCard = false, scoreOnPoster = false } = {}) => comicCardMarkup(entry.local ? { ...entry.work, id: entry.id } : entry.work, ctx,
+  { badge: tr(ctx, STATUS_LABELS[entry.status] || ""), files: entry.files || 0, read: progress ? entry.readChapters || 0 : 0, collectionCard, scoreOnPoster });
 
 // Main Library "All": synchronous from the cache. The first call starts loading
 // and reports through onLoaded so the Library redraws once the entries are in.

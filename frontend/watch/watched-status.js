@@ -14,10 +14,11 @@ import { saveLibrary } from "../app/saved-state.js";
 import { $ } from "../app/dom.js";
 import { viewActive } from "../app/navigation.js";
 import { absolutePlaybackSeconds, seekPlayerTo } from "../player/player-core.js";
+import { updateNativeWatchPosition } from "../player/torrent-playback.js";
 import { explicitUnwatchCompletionArmed } from "../player/audio-sync.js";
-import { renderWatchChapters, setWatchTrackingStatus, watchTrackingStatus } from "./watch-page.js";
+import { refreshWatchPlaybackChapterProgress, renderWatchChapters, setWatchTrackingStatus, watchTrackingStatus } from "./watch-page.js";
 import { invalidateAutoNextAfterEpisodeEdit } from "./episode-navigation.js";
-import { buildLibrarySeries, findLibrarySeriesByKey, libraryEntryById, librarySeriesKey } from "../library/library-data.js";
+import { buildLibrarySeries, findLibrarySeriesByKey, libraryEntryById, libraryPlaybackSeriesForEntry, librarySeriesKey } from "../library/library-data.js";
 import { libraryOrderedChapters } from "../library/library-page.js";
 import { refreshTitlePage, titleSubject } from "../title/title-page.js";
 import { anilistAutoRun, anilistAutoTimer, anilistStoredQueue, persistAniListQueue } from "../anilist/anilist-sync.js";
@@ -36,6 +37,8 @@ let watchProgressSavedAt = 0;
 // A ten-second write throttle belongs to one exact Library episode, not to
 // every episode. An immediate E1 -> E2 handoff must persist E2's first position.
 let watchProgressSavedOwner = "";
+// Only full-redraw when the episode owner/completion or explicit force changes.
+let watchProgressSavedFinished = null;
 
 // positionSeconds/playing: the pop-up player's position, saved by LVL's window while it plays there.
 export function recordWatchProgress({ force = false, positionSeconds = null, playing = null } = {}) {
@@ -47,11 +50,15 @@ export function recordWatchProgress({ force = false, positionSeconds = null, pla
   // Chromium can throttle in a background tab while audio keeps playing.
   // Continue Watching must persist the absolute *playback* clock instead.
   const positionMs = Math.max(0, Math.round((positionSeconds ?? absolutePlaybackSeconds()) * 1000) || 0);
+  // Native recovery must survive a failed DB/browser write, and keep early
+  // positions too. This is an in-memory bridge message, throttled by its owner.
+  if (typeof updateNativeWatchPosition === "function")
+    updateNativeWatchPosition(positionMs / 1000, { force });
   if (!durationMs || positionMs < 5000) return;
   const now = Date.now();
   const code = String(current.episode.code || "").toUpperCase();
   const progressOwner = `${String(current.entry.id || "")}:${String(current.episode.fileIndex)}:${code}`;
-  const series = buildLibrarySeries().find((item) => item.sources.includes(current.entry));
+  const series = libraryPlaybackSeriesForEntry(current.entry);
   const key = series?.routeKey || series?.key || current.entry.seriesKey || librarySeriesKey(current.entry.title);
   const completionKey = `${key}\0${code}`;
   const manuallyUnwatched = explicitlyUnwatchedChapter(series || { key }, code);
@@ -78,10 +85,18 @@ export function recordWatchProgress({ force = false, positionSeconds = null, pla
     }
   }
   if (force || progressOwner !== watchProgressSavedOwner || now - watchProgressSavedAt >= 10_000) {
+    // A timeupdate save must not rebuild an entire season's thumbnails, sources,
+    // action map and focus targets to advance one visible progress bar.
+    const needsFullChapterRender = force || progressOwner !== watchProgressSavedOwner
+      || watchProgressSavedFinished !== finished;
     watchProgressSavedAt = now;
     watchProgressSavedOwner = progressOwner;
+    watchProgressSavedFinished = finished;
     saveLibrary();
-    if ($("#watch-chapters") && !$("#watch-chapters").hidden) renderWatchChapters();
+    if ($("#watch-chapters") && !$("#watch-chapters").hidden) {
+      if (needsFullChapterRender) renderWatchChapters();
+      else refreshWatchPlaybackChapterProgress();
+    }
   }
 }
 

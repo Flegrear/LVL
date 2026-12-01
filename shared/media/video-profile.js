@@ -10,6 +10,19 @@ export function dolbyVisionFromProbe(stream) {
   };
 }
 
+// A BT.2020 matrix is not a transfer function. Protect the observed Main10
+// incomplete-signaling case without inventing PQ/HLG or decoder support.
+// depth must be resolved from raw video evidence, not a cached summary.
+export function ambiguousHevcHdrColor(video, depth) {
+  const norm = value => String(value ?? "").trim().toLowerCase();
+  const missing = value => ["", "unknown", "unspecified", "n/a"].includes(norm(value));
+  return ["hevc", "h265", "hvc1", "hev1"].includes(norm(video?.codec))
+    && norm(video?.profile) === "main 10" && depth === 10 && !video?.dolbyVision
+    && [video?.pixelFormat, video?.pix_fmt].some(value => /^(?:yuv420p10le|yuv420p10be|p010le)$/.test(norm(value)))
+    && [video?.colorSpace, video?.color_space].some(value => ["bt2020nc", "bt2020c"].includes(norm(value)))
+    && [video?.colorTransfer, video?.color_transfer, video?.colorPrimaries, video?.color_primaries].every(missing);
+}
+
 export function browserVideoProfileSafe(video, codec) {
   codec = ({ avc: "h264", avc1: "h264", h265: "hevc", hvc1: "hevc", hev1: "hevc", av01: "av1" })[codec] || codec;
   const profile = String(video?.profile || "").trim().toLowerCase();

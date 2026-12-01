@@ -25,9 +25,12 @@ import {
 } from "../../app.js";
 import { $, $$, setToolStatus } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
-import { captureMoviePlaybackOrigin, lastViewKey, rememberFailedMoviePlayback, switchView, viewActive } from "../app/navigation.js";
+import {
+  captureMoviePlaybackOrigin, lastViewKey, rememberFailedAndroidMoviePlayback, rememberFailedMoviePlayback, switchView, viewActive,
+} from "../app/navigation.js";
 import { claimPlaybackIntent, importCatalogStream, openMagnetDialog, playLibraryEpisode, retirePlaybackMetadataReservation } from "../player/torrent-playback.js";
 import { playbackIntentOwner, torrentResourceKey } from "../player/playback-intent.js";
+import { androidSectionsEnabled } from "../phone/android-sections.js";
 import { markTitleChapterWatched } from "../watch/watched-status.js";
 import {
   catalogChapterList, catalogChapterLists, libraryArtCached, movieArtRecords,
@@ -937,7 +940,9 @@ function titleMovieSourcesMarkup(info) {
   return `${head(title, view.floorOnly ? '<span class="catalog-sources-note">720p or better, 2+ peers</span>' : "")}
     <div class="title-source-actions">${best}${toggle}${retry}</div>
     <div class="catalog-stream-list">${view.visible.length
-      ? view.visible.map((stream, index) => catalogStreamRowMarkup(stream, index, { contentType: "movie", requestSerial: view.requestSerial, moviePlay: true })).join("")
+      // Desktop: Play next to Add. Android: Play replaces Add (playOnly).
+      ? view.visible.map((stream, index) => catalogStreamRowMarkup(stream, index, { contentType: "movie", requestSerial: view.requestSerial,
+        moviePlay: true, playOnly: androidSectionsEnabled() })).join("")
       : emptyMarkup({ compact: true, title: view.floorOnly ? "None at 720p or better with 2+ peers" : "No sources found" })}</div>`;
 }
 
@@ -1002,6 +1007,9 @@ async function playTitleMovieStream(view, stream, button) {
     magnet: stream.magnet, fileIdx: stream.fileIdx, routeKey: titleView.routeKey, requestSerial: view.requestSerial,
     controller: new AbortController(),
     intent: claim.intent,
+    // Android's Settings -> Back returns to this title after a failed Play.
+    androidOrigin: { url: `${window.location.pathname}${window.location.search}${window.location.hash}`,
+      scroll: window.scrollY, state: window.history.state },
   };
   view.playPending = request;
   const current = () => titleMovieView === view && view.playPending === request
@@ -1047,6 +1055,9 @@ async function playTitleMovieStream(view, stream, button) {
     request.handedOff = true;
     accepted = await playLibraryEpisode(entry.id, index, { parentIntent: claim.intent });
 
+    // Android only (a no-op elsewhere): its Settings -> Back finds this title again.
+    if (!accepted && playbackIntentOwner.canContinue(claim.intent) && viewActive("watch"))
+      rememberFailedAndroidMoviePlayback(request.androidOrigin);
     if (!accepted && current())
       setToolStatus(TITLE_STATUS, "Could not start the selected movie source. Check the player or Storage budget.", true);
   } catch (error) {
@@ -1277,6 +1288,10 @@ export function renderTitlePage() {
   // The rating needs the details (genres, country) to know an anime from a series.
   const detailsReady = !subject.id || meta || !titleMetaState(subject.type, subject.id).pending;
   recsUi.renderTitleRating($("#title-your-rating"), detailsReady ? titleRatingSubject(subject, info, meta) : null);
+  // Admit the single Android movie lookup before the Sources markup is built,
+  // so its first paint is Loading rather than Find sources -> Loading.
+  if (androidSectionsEnabled() && subject.type === "movie" && info.id && !titleMovieView)
+    void loadTitleMovieSources({ paint: false });
   const mainChanged = setTitlePart(main, "main", subject.type === "movie" ? titleMovieMarkup(subject, info, meta) : titleChaptersSectionMarkup(subject, meta, view));
   if (subject.type === "movie" && subject.id && !titleMovieView)
     void loadTitleMovieSources();
@@ -1438,7 +1453,9 @@ export function handleTitleMainClick(event) {
     const stream = row?.dataset.sourceRequest === String(titleMovieView?.requestSerial)
       ? titleMovieView?.paintedRows?.[Number(row.dataset.streamIndex)] : null;
     if (stream) {
-      void importCatalogStream(titleCatalogMeta(), stream, { button: target, seriesKey: titleView.key || null })
+      if (androidSectionsEnabled() && titleView.type === "movie")
+        void playTitleMovieStream(titleMovieView, stream, target);
+      else void importCatalogStream(titleCatalogMeta(), stream, { button: target, seriesKey: titleView.key || null })
         .catch((error) => setToolStatus(TITLE_STATUS, error.message || "Could not add this source", true));
     }
   } else handleCatalogChapterClick(event);

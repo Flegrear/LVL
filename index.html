@@ -286,7 +286,9 @@
                     <p id="video-recovery-meta" class="video-recovery-meta" hidden></p>
                     <div id="video-loading-actions" class="video-loading-actions" hidden>
                       <button id="player-retry-source" class="ui-btn ui-btn--primary ui-btn--sm" type="button">Retry</button>
+                      <button id="player-clear-storage-retry" class="ui-btn ui-btn--primary ui-btn--sm" type="button" hidden>Clear cached videos and retry</button>
                       <button id="player-choose-source" class="ui-btn ui-btn--secondary ui-btn--sm" type="button">Choose source</button>
+                      <button id="player-dismiss-seek-failure" class="ui-btn ui-btn--secondary ui-btn--sm" type="button" hidden>Dismiss</button>
                     </div>
                     <details id="video-recovery-details" class="video-recovery-details" hidden>
                       <summary>Details</summary>
@@ -421,13 +423,14 @@
             <div class="lib-main">
             <div id="library-catalog-search-host" class="library-catalog-search-host"></div>
             <h2 class="comic-library-heading">Comics library</h2>
-            <div class="lib-toolbar">
               <div id="library-filter" class="ui-tabs lib-tabs" role="tablist" aria-label="Show" data-i18n-aria-label="Show">
                 <button id="library-filter-all" class="ui-tab" type="button" role="tab" data-value="all" aria-selected="true" aria-controls="library-list" tabindex="0" data-i18n="All">All<span class="ui-tab__count" data-library-count="all"></span></button>
                 <button id="library-filter-series" class="ui-tab" type="button" role="tab" data-value="series" aria-selected="false" aria-controls="library-list" tabindex="-1" data-i18n="Series">Series<span class="ui-tab__count" data-library-count="series"></span></button>
                 <button id="library-filter-movie" class="ui-tab" type="button" role="tab" data-value="movie" aria-selected="false" aria-controls="library-list" tabindex="-1" data-i18n="Movies">Movies<span class="ui-tab__count" data-library-count="movie"></span></button>
                 <button id="library-filter-anime" class="ui-tab" type="button" role="tab" data-value="anime" aria-selected="false" aria-controls="library-list" tabindex="-1" data-i18n="Anime">Anime<span class="ui-tab__count" data-library-count="anime"></span></button>
+                <button id="library-filter-books-unavailable" class="ui-tab lib-books-unavailable" type="button" disabled hidden aria-disabled="true" title="Books unavailable" aria-label="Books unavailable">Books</button>
               </div>
+            <div class="lib-toolbar">
               <div class="lib-toolbar__tools">
                 <label class="ui-search lib-search">
                   <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
@@ -448,6 +451,14 @@
                 <label class="learn-select lib-sort"><span data-i18n="Status">Status</span><select id="library-status-select" aria-label="Library status" data-i18n-aria-label="Library status">
                   <option value="any">All statuses</option><option value="CURRENT">Watching</option><option value="COMPLETED">Completed</option><option value="PLANNING">Planning</option><option value="PAUSED">Paused</option><option value="DROPPED">Dropped</option><option value="REPEATING">Rewatching</option>
                 </select></label>
+                <div id="library-status-picker" class="lib-status-picker" hidden>
+                  <button id="library-status-trigger" class="lib-status-trigger" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="library-status-menu">
+                    <span id="library-status-trigger-label">All statuses</span>
+                    <span id="library-status-trigger-count" class="lib-status-count"></span>
+                    <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <div id="library-status-menu" class="lib-status-menu" hidden></div>
+                </div>
                 <button id="library-add-magnet" class="ui-btn ui-btn--secondary ui-btn--sm" type="button" data-i18n="Add magnet">Add magnet</button>
                 <div class="lib-more">
                   <button id="library-more" class="ui-icon-btn" type="button" aria-label="More library actions" aria-haspopup="menu" aria-expanded="false" aria-controls="library-more-menu" data-i18n-aria-label="More library actions"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg></button>
@@ -461,7 +472,11 @@
                 </div>
               </div>
             </div>
-            <section id="library-magnet-preview" class="lib-magnet-preview" hidden aria-label="Magnet contents"><p id="library-magnet-feedback" role="status" aria-live="polite"></p><div id="library-magnet-files"></div><div id="library-magnet-actions"></div></section>
+            <section id="library-magnet-preview" class="lib-magnet-preview" aria-label="Magnet contents" hidden>
+              <p id="library-magnet-feedback" class="lib-magnet-feedback" role="status" aria-live="polite"></p>
+              <div id="library-magnet-files" class="lib-magnet-files"></div>
+              <div id="library-magnet-actions" class="lib-magnet-actions"></div>
+            </section>
             <section id="library-continue" class="lib-continue" aria-label="Continue watching" hidden data-i18n-aria-label="Continue watching"></section>
             <div id="library-list" class="ui-grid lib-grid" aria-live="polite"></div>
             <section id="library-recommendations" class="library-recommendations-section" aria-label="Recommended next" data-i18n-aria-label="Recommended next"></section>
@@ -497,6 +512,16 @@
             <div id="settings-panel-general" class="learn-panel" role="tabpanel" aria-labelledby="settings-tab-general">
             <section class="settings-card" aria-labelledby="settings-playback-heading">
               <div class="settings-card__head"><h2 id="settings-playback-heading" data-i18n="Playback">Playback</h2></div>
+              <label class="settings-field">
+                <span>Torrent video quality</span>
+                <select id="settings-video-quality-intent" aria-label="Torrent video quality" aria-describedby="settings-video-quality-intent-help settings-video-quality-persistence">
+                  <option value="auto">Original video</option>
+                  <option value="h264">H.264 compatibility</option>
+                </select>
+                <small id="settings-video-quality-intent-help">Original video when supported; otherwise convert to H.264 if available. H.264 compatibility always re-encodes. Applies to new torrent playback.</small>
+                <small id="settings-video-quality-persistence" role="status" aria-live="polite" hidden></small>
+                <button id="settings-video-quality-save" class="ui-btn ui-btn--secondary ui-btn--sm" type="button" hidden>Retry saving quality</button>
+              </label>
               <label class="ui-switch settings-switch-row" for="watch-autoplay-next">
                 <input id="watch-autoplay-next" type="checkbox" checked />
                 <span class="ui-switch__track" aria-hidden="true"></span>
@@ -727,9 +752,9 @@
                   <span id="storage-player-usage" class="storage-row__usage">Checking…</span>
                 </div>
                 <div class="storage-row__control">
-                  <label class="storage-input"><input id="storage-player-gb" type="number" min="2" max="1000" step="1" inputmode="numeric" aria-describedby="storage-player-usage storage-player-rec" /><span aria-hidden="true">GB</span></label>
-                  <input id="storage-player-slider" class="storage-limit-slider" type="range" min="2" max="1000" step="1" value="20" aria-label="Maximum player storage in GB" />
-                  <button id="storage-player-clear" class="ui-btn ui-btn--ghost ui-btn--sm" type="button" data-i18n="Free space now">Free space now</button>
+                  <label class="storage-input"><input id="storage-player-gb" type="number" min="0" max="0" step="0.01" inputmode="decimal" disabled aria-describedby="storage-player-usage storage-player-rec storage-player-budget-note" /><span aria-hidden="true">GB</span></label>
+                  <input id="storage-player-slider" class="storage-limit-slider" type="range" min="0" max="0" step="0.01" value="0" disabled aria-label="Maximum player storage in GB" />
+                  <button id="storage-player-clear" class="ui-btn ui-btn--ghost ui-btn--sm" type="button" data-i18n="Clear downloaded videos">Clear downloaded videos</button>
                 </div>
                 <p class="storage-row__rec"><span id="storage-player-rec">Recommended: 20 GB</span><button class="ui-btn ui-btn--secondary ui-btn--sm" type="button" data-storage-use="player" hidden>Use 20 GB</button></p>
                 <p id="storage-player-budget-note" class="storage-row__note">Torrent downloads, indexed seekable video and playback cache share this one storage limit.</p>

@@ -214,9 +214,9 @@
   }
 }
 
-/* Fullscreen reserves one touch-sized More trigger before selecting inline
-   actions. Secondary actions keep their original DOM/listeners in the
-   labelled panel; the transport remains one row at every phone width. */
+/* Fullscreen budgets the same inline controls on all phones. Mobile web
+   fullscreen retains More; native Android app fullscreen hides the overflow
+   panel and shows only the existing inline row and exit controls. */
 @media (hover:none) and (pointer:coarse) {
   html.phone-player-ui-ready.phone-player-fullscreen #video-frame .compat-controls {
     box-sizing:border-box;
@@ -291,6 +291,11 @@
     overscroll-behavior:contain;
   }
   html.phone-player-ui-ready.phone-player-fullscreen #video-frame #phone-player-more-panel[hidden] { display:none !important; }
+  /* The native app class is only set by the Android bridge. Keep its
+     overflow inaccessible even if a stale menu event races a resize. */
+  html.phone-player-ui-ready.android-fullscreen #video-frame :is(
+    #phone-player-more,#phone-player-more-panel
+  ) { display:none !important; }
   html.phone-player-ui-ready.phone-player-fullscreen #video-frame #phone-player-more-panel > [hidden] {
     display:none !important;
   }

@@ -4,8 +4,12 @@ import { toast } from "../ui/ui.js";
 import { logoUrl } from "../catalog/home-feed.js";
 import { torrentSeekPieceStatus } from "./torrent-piece-wait.js";
 import { notifyPhonePlayerControlsHidden } from "./phone-seek-lifecycle.js";
+import { sourceVideoQuality, sourceQualityAdmitted, explicitQualityContextMatches, allowCompatibilityFallback, allowPreparedVideo, originalCopyQueryAllowed, originalDirectStreamUrl, wireVideoQualityPreference } from "./video-quality-intent.js";
 import { serverCanConvertVideo } from "./video-conversion-capability.js";
-import { canUseEncodedH264Mse, canUseRemuxMse, createRemuxMseSession } from "./remux-mse.js";
+import { canUseEncodedH264Mse, canUseRemuxMse,
+  canUseExperimentalOriginalHevcMse, createRemuxMseSession } from "./remux-mse.js";
+import { createCopiedMsePrerollJump, createOriginalHevcMsePrerollJump } from "./copied-mse-preroll-jump.js";
+import { progressiveWindowProof } from "./progressive-window-proof.js";
 import { normalizeAudioMode } from "../../shared/media/audio-policy.js";
 import {
   changePlaybackRecoverySource, createPlaybackRecoveryState, failPlaybackRecoverySwitch,
@@ -13,7 +17,9 @@ import {
   requestPlaybackRecovery,
 } from "./playback-recovery.js";
 import { addRecoveryEvent, recoveryEpisodeCode } from "./playback-diagnostics.js";
-import { classifyPlaybackStreamStatus } from "./stream-status.js";
+import { armPauseProvenance as armPauseTrace, takePauseProvenance as takePauseTrace, pauseWithReason, notePauseIntent } from "./pause-provenance.js";
+import { classifyPlaybackStreamStatus, classifyStartupProbeAvailability,
+  ownsStartupProbeAvailability, startupProbeAvailabilityText, startupProbeFailureContext } from "./stream-status.js";
 import {
   audioSync, compatProgress, createProgressiveSeekController, createStandaloneProgressiveMseLoader,
   findProgressiveReadySegment, frame, normalizeProgressiveSeekStatus,
@@ -21,11 +27,14 @@ import {
   renderSubtitleWorkspace, state, titleSeedMeta, video,
 } from "../../app.js";
 import { $ as app$, $$ as app$$ } from "../app/dom.js";
-import { fetchJson } from "../app/http.js";
+import { fetchJson, postJson } from "../app/http.js";
+import { isDeviceOutOfStorage, storageRecoveryCanRetry } from "./storage-recovery.js";
 import { viewActive } from "../app/navigation.js";
+import { playbackIntentOwner } from "./playback-intent.js";
 import { remuxMseCacheAllowed } from "../settings/storage-settings.js";
 import { remuxPreferenceIntentMatches } from "./remux-preference-intent.js";
-import { transcodeQuery } from "./player-tracks.js";
+import { transcodeQuery, transcodeVideoRoute } from "./player-tracks.js";
+import { automaticVideoHdrRisk } from "./browser-media.js";
 import { audioOutputMode } from "./player-menus.js";
 import { renderSubtitles, subtitleRenderMemo } from "./subtitle-display.js";
 import { refreshSubtitleTimelineFits } from "./subtitle-timing.js";
@@ -33,7 +42,7 @@ import { loadMoreEmbeddedSubtitles } from "./embedded-subtitles.js";
 import { decodeBase64Bytes, scheduleAudioSync } from "./audio-sync.js";
 import { episodeTimelineRanges, refreshEpisodeSkipOptions, renderEpisodeTimelineSegments } from "./episode-skips.js";
 import { floatingDesktopPending, floatingDesktopWindow } from "./floating-player.js";
-import { playbackLoadRequestId, playLibraryEpisode, watchPendingSelection } from "./torrent-playback.js";
+import { playbackLoadRequestId, playLibraryEpisode, watchPendingSelection, currentTorrentRetry, currentWatchRetry, automaticRecoverySources } from "./torrent-playback.js";
 import { updateChapterButtons, watchCatalogIdFor } from "../watch/watch-page.js";
 import { recordWatchProgress } from "../watch/watched-status.js";
 import { autoNextInterval, catalogChapterLists, clearAutoNext, movieArtRecords } from "../watch/episode-navigation.js";
@@ -52,6 +61,10 @@ const $$ = selector => {
 };
 
 let playerControlsHideTimer = null;
+let playerControlsHideDeadline = null;
+let playerControlsHiddenAt = null;
+let playerChromePaintDeferred = false;
+let playerChromePaintOwner = null;
 
 let indexedSeekReady = null;
 let indexedSeekStatusAt = 0;
@@ -151,6 +164,7 @@ function ensureProgressiveEventStream(report, expected, context, source) {
   });
 }
 function progressiveSeekContext() {
+  if (!allowPreparedVideo(state.currentSource)) return null;
   const context = state.transcodeContext;
   if (!context?.sessionId || !Number.isInteger(context.fileIndex)
     || !(state.mediaDurationMs > 0) || !state.currentSource) return null;
@@ -224,7 +238,10 @@ function checkProgressiveSeekCache() {
       ensureProgressiveEventStream(report,expected,context,source);
     renderProgressiveSeekableRanges();
   }).catch(() => {
-    if (state.transcodeContext === context && state.currentSource === source)
+    const current = progressiveSeekContext();
+    if (state.transcodeContext === context && state.currentSource === source
+      && current && remuxMseCacheAllowed && current.generation === expected.generation
+      && current.audioIndex === expected.audioIndex && current.audioMode === expected.audioMode)
       progressiveIndexStatus = "unavailable";
   }).finally(() => {
     progressiveSeekStatusPending = false;
@@ -390,6 +407,7 @@ export function continueProgressiveOrRecover({ force = false, fromEnded = false 
   return true;
 }
 function indexedCacheStatusUrl(context = state.transcodeContext) {
+  if (!allowPreparedVideo(state.currentSource)) return null;
   if (!context?.sessionId || !Number.isInteger(context.fileIndex)) return null;
   const audioIndex = Number.isInteger(context.audioIndex) ? context.audioIndex : (state.selectedAudioTrack || 0);
   const audioMode = normalizeAudioMode(audioOutputMode);
@@ -398,9 +416,11 @@ function indexedCacheStatusUrl(context = state.transcodeContext) {
   return `/api/torrents/${encodeURIComponent(context.sessionId)}/files/${context.fileIndex}/indexed/status?audio=${audioIndex}&audioMode=${encodeURIComponent(audioMode)}${sections}`;
 }
 function readyIndexedVideo() {
+  if (!allowPreparedVideo(state.currentSource)) return false;
   const cache = indexedSeekReady, context = state.transcodeContext;
   return Boolean(remuxMseCacheAllowed && cache?.url
     && cache.context === context && cache.source === state.currentSource
+    && cache.loadId === playbackLoadRequestId
     && cache.audioIndex === context?.audioIndex && cache.audioMode === normalizeAudioMode(audioOutputMode));
 }
 
@@ -436,26 +456,30 @@ function checkIndexedSeekCache() {
     || !state.transcodeContext || indexedSeekStatusPending
     || Date.now() - indexedSeekStatusAt < 10000) return;
   const context = state.transcodeContext, source = state.currentSource;
+  const loadId = playbackLoadRequestId;
   const audioIndex = context.audioIndex, audioMode = normalizeAudioMode(audioOutputMode);
+  const detourEpoch = settingsWatchEpoch;
   const url = indexedCacheStatusUrl(context);
   if (!url) return;
   indexedSeekStatusAt = Date.now();
   indexedSeekStatusPending = true;
   void fetchJson(url, { signal: AbortSignal.timeout(4500) }).then(report => {
-    if (state.transcodeContext !== context || state.currentSource !== source
+    if (detourEpoch !== settingsWatchEpoch || state.transcodeContext !== context || state.currentSource !== source
+      || playbackLoadRequestId !== loadId || !allowPreparedVideo(source)
       || !remuxMseCacheAllowed || context.audioIndex !== audioIndex
       || normalizeAudioMode(audioOutputMode) !== audioMode) return;
     const prefix = `/api/torrents/${encodeURIComponent(context.sessionId)}/files/${context.fileIndex}/indexed?`;
     if (report?.status === "ready" && String(report.url || "").startsWith(prefix))
-      indexedSeekReady = { context, source, audioIndex, audioMode, url: report.url };
+      indexedSeekReady = { context, source, loadId, audioIndex, audioMode, url: report.url };
     else indexedSeekReady = null;
     // A verified FULL indexed MP4 is more reliable than stitching tiny
     // independently verified progressive GOPs. Switching to it reloads the
     // video, which shows as a short pause with the loader, so do it now only
     // while paused. During playback the switch waits for the next seek or
     // section boundary, where the player changes source anyway.
-    if (readyIndexedVideo() && video.dataset.mode === "transcode"
+    if (!settingsWatchDetour && readyIndexedVideo() && video.dataset.mode === "transcode"
       && video.dataset.indexed !== "1" && !state.pendingSeek
+      && !(typeof failedCopySeekAdvisory !== "undefined" && failedCopySeekAdvisory)
       && !state.scrubbing && !video.ended && video.paused) {
       const at = absolutePlaybackSeconds();
       if (Number.isFinite(at) && at >= 0 && at < state.mediaDurationMs / 1000) {
@@ -599,7 +623,32 @@ function updatePlayerLoadingAnimation({ reset = false, error = false } = {}) {
   if (!error && !playerLoadingVisualFrame && !playerLoadingVisualTimer)
     queuePlayerLoadingAnimation();
 }
-export function setPlayerLoading(percent, title = "Loading", detail = "", { error = false } = {}) {
+let storageRecoveryTicket = null;
+let sourceRecoveryTicket = null;
+function ownsSourceRecovery(ticket) {
+  return ticket && sourceRecoveryTicket === ticket && ticket.loadId === playbackLoadRequestId
+    && ticket.owner === state.currentSource && viewActive("watch");
+}
+export function showPlayerSourceRecovery(retry, detail) {
+  sourceRecoveryTicket = { loadId: playbackLoadRequestId, owner: state.currentSource, retry, busy: false };
+  setPlayerLoading(100, "Couldn't open this source", detail, { error: true, sourceRecovery: true });
+}
+export function showPlayerStorageRecovery(retry, { failedOwner = null, requiredFileBytes = null } = {}) {
+  const loadId = playbackLoadRequestId;
+  const owner = state.currentSource;
+  storageRecoveryTicket = { loadId, owner, retry, busy: false,
+    failedLease: failedOwner === owner && owner?.kind === "torrent" ? owner.sessionLease : null,
+    requiredFileBytes, detached: false };
+  setPlayerLoading(100, "Device out of storage", "Clear cached videos, then retry playback.", { error: true, storageRecovery: true });
+}
+function ownsStorageRecovery(ticket) {
+  return ticket && storageRecoveryTicket === ticket && ticket.loadId === playbackLoadRequestId
+    && ticket.owner === state.currentSource && viewActive("watch");
+}
+export function setPlayerLoading(percent, title = "Loading", detail = "", { error = false, storageRecovery = false, sourceRecovery = false } = {}) {
+  if (!storageRecovery) storageRecoveryTicket = null;
+  if (!sourceRecovery) sourceRecoveryTicket = null;
+  if (typeof clearFailedCopySeekAdvisory === "function") clearFailedCopySeekAdvisory();
   if (!error && Date.now() < quietSwitchUntil && $("#video-loading")?.hidden) {
     quietSwitchLoading = [percent, title, detail];
     if (!quietSwitchTimer) quietSwitchTimer = window.setTimeout(() => {
@@ -632,12 +681,17 @@ export function setPlayerLoading(percent, title = "Loading", detail = "", { erro
   overlay.classList.toggle("is-error", failed);
   overlay.classList.toggle("is-recovering", recovering);
   const actions = $("#video-loading-actions");
-  if (actions) actions.hidden = !failed || !currentRecoveryKey();
+  if (actions) actions.hidden = !failed || (!storageRecovery && !sourceRecovery && !currentRecoveryKey());
   const retryAction = $("#player-retry-source");
-  if (retryAction) retryAction.textContent = typeof transcodeStartAttempt !== "undefined"
-    && transcodeStartAttempt?.awaitingUserGesture ? "Play" : "Retry";
+  if (retryAction) {
+    retryAction.hidden = storageRecovery;
+    retryAction.textContent = typeof transcodeStartAttempt !== "undefined"
+      && transcodeStartAttempt?.awaitingUserGesture ? "Play" : "Retry";
+  }
+  const storageAction = $("#player-clear-storage-retry");
+  if (storageAction) { storageAction.hidden = !storageRecovery; storageAction.disabled = Boolean(storageRecoveryTicket?.busy); }
   overlay.style.setProperty("--progress", String(value));
-  if ($("#video-loading-title")) $("#video-loading-title").textContent = recovering ? "Restoring playback" : failed && recoveryDisplayPhase === "failed" ? "Playback unavailable" : title;
+  if ($("#video-loading-title")) $("#video-loading-title").textContent = storageRecovery ? title : recovering ? "Restoring playback" : failed && recoveryDisplayPhase === "failed" ? "Playback unavailable" : title;
   renderRecoveryOverlay();
   updatePlayerLoadingAnimation({ reset, error: failed });
 }
@@ -676,6 +730,11 @@ function preserveCurrentFrameForTranscodeSeek() {
   const canvas = typeof document !== "undefined" ? document.getElementById("video-seek-freeze") : null;
   if (!canvas || !canvas.hidden || video.readyState < 2 || !video.videoWidth || !video.videoHeight
     || state.currentSource?.kind !== "torrent") return;
+  // A superseded native window may have decoded a keyframe but has never
+  // presented the requested target. Do not promote that preroll to a freeze.
+  if ((typeof sourceFrameGate !== "undefined" && sourceFrameGate?.retired)
+    || (state.pendingSeek?.priming && state.pendingSeek.streamInstalled
+      && video.dataset?.mode === "transcode" && !video.src?.startsWith("blob:"))) return;
   try {
     const drawing = canvas.getContext("2d", { alpha: false });
     if (!drawing) return;
@@ -694,7 +753,7 @@ function clearTranscodeSeekFrame() {
 }
 function clearPreviousVideoFrame() {
   clearTranscodeSeekFrame();
-  video.pause();
+  pauseWithReason(video, "source-frame-clear");
   video.style.visibility = "hidden";
   video.removeAttribute("src");
   video.load();
@@ -708,7 +767,14 @@ function expectNewVideoFrame() {
   // decoder can be mistaken for the new stream's priming failure.
   video.style.visibility = "hidden";
   frame.classList.add("source-transition");
-  sourceFrameGate = { src: video.src, source: state.currentSource, loadId: playbackLoadRequestId };
+  sourceFrameGate = { src: video.src, source: state.currentSource, context: state.transcodeContext,
+    loadId: playbackLoadRequestId, generation: video.__lvlLoadGeneration };
+}
+function sourceFrameGateOwnsDecoder(gate) {
+  return Boolean(gate?.src && !gate.retired && state.currentSource === gate.source
+    && state.transcodeContext === gate.context && playbackLoadRequestId === gate.loadId
+    && video.__lvlLoadGeneration === gate.generation && video.src === gate.src
+    && video.currentSrc === gate.src);
 }
 export function isNewSourceFramePending() {
   return Boolean(sourceFrameGate);
@@ -716,9 +782,7 @@ export function isNewSourceFramePending() {
 export function wireSourceFrameGate() {
   video.addEventListener("loadeddata", () => {
     const gate = sourceFrameGate;
-    if (!gate?.src || state.currentSource !== gate.source
-      || playbackLoadRequestId !== gate.loadId || video.src !== gate.src
-      || video.currentSrc !== gate.src || video.readyState < 2) return;
+    if (!sourceFrameGateOwnsDecoder(gate) || video.readyState < 2 || video.error) return;
     sourceFrameGate = null;
     // For copied keyframe seeks loadeddata can describe the preroll frame,
     // which is still hidden until the *requested* timestamp is presented.
@@ -784,9 +848,20 @@ function finishPlayerLoading() {
   playerLoadingHideTimer = window.setTimeout(hideWhenRevealed, quickHide ? 120 : 550);
 }
 
+// Leave desktop and adopted/PiP surfaces on their existing update policy.
+function usesAndroidWatchChrome() {
+  return Boolean(window.LvlAndroid && frame.ownerDocument === document
+    && document.pictureInPictureElement !== video
+    && !frame.classList.contains("is-document-pip")
+    && !frame.classList.contains("is-popup-window")
+    && !frame.classList.contains("is-popped-out")
+    && !frame.closest?.("#view-watch")?.classList.contains("is-floating"));
+}
+
 export function clearPlayerControlsHideTimer() {
-  if (playerControlsHideTimer) window.clearTimeout(playerControlsHideTimer);
+  if (playerControlsHideTimer !== null) window.clearTimeout(playerControlsHideTimer);
   playerControlsHideTimer = null;
+  playerControlsHideDeadline = null;
 }
 
 export function usesDesktopPlayerControls() {
@@ -807,23 +882,65 @@ function playerControlsHeld() {
 
 export function hidePlayerControls() {
   clearPlayerControlsHideTimer();
-  if (!frame.classList.contains("has-video")) return;
+  if (!frame.classList.contains("has-video")) {
+    playerControlsHiddenAt = null;
+    return;
+  }
+  // Keyboard interaction owns the chrome until focus actually leaves it (on
+  // desktop: visible keyboard focus, an open menu or a scrub). An opacity-only
+  // hide would otherwise leave invisible tabbable buttons.
   if (playerControlsHeld()) return;
-  frame.classList.add("controls-hidden");
+  const android = usesAndroidWatchChrome();
+  const wasHidden = frame.classList.contains("controls-hidden");
+  if (!android || !wasHidden) frame.classList.add("controls-hidden");
   notifyPhonePlayerControlsHidden();
+  // A phone menu can synchronously veto the hide. Never defer a visible bar.
+  if (!frame.classList.contains("controls-hidden")) {
+    playerControlsHiddenAt = null;
+    if (playerChromePaintDeferred) updateCompatControls(true);
+  } else if (android && !wasHidden) {
+    playerControlsHiddenAt = performance.now();
+  }
+}
+
+function armAndroidControlsHide(delay) {
+  const timer = window.setTimeout(() => {
+    if (playerControlsHideTimer !== timer) return;
+    playerControlsHideTimer = null;
+    if (playerControlsHideDeadline === null) return;
+    const remaining = playerControlsHideDeadline - performance.now();
+    if (remaining > 0) armAndroidControlsHide(Math.max(1, Math.ceil(remaining)));
+    else hidePlayerControls();
+  }, delay);
+  playerControlsHideTimer = timer;
 }
 
 export function schedulePlayerControlsHide() {
-  clearPlayerControlsHideTimer();
-  if (!frame.classList.contains("has-video")) return;
-  if (playerControlsHeld()) return;
-  playerControlsHideTimer = window.setTimeout(() => hidePlayerControls(), 3000);
+  if (!frame.classList.contains("has-video") || playerControlsHeld()) {
+    clearPlayerControlsHideTimer();
+    return;
+  }
+  if (!usesAndroidWatchChrome()) {
+    clearPlayerControlsHideTimer();
+    playerControlsHideTimer = window.setTimeout(() => hidePlayerControls(), 3000);
+    return;
+  }
+  // A burst updates one monotonic deadline, not one timeout per pointer event.
+  // If a desktop timer is still installed after adoption, retire that timer.
+  if (playerControlsHideDeadline === null) clearPlayerControlsHideTimer();
+  playerControlsHideDeadline = performance.now() + 3000;
+  if (playerControlsHideTimer === null) armAndroidControlsHide(3000);
 }
 
 export function revealPlayerControls() {
   if (!frame.classList.contains("has-video")) return;
-  frame.classList.remove("controls-hidden");
+  if (!usesAndroidWatchChrome() || frame.classList.contains("controls-hidden"))
+    frame.classList.remove("controls-hidden");
+  playerControlsHiddenAt = null;
   schedulePlayerControlsHide();
+  // Pointer and keyboard reveal must refresh in this event, before paint.
+  // Do not repeat the full work on every already-visible pointermove.
+  if (playerChromePaintDeferred) updateCompatControls(true);
 }
 
 export function clearBufferingTimer() {
@@ -890,8 +1007,7 @@ async function nudgeWaitingTorrentSeek() {
       { signal: AbortSignal.timeout(20_000) });
     if (waitingTorrentSeek !== waiting || result?.verified !== true) return;
     if (state.currentSource !== waiting.source || state.transcodeContext !== waiting.context) return;
-    clearWaitingTorrentSeek();
-    void openTranscodeAt(target, { wasPlaying: waiting.wasPlaying, forceNative: true });
+    reopenWaitingTorrentSeek(waiting);
   } catch { /* The torrent can still be downloading; retry on the next nudge. */ }
   finally { waitingTorrentSeekNudging = false; }
 }
@@ -902,7 +1018,42 @@ function clearWaitingTorrentSeek() {
   waitingTorrentSeekNudge = 0;
 }
 
-function waitForMissingTorrentSeek(target, wasPlaying, { slowSeek = false } = {}) {
+// Only a verified old HEVC MSE owner reaching a missing-piece copy-origin
+// preflight failure can request a fresh MSE recovery. Native MediaError and
+// deliberately forced-native callers retain their existing one-way route.
+function reopenWaitingTorrentSeek(waiting) {
+  if (waitingTorrentSeek !== waiting || state.currentSource !== waiting.source
+    || state.transcodeContext !== waiting.context) return;
+  const ticket = waiting.hevcMseRecovery;
+  let forceNative = true;
+  if (ticket) {
+    // A stale wait must not reopen a newer decoder or override later intent.
+    if (playbackLoadRequestId !== ticket.loadId || video.__lvlLoadGeneration !== ticket.generation
+      || video.src !== ticket.src || waiting.context.audioIndex !== ticket.audioIndex
+      || state.selectedAudioTrack !== ticket.selectedAudio
+      || normalizeAudioMode(audioOutputMode) !== ticket.audioMode
+      || recoveryPauseSerial !== ticket.pauseSerial || state.pendingSeek || !video.paused) {
+      clearWaitingTorrentSeek();
+      return;
+    }
+    forceNative = !(!video.error && sourceQualityAdmitted(waiting.source)
+      && remuxMseCacheAllowed
+      && !(rejectedOriginalHevcMseOwner?.source === waiting.source
+        && rejectedOriginalHevcMseOwner?.loadId === ticket.loadId)
+      && canUseExperimentalOriginalHevcMse({
+        video, media: state.currentMediaProbe, context: waiting.context,
+        android: Boolean(window.LvlAndroid ||
+          /\bLVL-Android\//.test(window.navigator?.userAgent || "")),
+        optIn: window.__LVL_EXPERIMENTAL_ORIGINAL_HEVC_MSE !== false,
+      }));
+  }
+  clearWaitingTorrentSeek();
+  // One fresh ordinary attempt; do NOT bypass its copy-origin preflight or
+  // mark it explicitSeek. A failed retry must not inherit this wait ticket.
+  void openTranscodeAt(waiting.target, { wasPlaying: waiting.wasPlaying, forceNative });
+}
+
+function waitForMissingTorrentSeek(target, wasPlaying, { slowSeek = false, preserveHevcMse = false } = {}) {
   // MediaError4 does not prove an HEVC decode failure: a missing BitTorrent
   // piece may make FFmpeg finish without a usable fMP4 atom after HTTP 200.
   // Do not repeatedly start a converter while the byte-range is still absent.
@@ -914,16 +1065,19 @@ function waitForMissingTorrentSeek(target, wasPlaying, { slowSeek = false } = {}
   const context = state.transcodeContext;
   if (!source?.sessionId || !context) return false;
   cancelTranscodeStart();
-  video.pause();
+  pauseWithReason(video, "torrent-seek-wait");
+  const hevcMseRecovery = preserveHevcMse && pieceStatus === "missing" && !video.error
+    ? { loadId: playbackLoadRequestId, generation: video.__lvlLoadGeneration,
+      src: video.src, audioIndex: context.audioIndex, selectedAudio: state.selectedAudioTrack,
+      audioMode: normalizeAudioMode(audioOutputMode), pauseSerial: recoveryPauseSerial }
+    : null;
   waitingTorrentSeek = { source, context, target, wasPlaying, nudgeOnly: slowSeek };
+  if (hevcMseRecovery) waitingTorrentSeek.hevcMseRecovery = hevcMseRecovery;
   if (waitingTorrentSeekNudge) clearInterval(waitingTorrentSeekNudge);
   void nudgeWaitingTorrentSeek();
   waitingTorrentSeekNudge = setInterval(() => { void nudgeWaitingTorrentSeek(); }, 8000);
   const dataHere = pieceStatus === "likely-ready" || pieceStatus === "verified-complete";
-  setPlayerLoading(90, dataHere ? "Loading this part of the video" : "Waiting for torrent data",
-    dataHere ? "Reading this position is taking longer than usual. Playback will continue by itself; you can also choose another source."
-      : "Video pieces near this position are still downloading. Playback will retry when available; you can also choose another source.",
-    { error: true });
+  setPlayerLoading(90, dataHere ? "Loading this part of the video" : "Waiting for torrent data");
   return true;
 }
 
@@ -940,8 +1094,7 @@ function resumeWaitingTorrentSeek(payload, source) {
   // bucket must include the target AND its preceding possible keyframe window.
   if (currentTorrentSeekPieceStatus(waiting.target) === "missing") return;
   if (currentTorrentSeekPieceStatus(waiting.target) === "unknown") return;
-  if (typeof clearWaitingTorrentSeek === "function") clearWaitingTorrentSeek();
-  void openTranscodeAt(waiting.target, { wasPlaying: waiting.wasPlaying, forceNative: true });
+  reopenWaitingTorrentSeek(waiting);
 }
 
 function invalidateStreamStatus() {
@@ -950,6 +1103,8 @@ function invalidateStreamStatus() {
   streamStatusController = null;
   streamStatusHealth = null;
   streamStatusAt = 0;
+  if (typeof transcodeStartAttempt !== "undefined" && transcodeStartAttempt?.startupAvailability)
+    updateStartupProbeAvailability(transcodeStartAttempt);
 }
 
 function clearStreamStatusLabel() {
@@ -968,7 +1123,31 @@ function currentStreamDiagnosis() {
   });
 }
 
+function currentStartupProbeAttempt() {
+  if (typeof transcodeStartAttempt === "undefined" || !transcodeStartAttempt?.startupProbeAvailabilityEnabled) return null;
+  const attempt = transcodeStartAttempt;
+  return ownsStartupProbeAvailability(attempt, {
+    source: state.currentSource, context: state.transcodeContext, loadId: playbackLoadRequestId,
+    serial: transcodeStartSerial, pending: state.pendingSeek, src: video.src,
+    currentSrc: video.currentSrc, readyState: video.readyState, media: state.currentMediaProbe,
+    mode: video.dataset.mode,
+  }) ? attempt : null;
+}
+
+function currentStartupProbeMessage() {
+  return startupProbeAvailabilityText(currentStartupProbeAttempt(), Date.now());
+}
+
+function updateStartupProbeAvailability(attempt, observation = null) {
+  if (!attempt) return;
+  const previous = attempt.startupAvailability;
+  attempt.startupAvailability = observation;
+  if ((previous?.message || observation?.message) && !$("#video-loading")?.hidden)
+    renderRecoveryOverlay();
+}
+
 export function resetRecoveryDisplay() {
+  storageRecoveryTicket = null;
   recoveryDisplayPhase = "";
   recoveryDisplayEvents = [];
   recoveryDisplayEpisode = "";
@@ -998,10 +1177,14 @@ function renderRecoveryOverlay() {
   if (message) {
     const terminalDetail = recoveryDisplayPhase !== "failed" && $("#video-loading")?.classList.contains("is-error")
       ? String(state.loadingDetail || "").slice(0, 240) : "";
-    message.hidden = !shown && !(recoveryDisplayPhase === "recovering" && diagnosis) && !terminalDetail;
-    message.textContent = shown
-      ? diagnosis?.message || "Couldn't resume this episode. Recovery attempts were unsuccessful."
-      : terminalDetail || diagnosis?.message || "";
+    const startupMessage = !shown && !$("#video-loading")?.classList.contains("is-error")
+      ? currentStartupProbeMessage() : "";
+    const storageDetail = storageRecoveryTicket ? String(state.loadingDetail || "").slice(0, 240) : "";
+    message.hidden = !storageDetail && !shown && !(recoveryDisplayPhase === "recovering" && diagnosis) && !terminalDetail && !startupMessage;
+    message.textContent = storageDetail || (shown
+      ? (diagnosis?.networkStarvation ? "Torrent data did not become available. Retry or choose another source." : diagnosis?.message)
+        || "Couldn't resume this episode. Recovery attempts were unsuccessful."
+      : terminalDetail || diagnosis?.message || startupMessage || "");
   }
   if (meta) {
     meta.hidden = !shown;
@@ -1157,7 +1340,19 @@ const TORRENT_BUFFERING_IDLE_MS = 20_000;
 const LOADED_VIDEO_STALL_MS = 60_000;
 let torrentBufferingMark = null;
 function waitOutTorrentBuffering(now = Date.now()) {
-  if (serverCanConvertVideo() || !state.currentSource?.sessionId || video.error) return false;
+  if (!state.currentSource?.sessionId || video.error) return false;
+  // An observed active missing range is a live read, not a failed source.
+  // Keep the decoder and reader alive until data arrives or the user leaves.
+  // Missing/stale observations do not disable ordinary bounded recovery.
+  const diagnosis = currentStreamDiagnosis();
+  if (diagnosis?.networkStarvation) {
+    const overlay = $("#video-loading");
+    if (overlay?.hidden || overlay?.classList.contains("is-error")
+      || (recoveryDisplayPhase !== "recovering" && $("#video-loading-title")?.textContent !== diagnosis.message))
+      setPlayerLoading(Math.max(86, state.loadingProgress), diagnosis.message);
+    return true;
+  }
+  if (serverCanConvertVideo()) return false;
   let bufferedEnd = 0;
   try { bufferedEnd = video.buffered?.length ? video.buffered.end(video.buffered.length - 1) : 0; } catch {}
   const mark = torrentBufferingMark;
@@ -1178,43 +1373,70 @@ export function stopRecoveryWatch() {
 
 async function forceCompatibilityTranscode() {
   const source = state.currentSource;
+  const loadId = playbackLoadRequestId;
+  if (!allowCompatibilityFallback(source) || !sourceQualityAdmitted(source) || watchPendingSelection) return false;
   if (!source?.sessionId || source.fileIndex === null || source.fileIndex === undefined) return false;
   const at = absolutePlaybackSeconds();
   const baseUrl = `/api/torrents/${encodeURIComponent(source.sessionId)}/files/${source.fileIndex}/transcode`;
-  state.transcodeContext = { baseUrl, sessionId: source.sessionId, fileIndex: source.fileIndex, audioIndex: state.selectedAudioTrack || 0, forceH264: true };
+  const proposed = { baseUrl, sessionId: source.sessionId, fileIndex: source.fileIndex, audioIndex: state.selectedAudioTrack || 0, forceH264: true };
+  if (!transcodeVideoRoute({ qualityIntent: sourceVideoQuality(source), media: state.currentMediaProbe,
+    context: proposed, canConvert: serverCanConvertVideo(), canPlayType: mime => video.canPlayType(mime) }).allowed) return false;
+  state.transcodeContext = proposed;
   setPlayerLoading(15, "Recovering video", "Switching to compatible playback");
+  const context = state.transcodeContext;
   const opened = await openTranscodeAt(at, { wasPlaying: true });
-  if (!opened) return false;
+  if (!opened || state.currentSource !== source || playbackLoadRequestId !== loadId
+    || state.transcodeContext !== context) return false;
   beginRecoveryWatch();
   return true;
 }
 
 function reloadDirectTorrentAt(seconds) {
-  invalidateSubtitleFrameClock();
-  if (typeof invalidateStreamStatus === "function") invalidateStreamStatus();
-  const source = state.currentSource;
-  if (!source?.sessionId) return false;
+  const source = state.currentSource, loadId = playbackLoadRequestId;
+  if (!source?.sessionId || !sourceQualityAdmitted(source) || watchPendingSelection
+    || video.dataset.mode !== "torrent-direct") return false;
   const target = Math.max(0, Number(seconds) || 0);
   const fileIndex = source.fileIndex;
-  const baseUrl = `/api/torrents/${encodeURIComponent(source.sessionId)}/files/${source.fileIndex}/stream`;
+  const baseUrl = sourceVideoQuality(source)==="original"
+    ? originalDirectStreamUrl(source,source.originalDirectAdmission)
+    : `/api/torrents/${encodeURIComponent(source.sessionId)}/files/${source.fileIndex}/stream`;
+  if (!baseUrl) return false;
+  invalidateSubtitleFrameClock();
+  if (typeof invalidateStreamStatus === "function") invalidateStreamStatus();
   const loadGeneration = (Number(video.__lvlLoadGeneration) || 0) + 1;
   video.__lvlLoadGeneration = loadGeneration;
   setPlayerLoading(18, "Reconnecting video", formatTime(target * 1000));
+  if (video.__lvlResumeMetadataHandler)
+    video.removeEventListener("loadedmetadata", video.__lvlResumeMetadataHandler);
+  video.__lvlResumeMetadataHandler = null;
   video.src = baseUrl;
+  expectNewVideoFrame();
+  const expectedSrc = video.src;
+  const ownsDirect = () => video.__lvlLoadGeneration === loadGeneration
+    && state.currentSource === source && playbackLoadRequestId === loadId
+    && state.currentSource?.fileIndex === fileIndex && sourceQualityAdmitted(source)
+    && !watchPendingSelection && video.dataset.mode === "torrent-direct" && video.src === expectedSrc;
+  if (target > 0) {
+    const handleResumeMetadata = () => {
+      const retire = () => {
+        video.removeEventListener("loadedmetadata", handleResumeMetadata);
+        if (video.__lvlResumeMetadataHandler === handleResumeMetadata) video.__lvlResumeMetadataHandler = null;
+      };
+      if (!ownsDirect()) { retire(); return; }
+      // An outgoing decoder event must not consume the new resume listener.
+      if (video.currentSrc !== expectedSrc) return;
+      retire();
+      try { video.currentTime = target; } catch {}
+    };
+    video.__lvlResumeMetadataHandler = handleResumeMetadata;
+    video.addEventListener("loadedmetadata", handleResumeMetadata);
+  }
   video.load();
-  if (target > 0) video.addEventListener("loadedmetadata", () => {
-    if (video.__lvlLoadGeneration !== loadGeneration
-      || state.currentSource?.sessionId !== source.sessionId || state.currentSource?.fileIndex !== fileIndex
-      || video.src !== new URL(baseUrl, location.href).href) return;
-    try { video.currentTime = target; } catch {}
-  }, { once: true });
   void video.play().catch(() => {
     // A rejected playback promise can leave the element paused without a
     // `waiting`/`error` event. The stall watchdog ignores paused elements, so
     // forward this failure to the existing bounded recovery controller.
-    if (video.__lvlLoadGeneration === loadGeneration && !state.pendingSeek
-      && state.currentSource?.sessionId === source.sessionId
-      && video.src === new URL(baseUrl, location.href).href && recoveryPlaybackRequested)
+    if (ownsDirect() && !state.pendingSeek && recoveryPlaybackRequested)
       void recoverPlayback("error");
   });
   beginRecoveryWatch();
@@ -1222,6 +1444,12 @@ function reloadDirectTorrentAt(seconds) {
 }
 
 export async function recoverPlayback(reason = "error") {
+  if (ownsStorageRecovery(storageRecoveryTicket) || !sourceQualityAdmitted(state.currentSource) || watchPendingSelection) return;
+  const recoverySource = state.currentSource, recoveryLoadId = playbackLoadRequestId;
+  // The same Library/file key can be selected again with a different quality
+  // intent. An old retry must never become recovery for that new load.
+  const ownsRetryLoad = () => state.currentSource === recoverySource
+    && playbackLoadRequestId === recoveryLoadId && !watchPendingSelection;
   if (recoveryBusy || !currentRecoveryKey() || (video.ended && reason !== "early-eof") || state.pendingSeek) return;
   if (video.paused && state.loadingProgress >= 100 && !recoveryPlaybackRequested && reason !== "early-eof") return;
   // Media events can arrive after Home cancelled an unfinished load. Recovery
@@ -1230,7 +1458,7 @@ export async function recoverPlayback(reason = "error") {
     && !floatingDesktopWindow && !floatingDesktopPending
     && document.pictureInPictureElement !== video && !window.documentPictureInPicture?.window) return;
   const key = currentRecoveryKey();
-  const alternatives = currentChapterSources().map(({ entry, episode }) => ({
+  const alternatives = automaticRecoverySources(recoverySource, currentChapterSources()).map(({ entry, episode }) => ({
     key: playbackRecoverySourceKey(entry.id, episode.fileIndex), entry, episode,
   }));
   const next = requestPlaybackRecovery(playbackRecovery, {
@@ -1281,7 +1509,7 @@ export async function recoverPlayback(reason = "error") {
       // Observed missing pieces cannot be fixed by changing the video codec.
       const strategy = playbackRetryStrategy(video.dataset.mode,
         (recoveryStallDiagnosis?.networkStarvation ? "stall" : reason), video.error?.code,
-        { canConvert: serverCanConvertVideo() });
+        { canConvert: allowCompatibilityFallback(state.currentSource) && serverCanConvertVideo() });
       if (strategy === "compatibility") {
         if (!await forceCompatibilityTranscode()) throw new Error("Compatibility playback could not start");
       } else if (strategy === "restart-direct") {
@@ -1310,7 +1538,7 @@ export async function recoverPlayback(reason = "error") {
       const at = absolutePlaybackSeconds();
       setPlayerLoading(10, "Switching source", "The current video stopped responding");
       const switched = await playLibraryEpisode(alternate.entry.id, Number(alternate.episode.fileIndex), {
-        resumeAtSeconds: at,
+        resumeAtSeconds: at, qualityIntent: sourceVideoQuality(state.currentSource),
         onLoadRequest: (loadId) => { recoverySwitchLoadId = loadId; alternateIntent.loadId = loadId; },
         shouldAutoPlay: () => recoveryAlternateIntent === alternateIntent
           && playbackLoadRequestId === alternateIntent.loadId && alternateIntent.wantsPlay,
@@ -1326,11 +1554,12 @@ export async function recoverPlayback(reason = "error") {
       }
       if (recoveryAlternateIntent === alternateIntent) alternateIntent.phase = "ready";
     }
+    if (action.type === "switch-source" ? playbackLoadRequestId !== recoverySwitchLoadId : !ownsRetryLoad()) return;
     recoveryWaitingSince = Date.now();
     recoveryLastMotionAt = Date.now();
     recoveryLastPosition = -1;
   } catch (error) {
-    if (action.type === "switch-source" && !ownsFailedRecoverySwitch()) return;
+    if (action.type === "switch-source" ? !ownsFailedRecoverySwitch() : !ownsRetryLoad()) return;
     recordRecoveryDisplay("failed", reason);
     renderRecoveryOverlay();
     console.warn("Playback recovery attempt failed:", error);
@@ -1342,7 +1571,8 @@ export async function recoverPlayback(reason = "error") {
     // even if it was a same-source retry. Never wake a different source.
     window.setTimeout(() => {
       if (currentRecoveryKey() === key && recoveryDisplayPhase === "recovering"
-        && (action.type !== "switch-source" || ownsFailedRecoverySwitch()))
+        && (action.type === "switch-source" ? ownsFailedRecoverySwitch()
+          : ownsRetryLoad() && playbackRecovery === recoverySwitchOwner))
         void recoverPlayback(action.type === "switch-source" ? "alternate-failed" : "error");
     }, 400);
   } finally {
@@ -1352,7 +1582,7 @@ export async function recoverPlayback(reason = "error") {
 
 function scheduleBufferingIndicator() {
   clearBufferingTimer();
-  if (video.paused) return;
+  if (ownsStorageRecovery(storageRecoveryTicket) || video.paused) return;
   state.bufferingTimer = window.setTimeout(() => {
     state.bufferingTimer = null;
     if (video.paused || video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA
@@ -1486,19 +1716,29 @@ function drawPlayerDownloadMap(fileMap) {
   const context = canvas.getContext("2d");
   context.clearRect(0, 0, canvas.width, canvas.height);
   if (!fileMap?.map) {
-    if (legend) legend.hidden = true;
+    if (legend && !legend.hidden) legend.hidden = true;
     return;
   }
-  const values = decodeBase64Bytes(fileMap.map);
-  const width = canvas.width / Math.max(1, values.length);
-  for (let index = 0; index < values.length; index += 1) {
-    if (!values[index]) continue;
-    context.fillStyle = `rgba(255,255,255,${(0.1 + (values[index] / 255) * 0.28).toFixed(3)})`;
-    context.fillRect(Math.floor(index * width), 0, Math.ceil(width), canvas.height);
+  // The ordinary complete map is 120 buckets of 255 (160 Base64 slashes).
+  // At the fixed 600x1 size the old 120 five-pixel fills are disjoint.
+  // Repaint even if identical: a canvas reset can invalidate its bitmap.
+  if (canvas.width === 600 && canvas.height === 1 && fileMap.map === "/".repeat(160)) {
+    context.fillStyle = "rgba(255,255,255,0.380)";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  } else {
+    const values = decodeBase64Bytes(fileMap.map);
+    const width = canvas.width / Math.max(1, values.length);
+    for (let index = 0; index < values.length; index += 1) {
+      if (!values[index]) continue;
+      context.fillStyle = `rgba(255,255,255,${(0.1 + (values[index] / 255) * 0.28).toFixed(3)})`;
+      context.fillRect(Math.floor(index * width), 0, Math.ceil(width), canvas.height);
+    }
   }
   if (legend) {
-    legend.hidden = false;
-    $("#player-saved-percent").textContent = `${Math.round((Number(fileMap.progress) || 0) * 100)}%`;
+    if (legend.hidden) legend.hidden = false;
+    const percent = $("#player-saved-percent");
+    const text = `${Math.round((Number(fileMap.progress) || 0) * 100)}%`;
+    if (percent && percent.textContent !== text) percent.textContent = text;
   }
 }
 
@@ -1535,16 +1775,19 @@ export function updateTransferStats(payload = null) {
     ? payload?.files?.find((file) => Number(file.index) === selectedFileIndex) : null;
   const down = Number(hasSelectedFile ? selectedFile?.downloaded : payload?.downloaded) || 0;
   const up = Number(payload?.uploaded) || 0;
-  if ($("#player-downloaded")) $("#player-downloaded").textContent = `↓ ${formatTransferBytes(down)}`;
-  if ($("#player-uploaded")) $("#player-uploaded").textContent = `↑ ${formatTransferBytes(up)}`;
+  const setText = (node, value) => { if (node && node.textContent !== value) node.textContent = value; };
+  setText($("#player-downloaded"), `↓ ${formatTransferBytes(down)}`);
+  setText($("#player-uploaded"), `↑ ${formatTransferBytes(up)}`);
   const target = $("#player-download-target");
   const totalBytes = Number(hasSelectedFile ? selectedFile?.length : payload?.length);
   const hasTotal = Boolean(payload) && Number.isFinite(totalBytes) && totalBytes > 0;
-  if (target) target.textContent = `↓ ${formatTransferBytes(down)} / ${hasTotal ? formatTransferBytes(totalBytes) : "—"}`;
+  setText(target, `↓ ${formatTransferBytes(down)} / ${hasTotal ? formatTransferBytes(totalBytes) : "—"}`);
   const stats = $("#player-transfer-stats");
-  if (stats) stats.setAttribute("aria-label",
-    `Downloaded ${formatTransferBytes(down)}; total to download ${hasTotal ? formatTransferBytes(totalBytes) : "unknown"}`);
-  if (stats) stats.hidden = !payload;
+  if (stats) {
+    const label = `Downloaded ${formatTransferBytes(down)}; total to download ${hasTotal ? formatTransferBytes(totalBytes) : "unknown"}`;
+    if (stats.getAttribute("aria-label") !== label) stats.setAttribute("aria-label", label);
+    if (stats.hidden !== !payload) stats.hidden = !payload;
+  }
   updateLoadingTransferDetail(payload);
 }
 
@@ -1565,7 +1808,11 @@ export function startTransferStats(sessionId) {
   if (!sessionId) { updateTransferStats(); return; }
   let inFlight = false;
   const refresh = async () => {
+    const startupAttempt = currentStartupProbeAttempt();
+    if (typeof transcodeStartAttempt !== "undefined" && transcodeStartAttempt?.startupAvailability
+      && (!startupAttempt || !currentStartupProbeMessage())) updateStartupProbeAvailability(transcodeStartAttempt);
     if (inFlight) return;
+    const startupCheckAt = Date.now();
     const source = state.currentSource;
     const generation = streamStatusGeneration;
     const loadGeneration = Number(video.__lvlLoadGeneration) || 0;
@@ -1580,6 +1827,17 @@ export function startTransferStats(sessionId) {
       const payload = await fetchJson(`/api/torrents/${encodeURIComponent(sessionId)}${query}`, { signal });
       if (signal.aborted || generation !== streamStatusGeneration || state.currentSource !== source
         || (Number(video.__lvlLoadGeneration) || 0) !== loadGeneration) return;
+      if (isDeviceOutOfStorage(payload)) {
+        const at = absolutePlaybackSeconds();
+        stopTransferStats();
+        cancelTranscodeStart();
+        stopRecoveryWatch();
+        clearBufferingTimer();
+        recoveryPlaybackRequested = false;
+        pauseWithReason(video, "storage-recovery-pause");
+        showPlayerStorageRecovery(currentTorrentRetry(source, at, sourceVideoQuality(source)), { failedOwner: source, requiredFileBytes: source.fileLength });
+        return;
+      }
       const selectedFile = payload?.files?.find((item) => Number(item.index) === fileIndex);
       latestTorrentPieceSnapshot = {
         source, sessionId, fileIndex, at: Date.now(),
@@ -1591,6 +1849,12 @@ export function startTransferStats(sessionId) {
       drawPlayerDownloadMap(payload.fileMap || null);
       streamStatusHealth = payload.streamHealth || null;
       streamStatusAt = Date.now();
+      // Only reuse this existing read-only poll for the same installed attempt.
+      // It may have started before a retry replaced an identical native URL.
+      if (startupAttempt && currentStartupProbeAttempt() === startupAttempt) {
+        const message = classifyStartupProbeAvailability(payload, { sessionId, fileIndex });
+        updateStartupProbeAvailability(startupAttempt, message ? { at: startupCheckAt, message } : null);
+      }
       const diagnosis = currentStreamDiagnosis();
       // Preserve a measured stall if Chromium emits pause before its error.
       // User pauses and seeks clear it below, while a media error can reuse it
@@ -1605,7 +1869,10 @@ export function startTransferStats(sessionId) {
       // too; both checks limit themselves to one request every few seconds.
       checkProgressiveSeekCache();
       checkIndexedSeekCache();
-    } catch {} finally {
+    } catch {
+      if (startupAttempt && currentStartupProbeAttempt() === startupAttempt)
+        updateStartupProbeAvailability(startupAttempt);
+    } finally {
       if (streamStatusController === controller) streamStatusController = null;
       inFlight = false;
     }
@@ -1615,6 +1882,7 @@ export function startTransferStats(sessionId) {
 }
 
 export function setMediaSource({ src, title, status, objectUrl = null, mode = "local", durationMs = 0, startAtSeconds = 0 }, { preserveTranscodeStart = false } = {}) {
+  if (typeof forgetAcceptedNativeCopy === "function") forgetAcceptedNativeCopy();
   if (video.__lvlResumeMetadataHandler)
     video.removeEventListener("loadedmetadata", video.__lvlResumeMetadataHandler);
   video.__lvlResumeMetadataHandler = null;
@@ -1635,8 +1903,6 @@ export function setMediaSource({ src, title, status, objectUrl = null, mode = "l
   if (typeof remuxMseSession !== "undefined" && remuxMseSession
     && remuxMseSession.objectUrl !== src) closeRemuxMseSession();
   if (typeof invalidateStreamStatus === "function") invalidateStreamStatus();
-  if (typeof playbackMetrics !== "undefined") playbackMetrics?.newSource({ playbackMode: mode, startSeconds: Number(startAtSeconds) || 0,
-    seekReopen: mode === "transcode" && Number(startAtSeconds) > 0 });
   invalidateSubtitleFrameClock();
   const loadGeneration = (Number(video.__lvlLoadGeneration) || 0) + 1;
   video.__lvlLoadGeneration = loadGeneration;
@@ -1648,7 +1914,7 @@ export function setMediaSource({ src, title, status, objectUrl = null, mode = "l
     URL.revokeObjectURL(video.dataset.objectUrl);
     delete video.dataset.objectUrl;
   }
-  video.pause();
+  pauseWithReason(video, "media-source-replace");
   transcodePauseSnapshot = null;
   video.dataset.mode = mode;
   window.clearTimeout(state.pendingSeek?.timer);
@@ -1670,14 +1936,24 @@ export function setMediaSource({ src, title, status, objectUrl = null, mode = "l
   }
   state.mediaDurationMs = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0 ? Number(durationMs) : 0;
   video.controls = false;
-  $("#compat-controls").hidden = false;
-  video.src = src;
-  if (typeof expectNewVideoFrame === "function") expectNewVideoFrame();
+  $("#compat-controls").hidden = !src;
+  if (src) video.src = src;
+  else video.removeAttribute("src");
+  if (src && typeof expectNewVideoFrame === "function") expectNewVideoFrame();
+  // Arm trace ownership only after HTMLMediaElement.src has normalized the
+  // installed URL; an outgoing decoded frame cannot claim this generation.
+  if (src) playbackMetrics?.newSource({
+    playbackMode: mode, installedSrc: video.src,
+    startSeconds: Number(startAtSeconds) || 0,
+    seekReopen: mode === "transcode" && Number(startAtSeconds) > 0,
+    sourceClockBaseSeconds: mode === "transcode" ? state.transcodeBaseOffsetSeconds : 0,
+  });
   const initialSeconds = Number.isFinite(Number(startAtSeconds)) ? Math.max(0, Number(startAtSeconds)) : 0;
-  playerTimelineAwaitingFrame = { src: video.src, generation: loadGeneration, targetSeconds: initialSeconds };
+  playerTimelineAwaitingFrame = src ? { src: video.src, generation: loadGeneration, targetSeconds: initialSeconds } : null;
   rememberPlayerDisplaySeconds(initialSeconds);
   if (objectUrl) video.dataset.objectUrl = objectUrl;
-  frame.classList.add("has-video");
+  if (src) frame.classList.add("has-video");
+  else frame.classList.remove("has-video", "source-transition", "is-sync-preroll");
   revealPlayerControls();
   $("#media-title").textContent = title;
   $("#media-status").textContent = status;
@@ -1711,7 +1987,7 @@ export function setMediaSource({ src, title, status, objectUrl = null, mode = "l
   renderSubtitleWorkspace();
 }
 
-export function updateCompatControls() {
+export function updateCompatControls(forcePaint = false) {
   if (typeof checkProgressiveSeekCache === "function") checkProgressiveSeekCache();
   if (typeof checkIndexedSeekCache === "function") checkIndexedSeekCache();
   const currentMs = Math.max(0, (typeof playerDisplaySeconds === "function"
@@ -1724,7 +2000,6 @@ export function updateCompatControls() {
   }
   // The native duration of a torrent stream can be a growing partial window.
   const durationMs = nativeDurationMs;
-  renderEpisodeTimelineSegments();
   const progress = $("#compat-progress");
   const durationKnown = durationMs > 0;
   const progressMax = String(durationKnown ? durationMs / 1000 : 1);
@@ -1739,6 +2014,30 @@ export function updateCompatControls() {
     if (bubble) bubble.hidden = true;
   }
   const playing = playerIsPlaying();
+  const android = usesAndroidWatchChrome();
+  const hidden = frame.classList.contains("controls-hidden");
+  if (!hidden) playerControlsHiddenAt = null;
+  const owner = playerChromePaintOwner;
+  const samePaintOwner = android && owner !== null
+    && owner.source === state.currentSource && owner.context === state.transcodeContext
+    && owner.loadId === playbackLoadRequestId && owner.generation === video.__lvlLoadGeneration
+    && owner.src === video.src && owner.progress === progress && owner.durationMs === durationMs
+    && owner.audioIndex === state.transcodeContext?.audioIndex
+    && owner.selectedAudioTrack === state.selectedAudioTrack && owner.audioMode === audioOutputMode
+    && owner.mode === video.dataset.mode && owner.indexed === video.dataset.indexed
+    && owner.progressive === video.dataset.progressive;
+  // Skip only decorative timeline work after the 180ms hide transition.
+  // Keep the actual time anchor, exact range/disabled state, transport labels,
+  // and cache/recovery checks live. Never defer an owner or duration change,
+  // a pending seek, paused playback, a new decoder, or a focused control.
+  const deferTimeline = forcePaint !== true && samePaintOwner && durationKnown
+    && hidden && playerControlsHiddenAt !== null && performance.now() - playerControlsHiddenAt >= 200
+    && frame.classList.contains("has-video") && !$("#compat-controls")?.contains(document.activeElement)
+    && playing && !video.paused && !video.ended && !video.error && video.readyState >= 3
+    && !video.seeking && !state.pendingSeek && !state.scrubbing
+    && !frame.classList.contains("source-transition") && !frame.classList.contains("is-sync-preroll")
+    && !isNewSourceFramePending();
+  if (!deferTimeline) renderEpisodeTimelineSegments();
   const play = $("#compat-play");
   if (play?.classList?.contains?.("is-playing") !== playing) play?.classList.toggle("is-playing", playing);
   const playLabel = playing ? "Pause" : "Play";
@@ -1748,20 +2047,33 @@ export function updateCompatControls() {
   const shownMs = state.scrubbing ? Number(progress.value) * 1000 : currentMs;
   const progressValue = String(durationKnown ? Math.min(currentMs / 1000, durationMs / 1000) : 0);
   if (!state.scrubbing && progress.value !== progressValue) progress.value = progressValue;
-  const timeText = `${formatTime(shownMs)} / ${durationMs ? formatTime(durationMs) : "--:--"}`;
-  const time = $("#compat-time");
-  if (time.textContent !== timeText) time.textContent = timeText;
-  const readyRange = playerReadyRangeSeconds();
-  const percent = (seconds) => (durationMs ? Math.max(0, Math.min(100, (seconds * 1000 * 100) / durationMs)) : 0);
-  const played = $("#player-progress-played");
-  const playedWidth = `${percent(shownMs / 1000)}%`;
-  if (played.style.width !== playedWidth) played.style.width = playedWidth;
-  const ready = $("#player-progress-ready");
-  const readyLeft = `${readyRange ? percent(readyRange.start) : 0}%`;
-  const readyWidth = `${readyRange ? Math.max(0, percent(readyRange.end) - percent(readyRange.start)) : 0}%`;
-  if (ready.style.left !== readyLeft) ready.style.left = readyLeft;
-  if (ready.style.width !== readyWidth) ready.style.width = readyWidth;
-  renderProgressiveSeekableRanges();
+  if (deferTimeline) {
+    playerChromePaintDeferred = true;
+  } else {
+    const timeText = `${formatTime(shownMs)} / ${durationMs ? formatTime(durationMs) : "--:--"}`;
+    const time = $("#compat-time");
+    if (time.textContent !== timeText) time.textContent = timeText;
+    const readyRange = playerReadyRangeSeconds();
+    const percent = (seconds) => (durationMs ? Math.max(0, Math.min(100, (seconds * 1000 * 100) / durationMs)) : 0);
+    const played = $("#player-progress-played");
+    const playedWidth = `${percent(shownMs / 1000)}%`;
+    if (played.style.width !== playedWidth) played.style.width = playedWidth;
+    const ready = $("#player-progress-ready");
+    const readyLeft = `${readyRange ? percent(readyRange.start) : 0}%`;
+    const readyWidth = `${readyRange ? Math.max(0, percent(readyRange.end) - percent(readyRange.start)) : 0}%`;
+    if (ready.style.left !== readyLeft) ready.style.left = readyLeft;
+    if (ready.style.width !== readyWidth) ready.style.width = readyWidth;
+    renderProgressiveSeekableRanges();
+    if (!android) playerChromePaintOwner = null;
+    else if (!samePaintOwner) playerChromePaintOwner = {
+      source: state.currentSource, context: state.transcodeContext, loadId: playbackLoadRequestId,
+      generation: video.__lvlLoadGeneration, src: video.src, progress, durationMs,
+      audioIndex: state.transcodeContext?.audioIndex, selectedAudioTrack: state.selectedAudioTrack,
+      audioMode: audioOutputMode, mode: video.dataset.mode, indexed: video.dataset.indexed,
+      progressive: video.dataset.progressive,
+    };
+    playerChromePaintDeferred = false;
+  }
   const muted = (transcodeStartAttempt?.mutedForPreroll ? transcodeStartAttempt.wantedMuted : video.muted) || video.volume === 0;
   const mute = $("#player-mute");
   if (mute?.classList?.contains?.("is-muted") !== muted) mute?.classList.toggle("is-muted", muted);
@@ -1794,8 +2106,22 @@ export function updatePlayerPreferenceButtons() {
 export let transcodeStartAttempt = null;
 let transcodeStartSerial = 0;
 let remuxMseSession = null;
+let activeLateAndroidCopyRefinement = null;
 let indexedSeekAttempt = null;
 let indexedGapSeekRequest = null;
+let indexedPlaybackOwner = null;
+
+// A post-frame play promise can settle after another decoder or seek owns
+// this element. Recovery must use the exact owner that requested playback.
+function preparedPlayOwnerCurrent(source, context, loadId, routeCurrent) {
+  const src = video.src, generation = video.__lvlLoadGeneration;
+  const pauseSerial = recoveryPauseSerial;
+  return () => routeCurrent() && state.currentSource === source
+    && state.transcodeContext === context && playbackLoadRequestId === loadId
+    && allowPreparedVideo(source) && !state.pendingSeek
+    && video.src === src && video.__lvlLoadGeneration === generation
+    && recoveryPauseSerial === pauseSerial;
+}
 function cancelIndexedSeekAttempt() {
   const attempt = indexedSeekAttempt;
   if (!attempt) return;
@@ -1830,10 +2156,12 @@ function openIndexedSeekAt(target, { wasPlaying = !video.paused } = {}) {
   closeRemuxMseSession();
   cancelTranscodeStart();
   invalidateSubtitleFrameClock();
-  if (!video.paused) video.pause();
+  if (!video.paused) pauseWithReason(video, "indexed-seek-open");
   state.transcodeBaseOffsetSeconds = 0;
   state.transcodeRequestedStartSeconds = target;
   const pending = { target, wasPlaying, priming: true };
+  const owner = {};
+  indexedPlaybackOwner = owner;
   state.pendingSeek = pending;
   const url = cache.url;
   video.dataset.indexed = "1";
@@ -1846,10 +2174,15 @@ function openIndexedSeekAt(target, { wasPlaying = !video.paused } = {}) {
     URL.revokeObjectURL(previousObjectUrl);
     delete video.dataset.objectUrl;
   }
-  let watchdog = 0, frameId = null, stopped = false, prerollStarted = false;
+  let watchdog = 0, frameId = null, stopped = false, prerollStarted = false, seekSubmitted = false;
   const originalMute = video.muted;
   video.muted = true; // Frame decoder must advance, never leak an early audio cue.
+  let installedSrc = null;
+  const decoderGeneration = (Number(video.__lvlLoadGeneration) || 0) + 1;
   const valid = () => !stopped && indexedSeekAttempt?.pending === pending
+    && indexedPlaybackOwner === owner && installedSrc !== null && video.src === installedSrc
+    && video.__lvlLoadGeneration === decoderGeneration
+    && state.pendingSeek === pending && allowPreparedVideo(source)
     && state.currentSource === source && state.transcodeContext === context
     && playbackLoadRequestId === loadId && video.dataset.indexed === "1";
   const cancel = () => {
@@ -1865,18 +2198,22 @@ function openIndexedSeekAt(target, { wasPlaying = !video.paused } = {}) {
   };
   const fail = () => {
     if (!valid()) return;
+    // Play/Pause during indexed priming updates this owned pending intent.
+    const resume = pending.wasPlaying;
     cancelIndexedSeekAttempt();
     delete video.dataset.indexed;
-    void openTranscodeAt(target, { wasPlaying, forceNative: true });
+    void openTranscodeAt(target, { wasPlaying: resume, forceNative: true });
   };
   const onPresentedFrame = (_now, metadata) => {
     frameId = null;
     if (!valid()) return;
-    if (Math.abs(Number(metadata?.mediaTime) - target) <= 0.65
+    if (seekSubmitted && video.currentSrc === installedSrc && !video.seeking
+      && Number.isFinite(metadata?.mediaTime) && Math.abs(metadata.mediaTime - target) <= 0.65
+      && Number.isFinite(video.currentTime) && Math.abs(video.currentTime - target) <= 0.65
       && video.readyState >= 2 && !video.error) {
       const resume = pending.wasPlaying;
       cancelIndexedSeekAttempt();
-      if (!resume) video.pause();
+      if (!resume) pauseWithReason(video, "indexed-frame-paused-intent");
       clearTranscodeSeekFrame();
       // A verified frame can arrive before the native loadeddata handler
       // clears its source gate. Do not leave the now-proven source obscured
@@ -1896,15 +2233,20 @@ function openIndexedSeekAt(target, { wasPlaying = !video.paused } = {}) {
       hideLoadingForBufferedSeek();
       schedulePresentedSubtitleFrame();
       updateCompatControls();
-      if (resume && video.paused) void video.play().catch(error => {
-        if (error?.name !== "NotAllowedError") void recoverPlayback("error");
-      });
+      if (resume && video.paused) {
+        const ownsResume = preparedPlayOwnerCurrent(source, context, loadId,
+          () => indexedPlaybackOwner === owner && video.dataset.indexed === "1");
+        void video.play().catch(error => {
+          if (ownsResume() && error?.name !== "NotAllowedError") void recoverPlayback("error");
+        });
+      }
       return;
     }
     if (valid()) frameId = video.requestVideoFrameCallback(onPresentedFrame);
   };
   const onFrameReady = () => {
-    if (!valid() || video.seeking || video.readyState < 2 || frameId !== null) return;
+    if (!valid() || !seekSubmitted || video.currentSrc !== installedSrc
+      || video.seeking || video.error || video.readyState < 2 || frameId !== null) return;
     if (!prerollStarted) {
       prerollStarted = true;
       void video.play().catch(fail); // muted decode through the exact first frame
@@ -1912,18 +2254,24 @@ function openIndexedSeekAt(target, { wasPlaying = !video.paused } = {}) {
     frameId = video.requestVideoFrameCallback(onPresentedFrame);
   };
   const onMetadata = () => {
-    if (!valid()) return;
-    try { video.currentTime = target; } catch { fail(); }
+    if (!valid() || seekSubmitted || video.currentSrc !== installedSrc
+      || video.readyState < 1 || video.error) return;
+    try { video.currentTime = target; seekSubmitted = true; } catch { fail(); return; }
     onFrameReady();
   };
-  const onFailure = () => fail();
+  const onFailure = () => {
+    if (valid() && video.currentSrc === installedSrc && video.error) fail();
+  };
   indexedSeekAttempt = { pending, cancel };
   video.addEventListener("loadedmetadata", onMetadata);
   video.addEventListener("loadeddata", onFrameReady);
   video.addEventListener("seeked", onFrameReady);
   video.addEventListener("error", onFailure);
   watchdog = window.setTimeout(fail, 12000);
+  // A reload of the exact same indexed URL is still a new decoder assignment.
+  video.__lvlLoadGeneration = decoderGeneration;
   video.src = url;
+  installedSrc = video.src;
   if (typeof expectNewVideoFrame === "function") expectNewVideoFrame();
   video.load();
   updateCompatControls();
@@ -1949,7 +2297,7 @@ function seekGapViaVerifiedIndexedOrNative(target, { wasPlaying = playerIsPlayin
   indexedGapSeekRequest = attempt;
   window.clearTimeout(state.pendingSeek?.timer);
   state.pendingSeek = pending;
-  if (!video.paused) video.pause();
+  if (!video.paused) pauseWithReason(video, "indexed-gap-lookup");
   state.currentMs = target * 1000;
   setPlayerLoading(18, "Finding verified seekable video", formatTime(state.currentMs));
   renderSubtitles();
@@ -1968,8 +2316,9 @@ function seekGapViaVerifiedIndexedOrNative(target, { wasPlaying = playerIsPlayin
     .then(report => {
       if (!current()) return;
       const prefix = `/api/torrents/${encodeURIComponent(context.sessionId)}/files/${context.fileIndex}/indexed?`;
-      if (report?.status === "ready" && String(report.url || "").startsWith(prefix)) {
-        indexedSeekReady = { context, source, audioIndex, audioMode, url: report.url };
+      if (allowPreparedVideo(source) && remuxMseCacheAllowed
+        && report?.status === "ready" && String(report.url || "").startsWith(prefix)) {
+        indexedSeekReady = { context, source, loadId, audioIndex, audioMode, url: report.url };
         if (readyIndexedVideo() && openIndexedSeekAt(target, { wasPlaying: pending.wasPlaying })) {
           loadMoreEmbeddedSubtitles({ seeked: true });
           return;
@@ -2001,7 +2350,7 @@ function openProgressiveSeekAt(target, { wasPlaying = !video.paused } = {}) {
   const loadId = playbackLoadRequestId;
   const oldMute = previousUserMute === null ? video.muted : previousUserMute;
   progressiveSeekOriginalMute = oldMute;
-  video.pause();
+  pauseWithReason(video, "progressive-seek-open");
   video.muted = true;
   video.style.visibility = "";
   state.transcodeBaseOffsetSeconds = 0;
@@ -2012,13 +2361,12 @@ function openProgressiveSeekAt(target, { wasPlaying = !video.paused } = {}) {
   video.dataset.progressive = "1";
   video.dataset.mode = "transcode";
   setPlayerLoading(18, "Seeking verified video section", formatTime(target * 1000));
-  const current = () => state.currentSource === source
-    && state.transcodeContext === transcode
-    && playbackLoadRequestId === loadId && state.pendingSeek === pending
-    && video.dataset.progressive === "1";
-  const sameProgressiveSource = () => state.currentSource === source
-    && state.transcodeContext === transcode && playbackLoadRequestId === loadId
-    && video.dataset.progressive === "1"
+  const ownsProgressive = () => progressiveSeekController === controller
+    && progressiveMseLoader === loader && allowPreparedVideo(source)
+    && state.currentSource === source && state.transcodeContext === transcode
+    && playbackLoadRequestId === loadId && video.dataset.progressive === "1";
+  const current = () => ownsProgressive() && state.pendingSeek === pending;
+  const sameProgressiveSource = () => ownsProgressive()
     && (!state.pendingSeek || state.pendingSeek === pending);
   const requestWindow = async ({ segment, context: selected, signal }) => {
     if (!sameProgressiveSource() || selected.sourceKey !== context.sourceKey
@@ -2030,25 +2378,23 @@ function openProgressiveSeekAt(target, { wasPlaying = !video.paused } = {}) {
     // boundary recovery lock occupied after a long paused browser session.
     const boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
     const response = await fetch(url, { signal: boundedSignal, cache: "no-store" });
-    const bytes = Number(response.headers.get("Content-Length"));
-    if (!response.ok || response.headers.get("Content-Type") !== "video/mp4"
-      || response.headers.get("X-LVL-Progressive-Source") !== transcode.sessionId
-      || bytes !== segment.bytes || bytes > 64 * 1024 * 1024)
-      throw Error("Verified section unavailable");
-    const start = Number(response.headers.get("X-LVL-Progressive-Start-Seconds"));
-    const end = Number(response.headers.get("X-LVL-Progressive-End-Seconds"));
-    if (Math.abs(start - segment.startSeconds) > 0.003
-      || Math.abs(end - segment.endSeconds) > 0.003)
-      throw Error("Section timeline changed");
+    const proof = response.ok && sameProgressiveSource() && !boundedSignal.aborted
+      ? progressiveWindowProof(response.headers, segment, {
+        sessionId: transcode.sessionId, fileIndex: transcode.fileIndex,
+        audioIndex: context.audioIndex, audioMode: context.audioMode,
+      }) : null;
+    if (!proof) {
+      try { void response.body?.cancel().catch(() => {}); } catch {}
+      throw Error("Verified section unavailable or timeline changed");
+    }
     const buffer = new Uint8Array(await response.arrayBuffer());
-    if (!sameProgressiveSource() || signal.aborted || buffer.byteLength !== bytes)
+    if (!sameProgressiveSource() || boundedSignal.aborted || buffer.byteLength !== proof.length)
       throw Error("Incomplete indexed section");
     return { segmentId: segment.id, sourceKey: context.sourceKey,
       generation: context.generation, audioIndex: context.audioIndex,
-      audioMode: context.audioMode, startSeconds: start, endSeconds: end,
-      // Standalone fMP4 fragment timestamps are the original movie clock.
-      mediaStartSeconds: segment.mediaStartSeconds ?? segment.startSeconds,
-      initHash: segment.initHash, contentType: selected.mime,
+      audioMode: context.audioMode, startSeconds: proof.startSeconds, endSeconds: proof.endSeconds,
+      mediaStartSeconds: proof.mediaStartSeconds, timelineOffsetSeconds: proof.timelineOffsetSeconds,
+      initHash: proof.initHash, contentType: selected.mime,
       complete: true, verified: true, initVerified: true, bytes: buffer };
   };
   const loader = createStandaloneProgressiveMseLoader({ video, requestWindow });
@@ -2103,8 +2449,11 @@ function openProgressiveSeekAt(target, { wasPlaying = !video.paused } = {}) {
     renderSubtitles();
     schedulePresentedSubtitleFrame();
     updateCompatControls();
-    if (!pending.wasPlaying) video.pause();
-    else if (video.paused) void video.play().catch(() => void recoverPlayback("error"));
+    if (!pending.wasPlaying) pauseWithReason(video, "progressive-frame-paused-intent");
+    else if (video.paused) {
+      const ownsResume = preparedPlayOwnerCurrent(source, transcode, loadId, ownsProgressive);
+      void video.play().catch(() => { if (ownsResume()) void recoverPlayback("error"); });
+    }
     if (pending.wasPlaying) continueProgressiveOrRecover({ force: true });
   }).catch(() => {
     if (!current()) {
@@ -2124,6 +2473,13 @@ function openProgressiveSeekAt(target, { wasPlaying = !video.paused } = {}) {
   return true;
 }
 let remuxMseWarmSeek = null;
+// A failed HEVC MSE decoder is never tried again in the same source load.
+// Reopening a different Watch owner is the only way to make a new attempt;
+// ordinary native copy stays the one-way fallback.
+let rejectedOriginalHevcMseOwner = null;
+// Original-copy HEVC MSE is on by default on Android (see remux-mse.js). A
+// comparison run can turn it off for the page with
+// window.__LVL_EXPERIMENTAL_ORIGINAL_HEVC_MSE = false.
 
 function cancelRemuxMseWarmSeek() {
   const warm = remuxMseWarmSeek;
@@ -2135,10 +2491,7 @@ function cancelRemuxMseWarmSeek() {
   if (warm.pending === state.pendingSeek) state.pendingSeek = null;
   // Cleanup belongs to the exact source/load/window that armed the frame
   // gate. An obsolete A cannot reset B's overlay or mute on cancellation.
-  if (remuxMseSession === warm.session && warm.src === video.src
-    && state.currentSource === warm.source
-    && state.transcodeContext === warm.context
-    && playbackLoadRequestId === warm.loadId) {
+  if (warmSeekOwnsAttachment(warm)) {
     frame.classList.remove("is-sync-preroll");
     if (warm.overlay) {
       if (warm.previousOverlayAriaHidden === null) warm.overlay.removeAttribute("aria-hidden");
@@ -2148,14 +2501,198 @@ function cancelRemuxMseWarmSeek() {
   }
 }
 
+function warmSeekOwnsAttachment(warm) {
+  return Boolean(warm && remuxMseSession === warm.session && warm.src === video.src
+    && state.currentSource === warm.source && state.transcodeContext === warm.context
+    && playbackLoadRequestId === warm.loadId && video.__lvlLoadGeneration === warm.generation);
+}
+
+function warmSeekOwnsTarget(warm) {
+  return warmSeekOwnsAttachment(warm)
+    && state.transcodeBaseOffsetSeconds === warm.base
+    && state.transcodeContext?.audioIndex === warm.audioIndex
+    && state.selectedAudioTrack === warm.selectedAudio;
+}
+
+export async function takeR003AppendDiagnostic() {
+  const session = remuxMseSession;
+  if (!session || video.src !== session.objectUrl) return null;
+  const capture = await session.takeAppendDiagnostic();
+  return remuxMseSession === session && video.src === session.objectUrl ? capture : null;
+}
+
+// A settled attached decoder may survive a rejected copy-origin preflight.
+// This receipt describes the installed media, not the proposed audio context.
+let heldPreflightDecoder = null;
+function decoderReceiptOwnsAttachment(receipt) {
+  if (!receipt || state.currentSource !== receipt.source
+    || playbackLoadRequestId !== receipt.loadId || video.__lvlLoadGeneration !== receipt.generation
+    || video.src !== receipt.src || video.currentSrc !== receipt.src
+    || video.dataset.mode !== "transcode" || state.transcodeBaseOffsetSeconds !== receipt.base) return false;
+  if (receipt.remux) return remuxMseSession === receipt.remux
+    && receipt.remux.objectUrl === receipt.src && video.dataset.progressive !== "1";
+  const win = progressiveMseLoader?.currentWindow;
+  return video.dataset.progressive === "1" && progressiveMseLoader === receipt.loader
+    && progressiveSeekController === receipt.controller
+    && win?.id === receipt.windowId && win?.initHash === receipt.initHash;
+}
+function heldDecoderMatchesRemux(mse, source, context, loadId) {
+  const hold = heldPreflightDecoder, receipt = hold?.receipt;
+  return Boolean(receipt && receipt.remux === mse && receipt.source === source
+    && receipt.context === context && receipt.loadId === loadId
+    && remuxMseSession === mse && state.currentSource === source
+    && playbackLoadRequestId === loadId && video.src === receipt.src
+    && video.__lvlLoadGeneration === receipt.generation
+    && state.transcodeContext === hold.context
+    && (hold.rollback ? !state.pendingSeek : state.pendingSeek === hold.attempt?.pending));
+}
+function heldDecoderOwnsRemux(mse, source, context, loadId) {
+  return heldDecoderMatchesRemux(mse, source, context, loadId)
+    && decoderReceiptOwnsAttachment(heldPreflightDecoder.receipt);
+}
+export function playerDecoderRollbackReceiptCurrent(receipt) {
+  if (!decoderReceiptOwnsAttachment(receipt)
+    || (state.transcodeContext !== receipt.context
+      && !(heldPreflightDecoder?.receipt === receipt
+        && heldPreflightDecoder.context === state.transcodeContext))
+    || video.error || video.ended || video.seeking || video.readyState < 2
+    || !Number.isFinite(video.currentTime) || Math.abs(video.currentTime - receipt.localClock) > 0.25
+    || !isPlayerTimeBuffered(video.currentTime)) return false;
+  if (receipt.remux)
+    return !receipt.remux.needsResumeRefresh && receipt.remux.contains(video.currentTime);
+  return !progressiveContinueController && !progressiveBoundaryAttempt;
+}
+export function capturePlayerDecoderRollbackReceipt() {
+  if (state.pendingSeek || sourceFrameGate || playerTimelineAwaitingFrame
+    || remuxMseWarmSeek || transcodeStartAttempt || recoveryBusy || recoveryDisplayPhase
+    || !video.src?.startsWith("blob:")) return null;
+  const common = { source: state.currentSource, context: state.transcodeContext,
+    loadId: playbackLoadRequestId, generation: video.__lvlLoadGeneration,
+    src: video.src, base: state.transcodeBaseOffsetSeconds, localClock: video.currentTime };
+  const win = progressiveMseLoader?.currentWindow;
+  const receipt = remuxMseSession ? { ...common, remux: remuxMseSession }
+    : win && progressiveSeekController ? { ...common, loader: progressiveMseLoader,
+      controller: progressiveSeekController, windowId: win.id, initHash: win.initHash } : null;
+  return playerDecoderRollbackReceiptCurrent(receipt) ? Object.freeze(receipt) : null;
+}
+function retirePreviousDecoderForTranscode() {
+  if (typeof cancelIndexedSeekAttempt === "function") cancelIndexedSeekAttempt();
+  delete video.dataset.indexed;
+  if (video.dataset.progressive === "1") {
+    progressiveContinueController?.abort();
+    progressiveBoundaryAttempt = null;
+    progressiveSeekController?.close();
+    progressiveMseLoader?.close?.();
+    progressiveSeekController = null;
+    progressiveMseLoader = null;
+    if (progressiveSeekOriginalMute !== null) {
+      video.muted = progressiveSeekOriginalMute;
+      progressiveSeekOriginalMute = null;
+    }
+    delete video.dataset.progressive;
+  }
+  closeRemuxMseSession();
+}
 function closeRemuxMseSession() {
   cancelRemuxMseWarmSeek();
+  heldPreflightDecoder = null;
   const previous = remuxMseSession;
   remuxMseSession = null;
   previous?.close();
 }
 
-export function fallbackActiveRemuxMseToNative({ wasPlaying = !video.paused } = {}) {
+// Each installed native-copy startup attempt (including a bounded transient
+// retry) owns its own ticket. An FFprobe response may arrive on either side
+// of complete(); only successful completion of that exact attempt can promote.
+function armLateAndroidCopyMseRefinement(attempt) {
+  const context = attempt.ownerContext;
+  const source = attempt.ownerSource;
+  const nativeSrc = attempt.installedSrc;
+  if (!(window.LvlAndroid || /\bLVL-Android\//.test(window.navigator?.userAgent || ""))
+    || transcodeStartAttempt !== attempt || state.currentMediaProbe
+    || source?.kind !== "torrent" || !context?.copyVideo || context.forceH264
+    || !remuxMseCacheAllowed || remuxMseSession
+    || video.dataset.mode !== "transcode" || video.dataset.indexed === "1"
+    || video.dataset.progressive === "1" || !attempt.pending.streamInstalled
+    || !/^https?:\/\//.test(nativeSrc) || video.src !== nativeSrc
+    || new URL(nativeSrc).searchParams.get("video") !== "copy") return null;
+  const frameGeneration = Number(video.__lvlLoadGeneration) || 0;
+  const audioIndex = context.audioIndex;
+  const selectedAudio = state.selectedAudioTrack;
+  const outputMode = normalizeAudioMode(audioOutputMode);
+  const deadline = Date.now() + 30_000;
+  let retired = false;
+  let completed = false;
+  let completeSerial = -1;
+  let pauseSerial = -1;
+  let pendingMedia = null;
+  const cancel = () => {
+    if (retired) return;
+    retired = true;
+    pendingMedia = null;
+    video.removeEventListener("pause", cancel);
+    video.removeEventListener("seeking", cancel);
+    if (activeLateAndroidCopyRefinement === ticket) activeLateAndroidCopyRefinement = null;
+  };
+  const promote = (media) => {
+    if (!completed || retired) return false;
+    const current = activeLateAndroidCopyRefinement === ticket
+      && Date.now() <= deadline
+      && transcodeStartAttempt === null && state.pendingSeek === null
+      // cancelTranscodeStart increments once for successful complete(); any
+      // later seek/retry/replacement increments it again and revokes this owner.
+      && transcodeStartSerial === completeSerial
+      && recoveryPauseSerial === pauseSerial
+      && playbackLoadRequestId === attempt.ownerLoadId
+      && state.currentSource === source && state.transcodeContext === context
+      && context.audioIndex === audioIndex && state.selectedAudioTrack === selectedAudio
+      && normalizeAudioMode(audioOutputMode) === outputMode
+      && context.copyVideo && !context.forceH264 && remuxMseCacheAllowed
+      && (Number(video.__lvlLoadGeneration) || 0) === frameGeneration
+      && state.currentMediaProbe === media
+      && !remuxMseSession && video.src === nativeSrc && video.currentSrc === nativeSrc
+      && video.dataset.mode === "transcode" && video.dataset.indexed !== "1"
+      && video.dataset.progressive !== "1" && !state.scrubbing && !video.seeking
+      && !video.paused && !video.error && video.readyState >= 2
+      && canUseRemuxMse({ video, media, context });
+    const position = current ? absolutePlaybackSeconds() : NaN;
+    cancel();
+    if (!current || !Number.isFinite(position) || position < 0) return false;
+    // Reuse verified copied-keyframe seek and existing one-way MSE -> native
+    // failure fallback. Retire before opening; it cannot re-promote a failure.
+    void restartTranscodeAt(position, { wasPlaying: true });
+    return true;
+  };
+  const ticket = {
+    finishing: false,
+    cancel,
+    refine(media) {
+      if (retired || Date.now() > deadline) { cancel(); return false; }
+      if (!completed) {
+        pendingMedia = media;
+        return true; // Wait for THIS attempt's successful complete(), not a timer.
+      }
+      return promote(media);
+    },
+    completed() {
+      if (retired || !ticket.finishing) return;
+      completed = true;
+      completeSerial = transcodeStartSerial;
+      pauseSerial = recoveryPauseSerial;
+      if (video.paused || video.error) { cancel(); return; }
+      // Only after the startup play promise and decoder are ready. No startup
+      // play/load/pause event can prematurely revoke the ticket.
+      video.addEventListener("pause", cancel);
+      video.addEventListener("seeking", cancel);
+      if (pendingMedia) promote(pendingMedia);
+    },
+  };
+  activeLateAndroidCopyRefinement?.cancel();
+  activeLateAndroidCopyRefinement = ticket;
+  return ticket;
+}
+
+export function fallbackActiveRemuxMseToNative({ wasPlaying = playerIsPlaying() } = {}) {
   const mse = remuxMseSession;
   // This is an error from the CURRENT MSE media element, not a cached seek
   // miss, an old source, or a user-directed pause. Never reopen unrelated media.
@@ -2180,14 +2717,17 @@ function reconnectExpiredTorrentPlayback(error, { source, target, isCurrent, was
     || !wasPlaying || onPreflightFailure
     || source?.kind !== "torrent" || !Number.isInteger(Number(source.fileIndex))
     || !libraryEntryById(source.libraryId)?.magnet) return false;
-  cancelTranscodeStart();
-  recoveryPlaybackRequested = true;
-  setPlayerLoading(18, "Reconnecting playback");
-  // playLibraryEpisode always starts a NEW load generation and obtains a
-  // current session from the saved magnet. Its own bounded error UI handles
-  // genuine lack of peers without looping through the expired ID again.
-  void playLibraryEpisode(source.libraryId, Number(source.fileIndex), { resumeAtSeconds: target });
-  return true;
+  // Validate the immutable saved row before retiring the old seek or
+  // changing recovery state. The existing owned floating route may be hidden.
+  const retry = currentTorrentRetry(source, target, sourceVideoQuality(source), {
+    allowHidden: true,
+    beforeRetry: () => {
+      cancelTranscodeStart();
+      recoveryPlaybackRequested = true;
+      setPlayerLoading(18, "Reconnecting playback");
+    },
+  });
+  return retry() !== false;
 }
 
 function seekInsideRemuxMse(target) {
@@ -2199,12 +2739,20 @@ function seekInsideRemuxMse(target) {
   // callback and retarget the same SourceBuffer. A real decoder replacement
   // or unrelated priming attempt must still take the normal restart path.
   const currentWarm = remuxMseWarmSeek;
-  const supersedingOwnWarm = currentWarm && currentWarm.session === session
-    && currentWarm.src === video.src && state.pendingSeek === currentWarm.pending
-    && currentWarm.pending?.priming;
-  if (!session || video.dataset.mode !== "transcode" || !session.contains(local)
-    || (state.pendingSeek?.priming && !supersedingOwnWarm) || !Number.isFinite(local)) return false;
+  const supersedingOwnWarm = warmSeekOwnsTarget(currentWarm)
+    && state.pendingSeek === currentWarm.pending && currentWarm.pending?.priming;
+  if (!session || video.dataset.mode !== "transcode" || video.currentSrc !== video.src
+    || (session.objectUrl && session.objectUrl !== video.src)
+    || video.error || typeof video.requestVideoFrameCallback !== "function"
+    || !Number.isFinite(local) || !session.contains(local)
+    || session.requiresFreshCopySeek?.(local)
+    || (state.pendingSeek?.priming && !supersedingOwnWarm)) return false;
+  // A duplicate commit cannot improve an already-owned destination. Keep the
+  // same frame callback, timeout and latest pause intent, rather than issuing
+  // another native seek into the same SourceBuffer.
+  if (supersedingOwnWarm && currentWarm.pending.target === target) return true;
   const wasPlaying = supersedingOwnWarm ? currentWarm.pending.wasPlaying : playerIsPlaying();
+  session.cancelCopiedH264RestoreForBufferedSeek?.();
   cancelRemuxMseWarmSeek();
   invalidateSubtitleFrameClock();
   const source = state.currentSource;
@@ -2214,6 +2762,8 @@ function seekInsideRemuxMse(target) {
   const pending = { target, wasPlaying, priming: true, streamInstalled: true };
   const overlay = $("#subtitle-overlay");
   const warm = { session, pending, src, source, context, loadId,
+    generation: video.__lvlLoadGeneration, base, audioIndex: context?.audioIndex,
+    selectedAudio: state.selectedAudioTrack,
     frameId: null, timer: 0,
     wantedMuted: playerWantsMuted(), overlay,
     previousOverlayAriaHidden: overlay?.getAttribute("aria-hidden") ?? null };
@@ -2223,22 +2773,31 @@ function seekInsideRemuxMse(target) {
   frame.classList.add("is-sync-preroll");
   overlay?.setAttribute("aria-hidden", "true");
   video.muted = true;
-  const current = () => remuxMseWarmSeek === warm && remuxMseSession === session
-    && state.pendingSeek === pending && state.currentSource === source
-    && state.transcodeContext === context && playbackLoadRequestId === loadId
-    && video.src === src;
+  const current = () => remuxMseWarmSeek === warm && state.pendingSeek === pending
+    && warmSeekOwnsTarget(warm);
   const finish = mediaTime => {
-    if (!current() || video.seeking || !Number.isFinite(mediaTime)
+    if (!current() || video.currentSrc !== src || video.readyState < 2 || video.error
+      || video.seeking || !Number.isFinite(mediaTime)
       || mediaTime + 0.12 < local) return false;
+    // Any MSE decoder can report a queued frame from the old higher position
+    // after a backward seek. A lower bound alone cannot prove recovery,
+    // including for original HEVC and encoded H.264 windows.
+    const clock = Number(video.currentTime);
+    if (!Number.isFinite(clock) || mediaTime > Math.max(local, clock) + 0.25) return false;
+    const resumeAfterSeek = pending.wasPlaying && video.paused;
     subtitlePresentedFrame = { src, base, seconds: base + mediaTime };
     cancelRemuxMseWarmSeek();
     state.currentMs = (base + mediaTime) * 1000;
     renderSubtitles();
-    if (!pending.wasPlaying) video.pause();
+    if (!pending.wasPlaying) pauseWithReason(video, "warm-frame-paused-intent");
     finishPlayerLoading();
     updateCompatControls();
     schedulePresentedSubtitleFrame();
     if (audioSync.key) scheduleAudioSync(400);
+    // Resume may have been requested while this paused seek was priming.
+    if (resumeAfterSeek && !state.pendingSeek && remuxMseSession === session
+      && state.currentSource === source && state.transcodeContext === context
+      && playbackLoadRequestId === loadId && video.src === src) resumePlayback();
     return true;
   };
   const nextFrame = () => {
@@ -2256,21 +2815,27 @@ function seekInsideRemuxMse(target) {
   updateCompatControls();
   nextFrame();
   try { video.currentTime = local; }
-  catch { cancelRemuxMseWarmSeek(); return false; }
+  catch { scheduleTranscodeSeek(target, { forceNative: true }); return true; }
   warm.timer = window.setTimeout(() => {
     if (!current()) return;
-    cancelRemuxMseWarmSeek();
     scheduleTranscodeSeek(target, { forceNative: true });
   }, 10_000);
   if (pending.wasPlaying) void video.play().catch(() => {
     if (!current()) return;
-    cancelRemuxMseWarmSeek();
     scheduleTranscodeSeek(target, { forceNative: true });
   });
   return true;
 }
 
-export function cancelTranscodeStart({ preservePending = false } = {}) {
+export function cancelTranscodeStart({ preservePending = false, preserveDecoderHold = false,
+  concealSupersededFrame = false } = {}) {
+  if (!preserveDecoderHold) heldPreflightDecoder = null;
+  if (typeof clearFailedCopySeekAdvisory === "function") clearFailedCopySeekAdvisory();
+  // A successful native-copy complete() deliberately advances this serial once
+  // before the late-probe ticket is consulted. Every OTHER cancellation,
+  // including a later seek/retry/source change, retires that ticket.
+  if (!transcodeStartAttempt?.lateCopyRefinement?.finishing)
+    activeLateAndroidCopyRefinement?.cancel();
   transcodeStartSerial += 1;
   const attempt = transcodeStartAttempt;
   transcodeStartAttempt = null;
@@ -2285,8 +2850,33 @@ export function cancelTranscodeStart({ preservePending = false } = {}) {
   const ownsSharedMedia = state.currentSource === attempt.ownerSource
     && state.transcodeContext === attempt.ownerContext
     && playbackLoadRequestId === attempt.ownerLoadId
-    && (!attempt.installedSrc || video.src === attempt.installedSrc);
+    && (!attempt.installedSrc || (video.src === attempt.installedSrc
+      && (attempt.installedGeneration === undefined || video.__lvlLoadGeneration === attempt.installedGeneration)));
   if (ownsSharedMedia) {
+    // A retarget can retire an installed native decoder before loadeddata,
+    // or while its hidden GOP is advancing. Keep that unaccepted attachment
+    // concealed until the replacement installs its own source gate. Ordinary
+    // successful completion must still remove the preroll concealment.
+    if ((preservePending || concealSupersededFrame) && state.pendingSeek === attempt.pending
+      && attempt.pending.streamInstalled && attempt.installedSrc
+      && !attempt.installedSrc.startsWith("blob:") && typeof sourceFrameGate !== "undefined") {
+      sourceFrameGate = { src: video.src, source: state.currentSource, context: state.transcodeContext,
+        loadId: playbackLoadRequestId, generation: video.__lvlLoadGeneration, retired: true };
+      video.style.visibility = "hidden";
+      frame.classList.add("source-transition");
+      // An unaccepted native HEVC copy has no rollback authority. Hiding it
+      // does not cancel its HTML media request or release the old producer.
+      // Detach only this exact abandoned native window before the next probe;
+      // keep concealment and the user's preserved seek intent.
+      if (attempt.nativeHevcCopy === true && video.dataset.mode === "transcode"
+        && !video.dataset.objectUrl) {
+        video.__lvlLoadGeneration = (Number(video.__lvlLoadGeneration) || 0) + 1;
+        video.removeAttribute("src");
+        sourceFrameGate.src = video.src;
+        sourceFrameGate.generation = video.__lvlLoadGeneration;
+        video.load();
+      }
+    }
     frame.classList.remove("is-sync-preroll");
     if (attempt.overlay) {
       if (attempt.previousOverlayAriaHidden === null) attempt.overlay.removeAttribute("aria-hidden");
@@ -2294,7 +2884,169 @@ export function cancelTranscodeStart({ preservePending = false } = {}) {
     }
     if (attempt.mutedForPreroll) video.muted = attempt.wantedMuted;
   }
-  if (!preservePending && state.pendingSeek === attempt.pending) state.pendingSeek = null;
+  if (state.pendingSeek === attempt.pending) {
+    if (!preservePending) state.pendingSeek = null;
+    else if (ownsSharedMedia) attempt.pending.restartAfterCancellation = {
+      source: state.currentSource, context: state.transcodeContext,
+      loadId: playbackLoadRequestId, src: video.src, generation: video.__lvlLoadGeneration,
+    };
+  }
+  if (attempt.startupAvailability) updateStartupProbeAvailability(attempt);
+}
+
+// Only complete() of an installed native copy window establishes this owner.
+// A readyState alone, a requested clock and a codec capability are not proof
+// that the old decoder was accepted.
+let acceptedNativeCopyOwner = null;
+let failedCopySeekAdvisory = null;
+
+function forgetAcceptedNativeCopy() {
+  acceptedNativeCopyOwner = null;
+}
+
+function rememberAcceptedNativeCopy(attempt, query) {
+  if (query.get("video") !== "copy" || !attempt.installedSrc
+    || state.pendingSeek !== attempt.pending || !attempt.pending.streamInstalled
+    || video.src !== attempt.installedSrc || video.currentSrc !== attempt.installedSrc || video.readyState < 2
+    || video.error || video.dataset.objectUrl) return;
+  acceptedNativeCopyOwner = {
+    source: attempt.ownerSource, context: attempt.ownerContext,
+    loadId: attempt.ownerLoadId, generation: video.__lvlLoadGeneration,
+    src: attempt.installedSrc, base: state.transcodeBaseOffsetSeconds,
+    audioIndex: query.get("audio"), audioMode: query.get("audioMode"),
+  };
+}
+
+function ownsAcceptedNativeCopy(owner) {
+  return Boolean(owner && acceptedNativeCopyOwner === owner
+    && state.currentSource === owner.source && state.transcodeContext === owner.context
+    && playbackLoadRequestId === owner.loadId && video.__lvlLoadGeneration === owner.generation
+    && video.src === owner.src && video.currentSrc === owner.src
+    && state.transcodeBaseOffsetSeconds === owner.base
+    && String(Number.isInteger(owner.context.audioIndex) ? owner.context.audioIndex : state.selectedAudioTrack || 0) === owner.audioIndex
+    && String(state.selectedAudioTrack || 0) === owner.audioIndex
+    && normalizeAudioMode(audioOutputMode) === owner.audioMode
+    && video.dataset.mode === "transcode" && video.dataset.indexed !== "1"
+    && video.dataset.progressive !== "1" && !video.dataset.objectUrl && !remuxMseSession);
+}
+
+function captureRetainedNativeCopy() {
+  const owner = acceptedNativeCopyOwner;
+  // Do not bypass a real source/resume frame gate or recover a disconnected,
+  // ended or still-priming decoder. Require a usable native buffered range.
+  if (!ownsAcceptedNativeCopy(owner) || sourceFrameGate || playerTimelineAwaitingFrame
+    || recoveryBusy || recoveryDisplayPhase || video.ended || video.seeking
+    || !nativeTranscodeHasBufferedContinuation()) return null;
+  return { owner, localClock: video.currentTime, frameGeneration: subtitleFrameGeneration };
+}
+
+function clearFailedCopySeekAdvisory() {
+  if (!failedCopySeekAdvisory) return;
+  failedCopySeekAdvisory = null;
+  const overlay = $("#video-loading");
+  if (overlay?.classList.contains("is-seek-advisory")) {
+    overlay.classList.remove("is-seek-advisory", "is-error");
+    overlay.hidden = true;
+    state.loadingDetail = "";
+    const actions = $("#video-loading-actions");
+    if (actions) actions.hidden = true;
+  }
+  const dismiss = $("#player-dismiss-seek-failure");
+  if (dismiss) dismiss.hidden = true;
+}
+
+function ownsFailedCopySeekAdvisory(ticket) {
+  return failedCopySeekAdvisory === ticket && transcodeStartSerial === ticket.serial
+    && !video.error && !state.pendingSeek && (ticket.decoderReceipt
+      ? state.transcodeContext === ticket.decoderReceipt.context
+        && decoderReceiptOwnsAttachment(ticket.decoderReceipt)
+      : ownsAcceptedNativeCopy(ticket.owner));
+}
+
+// Retire only the advisory's actual failed decoder. An error from newer media
+// still belongs to the ordinary error path; a queued event with no MediaError
+// says nothing about the retained decoder.
+function retireFailedCopySeekForMediaError() {
+  const ticket = failedCopySeekAdvisory;
+  if (!ticket || !video.error) return false;
+  const ownsMedia = ticket.decoderReceipt
+    ? state.transcodeContext === ticket.decoderReceipt.context
+      && decoderReceiptOwnsAttachment(ticket.decoderReceipt)
+    : ownsAcceptedNativeCopy(ticket.owner);
+  clearFailedCopySeekAdvisory();
+  if (!ownsMedia) return false;
+  forgetAcceptedNativeCopy();
+  if (!video.paused || state.pendingSeek || recoveryPlaybackRequested) return false;
+  setPlayerLoading(100, "Video synchronization unavailable",
+    "The previous video is no longer playable. Retry or choose another source.", { error: true });
+  return true;
+}
+
+function retainNativeCopyAfterFailedSeek(attempt, retained) {
+  if (!retained || transcodeStartAttempt !== attempt || state.pendingSeek !== attempt.pending
+    || attempt.pending.streamInstalled || attempt.installedSrc
+    || !ownsAcceptedNativeCopy(retained.owner) || sourceFrameGate || playerTimelineAwaitingFrame
+    || recoveryBusy || recoveryDisplayPhase || video.ended || video.seeking
+    || subtitleFrameGeneration !== retained.frameGeneration
+    || Math.abs(video.currentTime - retained.localClock) > 0.25
+    || !nativeTranscodeHasBufferedContinuation()) return false;
+
+  return finishRetainedCopySeek(attempt, { owner: retained.owner });
+}
+function finishRetainedCopySeek(attempt, { owner = null, decoderReceipt = null } = {}) {
+  const { target, wasPlaying } = attempt.pending;
+  // Retire only this rejected preflight. The prior URL, base, audio, decode
+  // queues and subtitle frame evidence have never been replaced.
+  cancelTranscodeStart();
+  clearTranscodeSeekFrame();
+  clearBufferingTimer();
+  rememberPlayerDisplaySeconds(absolutePlaybackSeconds());
+  refreshSubtitleClockForInteraction();
+  recoveryWaitingSince = null;
+  recoveryLastPosition = -1;
+  recoveryLastMotionAt = Date.now();
+  recoveryMotionAnchorRequired = true; // no seek/progress credit
+  recoveryPlaybackRequested = Boolean(wasPlaying);
+  const pauseSerial = ++recoveryPauseSerial;
+
+  const detail = `Could not reach ${formatTime(target * 1000)}. The previous video position was retained. Retry this seek or choose another source.`;
+  setPlayerLoading(100, "Seek unavailable", detail, { error: true });
+  // This is an actionable seek advisory on ready media, not a stalled load.
+  state.loadingProgress = 100;
+  const overlay = $("#video-loading");
+  overlay?.classList.add("is-seek-advisory");
+  overlay?.style.setProperty("--progress", "100");
+  const dismiss = $("#player-dismiss-seek-failure");
+  if (dismiss) dismiss.hidden = false;
+  const ticket = { owner, decoderReceipt, serial: transcodeStartSerial, target };
+  failedCopySeekAdvisory = ticket;
+  playbackMetrics?.record("copy-seek-rejected-retained-window", {
+    targetSeconds: target, retainedSeconds: absolutePlaybackSeconds(), wantsPlay: Boolean(wasPlaying),
+  });
+  renderSubtitles();
+  schedulePresentedSubtitleFrame();
+  loadMoreEmbeddedSubtitles({ seeked: true });
+  if (audioSync.key) scheduleAudioSync(400);
+
+  if (wasPlaying) {
+    // No new media request or currentTime assignment. A late resume rejection
+    // must not alter a newer seek, source or Pause.
+    const onRejected = () => {
+      if (!ownsFailedCopySeekAdvisory(ticket) || recoveryPauseSerial !== pauseSerial || !video.paused) return;
+      recoveryPlaybackRequested = false;
+      noteTranscodePause();
+      state.loadingDetail = detail + " Press Play to resume the previous position.";
+      renderRecoveryOverlay();
+      updateCompatControls();
+    };
+    try { void Promise.resolve(video.play()).catch(onRejected); }
+    catch { onRejected(); }
+  } else {
+    pauseWithReason(video, "retained-copy-paused-intent");
+    noteTranscodePause();
+  }
+  updateCompatControls();
+  return true;
 }
 
 export function setPlayerMutePreference(muted) {
@@ -2369,30 +3121,77 @@ export function playerWantsMuted() {
     : remuxMseWarmSeek ? remuxMseWarmSeek.wantedMuted : video.muted;
 }
 
+// A verified late refusal owns the entire current route, not just its loader.
+export function blockCurrentVideoRoute(source, detail) {
+  if (!source || state.currentSource !== source) return false;
+  source.videoQualityAdmitted = false;
+  cancelTranscodeStart({ concealSupersededFrame: true });
+  clearWaitingTorrentSeek();
+  retirePreviousDecoderForTranscode();
+  state.pendingSeek = null;
+  pauseWithReason(video, "video-route-refused");
+  setPlayerLoading(100, "Video format unavailable", detail, { error: true });
+  return true;
+}
+
 export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, initialize = null, seekRetry = 0,
-  onPreflightFailure = null, forceNative = false, verifySession = false, fallbackH264 = false } = {}) {
+  onPreflightFailure = null, forceNative = false, verifySession = false, fallbackH264 = false,
+  lateCopyRefinement = null, explicitSeek = false, rollbackDecoder = null } = {}) {
   const context = state.transcodeContext;
   if (!context?.baseUrl) return false;
-  if (typeof cancelIndexedSeekAttempt === "function") cancelIndexedSeekAttempt();
-  delete video.dataset.indexed;
-  if (video.dataset.progressive === "1") {
-    progressiveContinueController?.abort();
-    progressiveBoundaryAttempt = null;
-    progressiveSeekController?.cancel();
-    progressiveMseLoader?.close?.();
-    progressiveSeekController = null;
-    progressiveMseLoader = null;
-    if (progressiveSeekOriginalMute !== null) {
-      video.muted = progressiveSeekOriginalMute;
-      progressiveSeekOriginalMute = null;
+  const qualityIntent = sourceVideoQuality(state.currentSource);
+  if (!sourceQualityAdmitted(state.currentSource)
+    || (qualityIntent !== "auto" && !explicitQualityContextMatches(state.currentSource, context))) return false;
+  const currentVideoRoute = () => transcodeVideoRoute({ qualityIntent, media: state.currentMediaProbe,
+    context, canConvert: serverCanConvertVideo(), canPlayType: mime => video.canPlayType(mime), fallbackH264 });
+  const selectedRoute = qualityIntent === "original" ? null : currentVideoRoute();
+  // Before touching the old decoder, reject an incompatible explicit-copy
+  // reopen. This also fences stale callers that pass fallbackH264 directly.
+  const originalQualityQuery = qualityIntent === "original" ? transcodeQuery(0,
+    Number.isInteger(context.audioIndex) ? context.audioIndex : state.selectedAudioTrack || 0) : null;
+  if (selectedRoute?.allowed === false || (originalQualityQuery && (fallbackH264 || !originalCopyQueryAllowed(originalQualityQuery, state.currentMediaProbe)))) {
+    let survivingDecoder = null;
+    if (onPreflightFailure && !initialize) {
+      // The menu has already proposed a new audio context. An early refusal
+      // must participate in the same rollback contract as a failed probe.
+      // Retire a superseded, not-yet-installed attempt, not its old decoder.
+      const predecessor = transcodeStartAttempt;
+      if (predecessor && predecessor.ownerSource === state.currentSource
+        && predecessor.ownerLoadId === playbackLoadRequestId
+        && state.pendingSeek === predecessor.pending
+        && !predecessor.pending.streamInstalled && !predecessor.installedSrc) {
+        cancelTranscodeStart();
+      }
+      if (!state.pendingSeek && decoderReceiptOwnsAttachment(rollbackDecoder)) {
+        heldPreflightDecoder = { receipt: rollbackDecoder, context, attempt: null, rollback: true };
+        if (playerDecoderRollbackReceiptCurrent(rollbackDecoder)) {
+          survivingDecoder = rollbackDecoder;
+          clearTranscodeSeekFrame();
+        } else heldPreflightDecoder = null;
+      }
     }
-    delete video.dataset.progressive;
+    onPreflightFailure?.({ wasPlaying, retainedDecoder: survivingDecoder });
+    setPlayerLoading(100, originalQualityQuery ? "Original video unavailable" : "Video route unavailable", selectedRoute?.allowed === false
+      ? "This playback change has no verified compatible video route on this device. Retry or select another source."
+      : "This playback change requires a supported original-video route. Change quality in Settings and start a new selection to allow conversion.", { error: true });
+    return false;
   }
+  const retained = explicitSeek && !initialize && !onPreflightFailure && !fallbackH264
+    ? captureRetainedNativeCopy() : null;
+  // Capture the old settled decoder before cancellation clears its receipt.
+  // Audio switches pass the receipt from before the menu changed context;
+  // a repeated same-context seek can inherit the held attachment.
+  const previousDecoder = rollbackDecoder || capturePlayerDecoderRollbackReceipt()
+    || heldPreflightDecoder?.receipt;
   if (!initialize && typeof preserveCurrentFrameForTranscodeSeek === "function")
     preserveCurrentFrameForTranscodeSeek();
   if (typeof clearWaitingTorrentSeek === "function") clearWaitingTorrentSeek();
-  closeRemuxMseSession();
-  cancelTranscodeStart();
+  // Direct retry/reopen can supersede an installed, unaccepted native HEVC
+  // window without going through the seek queue. Use the same exact-owner
+  // retirement before capturing the new preflight's URL and generation.
+  if (transcodeStartAttempt?.nativeHevcCopy === true)
+    cancelTranscodeStart({ concealSupersededFrame: true });
+  else cancelTranscodeStart();
   transcodePauseSnapshot = null;
   const serial = transcodeStartSerial;
   const source = state.currentSource;
@@ -2400,29 +3199,38 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
   const durationSeconds = state.mediaDurationMs > 0 ? state.mediaDurationMs / 1000 : 0;
   const target = Math.max(0, durationSeconds ? Math.min(Number(seconds) || 0, Math.max(0, durationSeconds - 0.25)) : Number(seconds) || 0);
   const audioIndex = Number.isInteger(context.audioIndex) ? context.audioIndex : state.selectedAudioTrack || 0;
-  const query = transcodeQuery(target, audioIndex);
+  const query = originalQualityQuery || transcodeQuery(target, audioIndex);
+  if (originalQualityQuery) {
+    query.set("start", target.toFixed(3));
+    query.set("audio", String(audioIndex));
+  }
   // A decoder-rejection retry asks for H264 without mutating the shared
   // context. Only the accepted, current URL commits the new codec policy.
-  if (fallbackH264 && context.copyVideo) {
+  if (selectedRoute) {
+    query.delete("video");
     query.delete("hevc");
     query.delete("av1");
-    query.set("video", "h264");
+    if (selectedRoute.videoMode) query.set("video", selectedRoute.videoMode);
+    if (selectedRoute.hevc) query.set("hevc", "1");
+    if (selectedRoute.av1) query.set("av1", "1");
   }
-  // A known HEVC Main10 SDR -> H264 stream can use a bounded MSE SourceBuffer
-  // to make frames already transcoded in THIS session genuinely seekable.
-  // Existing copy/HDR/other codec paths remain unchanged. Failed MSE startup
-  // always falls back one-way to the original native FFmpeg pipeline.
-  if (!context.copyVideo && String(state.currentMediaProbe?.video?.codec || '').toLowerCase() === 'hevc'
-    && !state.currentMediaProbe?.compatibility?.video?.hdr
-    && !state.currentMediaProbe?.compatibility?.video?.hdrKind
-    && !state.currentMediaProbe?.video?.dolbyVision && !state.currentMediaProbe?.video?.hdrKind
-    && !['smpte2084','arib-std-b67'].includes(String(state.currentMediaProbe?.video?.colorTransfer || '').toLowerCase()))
-    query.set('video', 'h264');
   const copySeek = target > 0 && query.get("video") === "copy";
+  // Snapshot proven original-HEVC ownership before this cold seek can retire
+  // the old attachment. Merely advertising HEVC capability is not sufficient.
+  const preserveHevcMseWait = Boolean(explicitSeek && !initialize && !forceNative
+    && !fallbackH264 && !onPreflightFailure && copySeek && query.get("hevc") === "1"
+    && source?.kind === "torrent" && !video.error
+    && remuxMseSession?.originalHevcPrerollJumpVerified === true
+    && video.src === remuxMseSession.objectUrl && video.currentSrc === video.src
+    && !(rejectedOriginalHevcMseOwner?.source === source
+      && rejectedOriginalHevcMseOwner?.loadId === loadId));
+  const preflightSrc = video.src, preflightGeneration = video.__lvlLoadGeneration;
+  const preflightAudioIndex = context.audioIndex, preflightSelectedAudio = state.selectedAudioTrack;
   const controller = new AbortController();
   const pending = { target, wasPlaying: Boolean(wasPlaying), timer: 0, priming: true,
     streamInstalled: false };
   const attempt = { serial, controller, pending, frameId: null, watchdog: 0,
+    traceStartedAt: playbackMetrics ? Date.now() : null,
     ownerSource: source, ownerContext: context, ownerLoadId: loadId,
     installedSrc: null,
     seekRetry, retryTimer: 0, retryScheduled: false,
@@ -2431,14 +3239,31 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
     overlay: null, previousOverlayAriaHidden: null };
   transcodeStartAttempt = attempt;
   state.pendingSeek = pending;
-  if (!video.paused) video.pause();
+  let retainedDecoder = null;
+  if (copySeek && !initialize && !fallbackH264 && decoderReceiptOwnsAttachment(previousDecoder)) {
+    heldPreflightDecoder = { receipt: previousDecoder, context, attempt, rollback: false };
+    if (playerDecoderRollbackReceiptCurrent(previousDecoder)) retainedDecoder = previousDecoder;
+    else heldPreflightDecoder = null;
+  }
+  // An unproven/priming decoder is never offered as rollback. A verified old
+  // attachment stays installed until the current copy-origin probe succeeds.
+  if (!retainedDecoder) retirePreviousDecoderForTranscode();
+  attempt.wantedMuted = video.muted;
+  if (!video.paused) pauseWithReason(video, "transcode-open");
   state.currentMs = target * 1000;
   setPlayerLoading(18, "Seeking", formatTime(state.currentMs));
   renderSubtitles();
   updateCompatControls();
   const current = () => transcodeStartAttempt === attempt && transcodeStartSerial === serial
     && !controller.signal.aborted && playbackLoadRequestId === loadId
-    && state.transcodeContext === context && state.currentSource === source;
+    && state.transcodeContext === context && state.currentSource === source && sourceQualityAdmitted(source);
+  const preflightCurrent = () => current() && (!(copySeek || explicitSeek) || (
+    state.pendingSeek === pending && !pending.streamInstalled
+    && video.src === preflightSrc && video.__lvlLoadGeneration === preflightGeneration
+    && context.audioIndex === preflightAudioIndex && state.selectedAudioTrack === preflightSelectedAudio
+    && normalizeAudioMode(audioOutputMode) === query.get("audioMode")
+    && (!retained || (ownsAcceptedNativeCopy(retained.owner)
+      && subtitleFrameGeneration === retained.frameGeneration))));
   // A seek may briefly overlap the old FFmpeg window or an in-flight seek
   // probe. Retrying a *current* window here is safer than surfacing a terminal
   // error that vanishes after one manual Retry. Keep the branded loader and
@@ -2454,13 +3279,23 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
     if (onlyWhenBusy && reason?.httpStatus !== 429
       && !/\b(?:429|busy|too many)\b/i.test(String(reason?.message || ""))) return false;
     attempt.retryScheduled = true;
+    playbackMetrics?.record("conversion-retry-scheduled", {
+      targetSeconds: target, retryIndex: attempt.seekRetry + 1,
+      reasonHttpStatus: Number(reason?.httpStatus) || null,
+    });
     setPlayerLoading(20, "Preparing video", formatTime(target * 1000));
     const delay = attempt.seekRetry ? 1400 : 700;
     attempt.retryTimer = window.setTimeout(() => {
-      if (!current()) return;
+      if (!current() || (!pending.streamInstalled && !preflightCurrent())) return;
       void openTranscodeAt(target, {
         wasPlaying: pending.wasPlaying, initialize, seekRetry: attempt.seekRetry + 1,
-        forceNative, fallbackH264,
+        forceNative, fallbackH264, explicitSeek: explicitSeek && !pending.streamInstalled,
+        rollbackDecoder: !pending.streamInstalled ? retainedDecoder : null,
+        // A transient startup retry retains the SAME source/load-owned holder,
+        // but the replacement URL must arm a fresh attempt-owned ticket.
+        // Explicit native/MSE failure fallbacks never inherit refinement.
+        lateCopyRefinement: initialize && !forceNative && !fallbackH264
+          ? lateCopyRefinement : null,
       });
     }, delay);
     return true;
@@ -2471,8 +3306,8 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
       await fetchJson(`/api/torrents/${encodeURIComponent(context.sessionId)}`,
         { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]) });
     } catch (error) {
-      if (!current()) return false;
-      if (reconnectExpiredTorrentPlayback(error, { source, target, isCurrent: current,
+      if (!preflightCurrent()) return false;
+      if (reconnectExpiredTorrentPlayback(error, { source, target, isCurrent: preflightCurrent,
         wasPlaying: pending.wasPlaying, onPreflightFailure })) return true;
       // A temporary connectivity failure must not become a speculative
       // source switch; allow the existing stream fallback to make progress.
@@ -2486,35 +3321,79 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
   let effectiveStart = target;
   if (copySeek) {
     try {
-      const url = `/api/torrents/${encodeURIComponent(context.sessionId)}/files/${context.fileIndex}/transcode-start?start=${target.toFixed(3)}&video=copy`;
+      const url = `/api/torrents/${encodeURIComponent(context.sessionId)}/files/${context.fileIndex}/transcode-start?start=${target.toFixed(3)}&video=copy&original=1`;
       const result = await fetchJson(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]) });
-      if (!current()) return false;
+      if (!preflightCurrent()) return false;
       effectiveStart = Number(result?.effectiveStartSeconds);
       if (result?.verified !== true || !Number.isFinite(effectiveStart)
         || effectiveStart < 0 || effectiveStart > target + 0.001
         || Math.abs(Number(result.requestedStartSeconds) - target) > 0.003)
         throw new Error("Could not verify the copied video start timestamp");
     } catch (error) {
-      if (!current()) return false;
-      if (reconnectExpiredTorrentPlayback(error, { source, target, isCurrent: current,
+      if (!preflightCurrent()) return false;
+      if (reconnectExpiredTorrentPlayback(error, { source, target, isCurrent: preflightCurrent,
         wasPlaying: pending.wasPlaying, onPreflightFailure })) return true;
       if (retryTransient(error, { onlyWhenBusy: true })) return true;
+      // A timeout with a proven surviving decoder need not enter the
+      // unbounded missing-piece nudge. Keep the old clock and ask explicitly.
+      if (retained && retainNativeCopyAfterFailedSeek(attempt, retained)) return false;
+      const survivingDecoder = playerDecoderRollbackReceiptCurrent(retainedDecoder) ? retainedDecoder : null;
+      if (survivingDecoder && !onPreflightFailure && survivingDecoder.context === context) {
+        finishRetainedCopySeek(attempt, { decoderReceipt: survivingDecoder });
+        return false;
+      }
+      if (retainedDecoder && (!survivingDecoder
+          || (!onPreflightFailure && survivingDecoder.context !== context))
+        && (retainedDecoder.remux ? remuxMseSession === retainedDecoder.remux
+          : progressiveMseLoader === retainedDecoder.loader
+            && progressiveSeekController === retainedDecoder.controller)) {
+        // The old decoder lost its proof during the probe. Do not leave an
+        // unverified blob attached as though it were the requested audio.
+        retirePreviousDecoderForTranscode();
+      }
       const slowSeek = !serverCanConvertVideo()
         && (Number(error?.httpStatus) === 504 || error?.name === "TimeoutError");
       if (!onPreflightFailure && typeof waitForMissingTorrentSeek === "function"
         && ([502, 503, 504].includes(Number(error?.httpStatus)) || slowSeek)
-        && waitForMissingTorrentSeek(target, pending.wasPlaying, { slowSeek })) return true;
+        && waitForMissingTorrentSeek(target, pending.wasPlaying, {
+          slowSeek, preserveHevcMse: preserveHevcMseWait,
+        })) return true;
       // Audio switching may still be able to play the prior URL. Report the
       // latest user intent BEFORE cancelling the seek's pending state.
-      onPreflightFailure?.({ wasPlaying: pending.wasPlaying });
-      cancelTranscodeStart();
-      video.pause();
+      if (survivingDecoder && onPreflightFailure) {
+        heldPreflightDecoder.rollback = true;
+        clearTranscodeSeekFrame();
+      }
+      onPreflightFailure?.({ wasPlaying: pending.wasPlaying, retainedDecoder: survivingDecoder });
+      cancelTranscodeStart({ preserveDecoderHold: Boolean(survivingDecoder && onPreflightFailure) });
+      pauseWithReason(video, "copy-preflight-failed");
       setPlayerLoading(100, "Video synchronization unavailable",
         error?.message || "Could not verify this video seek", { error: true });
       return false;
     }
   }
-  if (!current()) return false;
+  if (!preflightCurrent()) return false;
+  // A delayed keyframe probe must not commit a route whose encoder, metadata
+  // or exact output mode changed while it was outstanding.
+  if (selectedRoute) {
+    const latest = currentVideoRoute();
+    if (!latest.allowed || latest.videoMode !== selectedRoute.videoMode
+      || Boolean(latest.hevc) !== Boolean(selectedRoute.hevc)
+      || Boolean(latest.av1) !== Boolean(selectedRoute.av1)) {
+      const surviving = playerDecoderRollbackReceiptCurrent(retainedDecoder) ? retainedDecoder : null;
+      if (surviving && onPreflightFailure) {
+        heldPreflightDecoder.rollback = true;
+        clearTranscodeSeekFrame();
+      }
+      onPreflightFailure?.({ wasPlaying: pending.wasPlaying, retainedDecoder: surviving });
+      cancelTranscodeStart({ preserveDecoderHold: Boolean(surviving && onPreflightFailure) });
+      pauseWithReason(video, "video-route-changed");
+      setPlayerLoading(100, "Video route changed", "The verified video route changed while preparing this window. Retry this source.", { error: true });
+      return false;
+    }
+  }
+  if (retainedDecoder) retirePreviousDecoderForTranscode();
+  if (typeof forgetAcceptedNativeCopy === "function") forgetAcceptedNativeCopy();
   invalidateSubtitleFrameClock();
   state.transcodeBaseOffsetSeconds = effectiveStart;
   let src = `${context.baseUrl}?${query}`;
@@ -2522,27 +3401,83 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
   const mseAvailable = !forceNative && typeof remuxMseCacheAllowed !== "undefined" && remuxMseCacheAllowed;
   const copiedMse = mseAvailable && query.get("video") === "copy"
     && canUseRemuxMse({ video, media: state.currentMediaProbe, context });
-  const encodedMse = mseAvailable && canUseEncodedH264Mse({ video, media: state.currentMediaProbe, context, query });
-  if (copiedMse || encodedMse) {
+  // Android copied AVC: avoid spending the whole preceding GOP in hidden
+  // playback when the exact requested frame is already buffered. Origin,
+  // selected audio, contiguous range and fresh frame proof remain mandatory.
+  // Other platforms retain the explicit experimental opt-in.
+  const experimentalCopyJump = copiedMse && copySeek
+    && (Boolean(window.LvlAndroid || /\bLVL-Android\//.test(window.navigator?.userAgent || ""))
+      || window.__LVL_EXPERIMENTAL_COPIED_AVC_PREROLL_JUMP === true);
+  const encodedMse = qualityIntent !== "original" && mseAvailable && canUseEncodedH264Mse({ video, media: state.currentMediaProbe, context, query });
+  // Developer-only, volatile opt-in for an ORIGINAL copied-HEVC experiment.
+  // It does not inherit H.264's verified disk GOP window/run-ahead and cannot
+  // change desktop defaults. Exact hvc1/hev1 + hvcC + MediaSource admission
+  // still happens on the response bytes before any SourceBuffer is opened.
+  const originalHevcMse = mseAvailable && query.get("video") === "copy"
+    && query.get("hevc") === "1"
+    && !(rejectedOriginalHevcMseOwner?.source === source
+      && rejectedOriginalHevcMseOwner?.loadId === loadId)
+    && canUseExperimentalOriginalHevcMse({
+      video, media: state.currentMediaProbe, context,
+      android: Boolean(window.LvlAndroid ||
+        /\bLVL-Android\//.test(window.navigator?.userAgent || "")),
+      optIn: window.__LVL_EXPERIMENTAL_ORIGINAL_HEVC_MSE !== false,
+    });
+  // HEVC may skip hidden preroll only after its own response/init/frame proof
+  // has been established by this one original-copy MSE producer.
+  const experimentalHevcCopyJump = originalHevcMse && copySeek;
+  if (copiedMse || encodedMse || originalHevcMse) {
     mse = createRemuxMseSession({
-      // Opt-in hint for a bounded same-producer FFmpeg run-ahead buffer.
-      // It never changes the exact conversion plan or the warm cache identity.
-      // The backend independently verifies every piece is already downloaded.
+      // H.264 has same-producer verified run-ahead/cache admission. Original
+      // HEVC intentionally has NO warm disk window or run-ahead privilege:
+      // one normal HTTP-backed copy producer, exact hvcC and a cold fallback.
       video, url: `${src}&mse=1`,
       windowUrl: copiedMse
         ? `/api/torrents/${encodeURIComponent(context.sessionId)}/files/${context.fileIndex}/remux-cache/window`
         : null,
       allowEncodedH264: encodedMse,
+      allowOriginalHevc: originalHevcMse,
+      diagnosticLoadId: copiedMse ? loadId : null,
+      expectedHevcDepth: originalHevcMse
+        ? (Number(state.currentMediaProbe?.video?.bitDepth) ||
+          (/p10|10le|10be/i.test(String(state.currentMediaProbe?.video?.pixelFormat || "")) ? 10 : 8))
+        : null,
+      expectedStartSeconds: originalHevcMse || experimentalCopyJump ? target : null,
+      expectedEffectiveStartSeconds: originalHevcMse || experimentalCopyJump ? effectiveStart : null,
+      expectedAudioIndex: originalHevcMse || experimentalCopyJump ? audioIndex : null,
       isCurrent: () => remuxMseSession === mse && state.currentSource === source
-        && state.transcodeContext === context && playbackLoadRequestId === loadId
+        && (state.transcodeContext === context || heldDecoderOwnsRemux(mse, source, context, loadId))
+        && playbackLoadRequestId === loadId
         && video.src === mse?.objectUrl,
-      onFailure: () => {
-        if (remuxMseSession !== mse || state.currentSource !== source
-          || state.transcodeContext !== context || playbackLoadRequestId !== loadId) return;
-        const fallbackAt = state.pendingSeek ? target : absolutePlaybackSeconds();
+      onFailure: (_error, _failureContext) => {
+        // The old producer can fail while its replacement is being verified.
+        // Invalidate rollback evidence without stealing the newer seek.
+        if (heldDecoderMatchesRemux(mse, source, context, loadId)) {
+          if (originalHevcMse) rejectedOriginalHevcMseOwner = { source, loadId };
+          heldPreflightDecoder = null;
+          remuxMseSession = null;
+          return;
+        }
+        if (!mse || remuxMseSession !== mse || state.currentSource !== source
+          || state.transcodeContext !== context || playbackLoadRequestId !== loadId
+          || video.src !== mse.objectUrl) return;
+        if (originalHevcMse) rejectedOriginalHevcMseOwner = { source, loadId };
+        // Any MSE session can fail after startup or during a later warm seek.
+        // The newer target and play intent belong to that seek; only the
+        // still-current startup may reuse its original initialization.
+        const latestPending = state.pendingSeek;
+        const fallbackAt = Number.isFinite(latestPending?.target)
+          ? latestPending.target : absolutePlaybackSeconds();
         const fallbackPlaying = playerIsPlaying();
         void openTranscodeAt(fallbackAt, {
-          wasPlaying: fallbackPlaying, initialize, forceNative: true,
+          wasPlaying: fallbackPlaying,
+          initialize: latestPending === pending && current() ? initialize : undefined,
+          // A finite historical GOP ending is not a decoder failure. Start
+          // a new original-copy MSE producer at the owned movie clock; any
+          // actual failure of that fresh attachment still falls back once.
+          forceNative: !(copiedMse && _failureContext?.cachedH264Gap === true
+            && context.copyVideo && !context.forceH264
+            && Boolean(window.LvlAndroid || /\bLVL-Android\//.test(window.navigator?.userAgent || ""))),
         });
       },
     });
@@ -2556,11 +3491,19 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
   // twice before showing an unrecoverable synchronization error.
   attempt.fallbackToNative = () => {
     if (!mse || remuxMseSession !== mse || !current()) return false;
+    if (originalHevcMse) rejectedOriginalHevcMseOwner = { source, loadId };
     void openTranscodeAt(target, {
       wasPlaying: pending.wasPlaying, initialize, forceNative: true, fallbackH264,
     });
     return true;
   };
+  // Only the unprobed Android original-copy native startup may show the
+  // metadata-reader hint. No playback decision is derived from the hint.
+  attempt.startupProbeAvailabilityEnabled = Boolean(initialize && !mse && !fallbackH264
+    && query.get("video") === "copy" && !state.currentMediaProbe
+    && (window.LvlAndroid || /\bLVL-Android\//.test(window.navigator?.userAgent || "")));
+  if (attempt.startupProbeAvailabilityEnabled && typeof performance !== "undefined")
+    attempt.startupRequestStart = performance.now();
   if (initialize) {
     // setMediaSource clears any earlier pending seek; restore this attempt's
     // marker before its media events can release the branded loading overlay.
@@ -2573,6 +3516,7 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
       URL.revokeObjectURL(video.dataset.objectUrl);
       delete video.dataset.objectUrl;
     }
+    video.__lvlLoadGeneration = (Number(video.__lvlLoadGeneration) || 0) + 1;
     video.src = src;
     if (typeof expectNewVideoFrame === "function") expectNewVideoFrame();
     if (mse) video.dataset.objectUrl = mse.objectUrl;
@@ -2585,7 +3529,33 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
   // HTMLMediaElement.src resolves a relative request URL to an absolute URL.
   // Compare the normalized installed value, not the original query string.
   attempt.installedSrc = video.src;
+  attempt.installedGeneration = video.__lvlLoadGeneration;
+  attempt.nativeHevcCopy = !mse && query.get("video") === "copy"
+    && query.get("hevc") === "1" && state.currentMediaProbe?.video?.codec === "hevc";
   if (!current()) return false;
+  // Reopening an FFmpeg seek replaces the decoder URL without calling
+  // setMediaSource or emitting a native seeking event. Advance opt-in trace
+  // ownership here, only for the actually installed/current attempt.
+  if (!initialize) playbackMetrics?.newSource({
+    playbackMode: "transcode", startSeconds: target, seekReopen: true,
+    sourceClockBaseSeconds: effectiveStart, installedSrc: video.src,
+  });
+  playbackMetrics?.record("conversion-window-installed", {
+    transport: mse ? "mse" : "native",
+    requestedVideoMode: query.get("video") || "default",
+    targetSeconds: target, windowOriginSeconds: effectiveStart,
+    copyOriginVerified: copySeek,
+    retryIndex: seekRetry,
+  });
+  if (lateCopyRefinement && initialize && !forceNative && !fallbackH264
+    && seekRetry >= 0 && seekRetry <= 2 && !mse && query.get("video") === "copy") {
+    const ticket = armLateAndroidCopyMseRefinement(attempt);
+    if (ticket) {
+      attempt.lateCopyRefinement = ticket;
+      lateCopyRefinement.refine = ticket.refine;
+      lateCopyRefinement.cancel = ticket.cancel;
+    }
+  }
   // Constructing a query is pure. Commit the fallback codec only when this
   // accepted source has actually installed that URL; rejected/stale preflights
   // must not mutate the next seek's codec policy.
@@ -2599,15 +3569,29 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
     if (presentedMediaTime !== null && Number.isFinite(presentedMediaTime)) {
       subtitlePresentedFrame = { src: video.src, base: effectiveStart, seconds: effectiveStart + presentedMediaTime };
     }
+    playbackMetrics?.record("conversion-attempt-accepted", {
+      transport: mse ? "mse" : "native",
+      targetSeconds: target, windowOriginSeconds: effectiveStart,
+      copyOriginVerified: copySeek,
+      frameClockVerified: Number.isFinite(presentedMediaTime),
+      firstPresentedLocalSeconds: Number.isFinite(presentedMediaTime) ? presentedMediaTime : null,
+      startedToAcceptedMs: attempt.traceStartedAt === null ? null : Date.now() - attempt.traceStartedAt,
+    });
+    // Mark this exact native start successful BEFORE the ordinary serial
+    // increment and pending-seek cleanup. Earlier metadata waits for this.
+    const lateCopy = attempt.lateCopyRefinement;
+    if (lateCopy && keepPlaying && !video.paused) lateCopy.finishing = true;
+    if (!mse && typeof rememberAcceptedNativeCopy === "function") rememberAcceptedNativeCopy(attempt, query);
     cancelTranscodeStart();
     clearTranscodeSeekFrame();
     state.currentMs = (presentedSubtitleSeconds() ?? absolutePlaybackSeconds()) * 1000;
     renderSubtitles();
     updateCompatControls();
-    if (!keepPlaying) video.pause();
+    if (!keepPlaying) pauseWithReason(video, "transcode-frame-paused-intent");
     finishPlayerLoading();
     schedulePresentedSubtitleFrame();
     if (audioSync.key) scheduleAudioSync(400);
+    lateCopy?.completed();
   };
   // Autoplay policy denial isn't corrupt video. Keep the verified media window
   // and ask for a *synchronous* user gesture, instead of spawning 3 fresh
@@ -2636,7 +3620,7 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
         if (deferBlockedPlay(mutedError)) return;
         if (attempt.fallbackToNative?.() || retryTransient(mutedError)) return;
         cancelTranscodeStart();
-        video.pause();
+        pauseWithReason(video, "muted-autoplay-failed");
         setPlayerLoading(100, "Video synchronization unavailable",
           mutedError?.message || "Could not begin playback", { error: true });
       });
@@ -2658,7 +3642,7 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
         if (!current() || deferBlockedPlay(nextError, { afterUserClick: true })) return;
         if (attempt.fallbackToNative?.() || retryTransient(nextError)) return;
         cancelTranscodeStart();
-        video.pause();
+        pauseWithReason(video, "gesture-play-failed");
         setPlayerLoading(100, "Video synchronization unavailable",
           nextError?.message || "Could not begin playback", { error: true });
       });
@@ -2681,7 +3665,7 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
       if (attempt.fallbackToNative()) return;
       if (retryTransient(new Error("Video is still preparing"))) return;
       cancelTranscodeStart();
-      video.pause();
+      pauseWithReason(video, "exact-start-watchdog");
       setPlayerLoading(100, "Video synchronization unavailable",
         "The new video stream did not become ready.", { error: true });
     }, 45_000); };
@@ -2691,24 +3675,37 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
       // error handler before media bytes arrive, then report opaque error 4
       // when Play is pressed later. Wait for this source's actual loadeddata.
       const assignedSrc = video.src;
+      const assignedGeneration = video.__lvlLoadGeneration;
+      const ownsLoadedData = () => current() && state.pendingSeek === pending
+        && video.src === assignedSrc && video.currentSrc === assignedSrc
+        && video.__lvlLoadGeneration === assignedGeneration
+        && video.readyState >= 2 && !video.error;
+      let playQueued = false;
       attempt.loadeddata = () => {
-        if (!current() || video.currentSrc !== assignedSrc || video.readyState < 2) return;
+        if (!ownsLoadedData()) return;
         if (!pending.wasPlaying) {
           complete();
           return;
         }
         // The user may press Play while that paused seek was still loading.
-        // Honor that newer intent without losing source/error ownership.
-        void Promise.resolve().then(() => video.play()).then(() => {
-          if (current()) complete();
+        // Recheck the exact decoder and latest intent before touching play(),
+        // including another listener's synchronous source replacement.
+        if (playQueued) return;
+        playQueued = true;
+        void Promise.resolve().then(async () => {
+          if (!ownsLoadedData()) return;
+          if (pending.wasPlaying) await video.play();
+          if (ownsLoadedData()) complete();
         }).catch((error) => {
-          if (!current() || deferBlockedPlay(error)) return;
+          if (!ownsLoadedData()) return;
+          if (!pending.wasPlaying) { complete(); return; }
+          if (deferBlockedPlay(error)) return;
           if (attempt.fallbackToNative?.() || retryTransient(error)) return;
           cancelTranscodeStart();
-          video.pause();
+          pauseWithReason(video, "paused-start-play-failed");
           setPlayerLoading(100, "Video synchronization unavailable",
             error?.message || "Could not begin playback", { error: true });
-        });
+        }).finally(() => { playQueued = false; });
       };
       video.addEventListener("loadeddata", attempt.loadeddata);
       attempt.armWatchdog();
@@ -2724,7 +3721,7 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
       if (attempt.fallbackToNative()) return true;
       if (retryTransient(error)) return true;
       cancelTranscodeStart();
-      video.pause();
+      pauseWithReason(video, "exact-start-play-failed");
       setPlayerLoading(100, "Video synchronization unavailable",
         error?.message || "Could not begin playback", { error: true });
       return false;
@@ -2743,8 +3740,32 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
     attempt.overlay.setAttribute("aria-hidden", "true");
   }
   video.muted = true;
+  const jumpGeneration = video.__lvlLoadGeneration;
+  const jumpSelectedAudio = state.selectedAudioTrack;
+  const jumpAudioMode = normalizeAudioMode(audioOutputMode);
+  const jumpContextAudio = context.audioIndex;
+  const frameOwner = () => current() && state.pendingSeek === pending
+    && pending.streamInstalled && remuxMseSession === mse
+    && video.src === attempt.installedSrc && video.currentSrc === attempt.installedSrc
+    && video.__lvlLoadGeneration === jumpGeneration
+    && context.audioIndex === jumpContextAudio && state.selectedAudioTrack === jumpSelectedAudio
+    && normalizeAudioMode(audioOutputMode) === jumpAudioMode
+    && state.transcodeBaseOffsetSeconds === effectiveStart;
+  const jumpOwner = () => frameOwner() && context.copyVideo && !context.forceH264;
+  const jump = (experimentalCopyJump || experimentalHevcCopyJump) && mse && Number.isSafeInteger(jumpGeneration)
+    && jumpGeneration > 0 && typeof video.requestVideoFrameCallback === "function"
+    ? (experimentalHevcCopyJump
+      ? createOriginalHevcMsePrerollJump({ video, mse, localTarget: prerollSeconds, isCurrent: jumpOwner })
+      : createCopiedMsePrerollJump({ video, mse, localTarget: prerollSeconds, isCurrent: jumpOwner }))
+    : null;
   const ready = (mediaTime) => {
-    if (!current() || !Number.isFinite(mediaTime)) return;
+    if (!frameOwner() || isNewSourceFramePending() || video.seeking || video.error
+      || video.readyState < 2 || !Number.isFinite(mediaTime) || mediaTime < 0) return;
+    // An outgoing frame can have a much higher local PTS than the newly
+    // installed window. The natural preroll needs the same clock evidence.
+    const clock = Number(video.currentTime);
+    if (!Number.isFinite(clock) || mediaTime > clock + 0.25) return;
+    if (jump && !jump.accepts(mediaTime)) return;
     if (effectiveStart + mediaTime + 0.012 >= target) complete(mediaTime);
   };
   if (typeof video.requestVideoFrameCallback === "function") {
@@ -2754,6 +3775,14 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
         attempt.frameId = null;
         if (!current()) return;
         ready(Number(metadata?.mediaTime));
+        // Reuse the already armed frame callback, avoiding a new timer or
+        // event subscription. If ready() retired this attempt the owner
+        // guard prevents even a stale currentTime write.
+        if (jump && !isNewSourceFramePending() && jump.tryJump())
+          playbackMetrics?.record("conversion-preroll-buffer-jump", {
+            targetSeconds: target, windowOriginSeconds: effectiveStart,
+            localTargetSeconds: prerollSeconds,
+          });
         nextFrame();
       });
     };
@@ -2769,7 +3798,7 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
     if (attempt.fallbackToNative()) return;
     if (retryTransient(new Error("Video is still preparing"))) return;
     cancelTranscodeStart();
-    video.pause();
+    pauseWithReason(video, "preroll-watchdog");
     setPlayerLoading(100, "Video synchronization unavailable",
       "Couldn't reach the requested frame. Retry the seek when more video is available.", { error: true });
   }, 45_000); };
@@ -2787,8 +3816,8 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
 }
 
 export async function restartTranscodeAt(seconds, { wasPlaying = !video.paused,
-  forceNative = false, verifySession = false } = {}) {
-  return openTranscodeAt(seconds, { wasPlaying, forceNative, verifySession });
+  forceNative = false, verifySession = false, explicitSeek = false } = {}) {
+  return openTranscodeAt(seconds, { wasPlaying, forceNative, verifySession, explicitSeek });
 }
 
 // A converted stream is re-opened at the new time. Seeks that arrive close together (holding the
@@ -2815,16 +3844,31 @@ function bufferedRemuxSeekTarget(target) {
 }
 
 function scheduleTranscodeSeek(target, { forceNative = false } = {}) {
+  // A repeated commit to the exact same queued target should not restart its
+  // debounce or issue another window request. A changed decoder, audio or
+  // target always owns a new request instead.
+  const previousQueue = state.pendingSeek;
+  const previousOwner = previousQueue?.queueOwner;
+  if (previousQueue?.timer && previousQueue.target === target && previousOwner
+    && previousOwner.source === state.currentSource && previousOwner.context === state.transcodeContext
+    && previousOwner.audioIndex === state.transcodeContext?.audioIndex
+    && previousOwner.loadId === playbackLoadRequestId && previousOwner.src === video.src
+    && previousOwner.generation === video.__lvlLoadGeneration
+    && previousOwner.forceNative === forceNative) return;
   if (typeof clearWaitingTorrentSeek === "function") clearWaitingTorrentSeek();
   if (typeof invalidateStreamStatus === "function") invalidateStreamStatus();
   const warmCopySeek = bufferedRemuxSeekTarget(target);
   const wasPlaying = state.pendingSeek ? state.pendingSeek.wasPlaying : !video.paused;
+  // Capture the latest play/pause intent before retiring the warm gate. A cold
+  // seek or watchdog must not leave the old callback, timer or mute installed.
+  cancelRemuxMseWarmSeek();
   const source = state.currentSource;
   const context = state.transcodeContext;
   const mse = remuxMseSession;
   mse?.cancelRestore();
   const mayRestoreMseWindow = !forceNative && mse
-    && target >= state.transcodeBaseOffsetSeconds;
+    && target >= state.transcodeBaseOffsetSeconds
+    && !mse.requiresFreshCopySeek?.(target - state.transcodeBaseOffsetSeconds);
   // Capture before pause/debounce: waiting until the cold source replacement
   // can lose the old frame (readyState, expired producer, or GPU backing).
   // Warm MSE restores have their own decoder and should never show a freeze.
@@ -2832,12 +3876,19 @@ function scheduleTranscodeSeek(target, { forceNative = false } = {}) {
     preserveCurrentFrameForTranscodeSeek();
   const audioIndex = context?.audioIndex;
   const loadId = playbackLoadRequestId;
-  cancelTranscodeStart();
+  cancelTranscodeStart({ concealSupersededFrame: true });
   window.clearTimeout(state.pendingSeek?.timer);
   // Set before pausing, so the old stream's pause event knows a seek is waiting.
-  state.pendingSeek = { target, wasPlaying, timer: 0 };
+  const queueOwner = { source, context, audioIndex, loadId, src: video.src,
+    generation: video.__lvlLoadGeneration, forceNative };
+  const ownsQueueDecoder = () => state.currentSource === queueOwner.source
+    && state.transcodeContext === queueOwner.context
+    && state.transcodeContext?.audioIndex === queueOwner.audioIndex
+    && playbackLoadRequestId === queueOwner.loadId && video.src === queueOwner.src
+    && video.__lvlLoadGeneration === queueOwner.generation;
+  state.pendingSeek = { target, wasPlaying, timer: 0, queueOwner };
   const queued = state.pendingSeek;
-  if (!video.paused) video.pause();
+  if (!video.paused) pauseWithReason(video, "queued-transcode-seek");
   state.currentMs = target * 1000;
   if (mayRestoreMseWindow) hideLoadingForBufferedSeek();
   else setPlayerLoading(18, "Seeking", formatTime(target * 1000));
@@ -2847,8 +3898,7 @@ function scheduleTranscodeSeek(target, { forceNative = false } = {}) {
     if (state.pendingSeek !== queued) return;
     // A newer Watch source, audio selection or navigation can supersede this
     // timer without a second seek event. Never restart their newer stream.
-    if (state.currentSource !== source || state.transcodeContext !== context
-      || context?.audioIndex !== audioIndex || playbackLoadRequestId !== loadId) {
+    if (!ownsQueueDecoder()) {
       if (state.pendingSeek === queued) state.pendingSeek = null;
       return;
     }
@@ -2856,17 +3906,20 @@ function scheduleTranscodeSeek(target, { forceNative = false } = {}) {
       let restored = false;
       try { restored = await mse.restoreWindow(queued.target, state.transcodeBaseOffsetSeconds); }
       catch { restored = false; }
-      if (state.pendingSeek !== queued || state.currentSource !== source
-        || state.transcodeContext !== context || playbackLoadRequestId !== loadId) return;
+      if (state.pendingSeek !== queued) return;
+      if (!ownsQueueDecoder()) {
+        state.pendingSeek = null;
+        return;
+      }
       if (restored && seekInsideRemuxMse(queued.target)) return;
     }
     if (state.pendingSeek !== queued) return;
     state.pendingSeek = null;
     if (mayRestoreMseWindow) setPlayerLoading(18, "Seeking", formatTime(queued.target * 1000));
     if (forceNative) void openTranscodeAt(queued.target, {
-      wasPlaying: queued.wasPlaying, forceNative: true,
+      wasPlaying: queued.wasPlaying, forceNative: true, explicitSeek: true,
     });
-    else void restartTranscodeAt(queued.target, { wasPlaying: queued.wasPlaying });
+    else void restartTranscodeAt(queued.target, { wasPlaying: queued.wasPlaying, explicitSeek: true });
   }, warmCopySeek ? 180 : 280);
 }
 
@@ -2952,7 +4005,90 @@ function resyncTranscodeAfterLongPause() {
   return true;
 }
 
+// Settings is a temporary, same-document suspension of an already adopted
+// decoder. Keep the identity volatile; do not reload a title or persist a
+// play instruction that could survive a new source, route or application.
+let settingsWatchDetour = null;
+let settingsWatchEpoch = 0;
+function settingsWatchOwner() {
+  const owner = playbackIntentOwner.current();
+  const source = state.currentSource, context = state.transcodeContext;
+  if (owner?.phase !== "adopted" || !source || !["torrent", "local"].includes(source.kind)
+    || !sourceQualityAdmitted(source) || watchPendingSelection
+    || recoveryBusy || recoveryDisplayPhase === "recovering" || recoveryDisplayPhase === "failed"
+    || state.pendingSeek || state.scrubbing || video.seeking || video.error || video.ended
+    || transcodeStartAttempt || sourceFrameGate || indexedSeekAttempt || indexedGapSeekRequest
+    || progressiveBoundaryAttempt || remuxMseWarmSeek || heldPreflightDecoder
+    || !frame.classList.contains("has-video") || $("#video-loading")?.hidden !== true
+    || video.readyState < 2 || !video.src || video.src !== video.currentSrc
+    || !Number.isSafeInteger(video.__lvlLoadGeneration) || !video.__lvlSourceOwner
+    || (source.kind === "torrent" && (!source.sessionId || !source.sessionLease))) return null;
+  const position = absolutePlaybackSeconds();
+  if (!Number.isFinite(position) || position < 0) return null;
+  return {
+    source, token: owner.token, loadId: playbackLoadRequestId, position,
+    tuple: [source.kind, source.libraryId, source.fileIndex, source.infoHash, source.magnet,
+      source.sessionId, source.sessionLease, source.sessionLease?.leaseToken, source.sessionLease?.incarnation,
+      source.videoQualityIntent, source.videoQualityAdmitted, context, context?.baseUrl, context?.sessionId,
+      context?.fileIndex, context?.copyVideo, context?.forceH264, context?.audioIndex,
+      video.__lvlSourceOwner, video.__lvlLoadGeneration, video.src, video.currentSrc,
+      video.dataset.mode, video.dataset.indexed, video.dataset.progressive, state.transcodeBaseOffsetSeconds,
+      remuxMseSession, progressiveMseLoader, progressiveSeekController, remuxMseCacheAllowed,
+      state.selectedAudioTrack, normalizeAudioMode(audioOutputMode), state.selectedTrackId, state.subtitlesVisible],
+  };
+}
+function settingsWatchOwnerMatches(ticket, current) {
+  return Boolean(ticket && current && ticket.source === current.source && ticket.token === current.token
+    && ticket.loadId === current.loadId && Math.abs(ticket.position - current.position) <= 0.5
+    && ticket.tuple.every((value, index) => value === current.tuple[index]));
+}
+export function suspendWatchForSettings() {
+  if (settingsWatchDetour || !viewActive("watch")) return false;
+  const owner = settingsWatchOwner();
+  if (!owner) return false;
+  settingsWatchEpoch += 1;
+  settingsWatchDetour = { ...owner, wasPlaying: !video.paused };
+  // Revoke deferred recovery/continuation autoplay without retiring the
+  // decoder's load identity. The ticket alone remembers the pre-detour intent.
+  const alternate = recoveryAlternateIntent;
+  if (alternate?.loadId === playbackLoadRequestId) alternate.wantsPlay = false;
+  recoveryPlaybackRequested = false;
+  recoveryPauseSerial += 1;
+  if (!video.paused) {
+    pauseWithReason(video, "settings-watch-suspend");
+    // The pause event is asynchronous; capture the actual pause point now.
+    settingsWatchDetour.position = absolutePlaybackSeconds();
+    noteTranscodePause();
+  }
+  clearBufferingTimer();
+  return true;
+}
+export function finishWatchSettingsDetour({ resume = false } = {}) {
+  const ticket = settingsWatchDetour;
+  settingsWatchDetour = null; // Consume before reentrancy or any media request.
+  if (!ticket) return false;
+  if (!resume) return ticket.source === state.currentSource && ticket.loadId === playbackLoadRequestId
+    && playbackIntentOwner.owns(ticket.token);
+  if (!viewActive("watch") || !video.paused || !settingsWatchOwnerMatches(ticket, settingsWatchOwner())) return false;
+  if (ticket.wasPlaying) resumePlayback();
+  return true;
+}
+function settingsWatchHidden() {
+  return Boolean(settingsWatchDetour && !viewActive("watch"));
+}
+function settingsWatchRejectHiddenPlay() {
+  // A deliberate Settings cache toggle may need the existing silent, paused
+  // decoder preroll. That is not permission to play the program while hidden.
+  if (!settingsWatchHidden() || (state.pendingSeek?.priming && !state.pendingSeek.wasPlaying
+    && video.muted && (transcodeStartAttempt?.mutedForPreroll
+      || indexedSeekAttempt?.pending === state.pendingSeek
+      || (progressiveSeekController && progressiveSeekOriginalMute !== null)))) return false;
+  pauseWithReason(video, "settings-watch-hidden-play");
+  return true;
+}
+
 export function resumePlayback() {
+  if (settingsWatchHidden()) return;
   // The pop-up player has the video; LVL's window takes it back first.
   if (typeof popupPlayer !== "undefined" && popupPlayer.open) return;
   const alternate = recoveryAlternateIntent;
@@ -2961,6 +4097,7 @@ export function resumePlayback() {
     // its recovery overlay cleared. Retain the token: deferred startup still
     // consults its shouldAutoPlay() callback and late play events check it.
     alternate.wantsPlay = true;
+    notePauseIntent(video, "alternate-resume-intent");
     if (alternate.phase !== "ready") {
       // B is still pending (or failed before adoption): never play old A.
       // Only this owned incident can resume its bounded C continuation.
@@ -2978,15 +4115,21 @@ export function resumePlayback() {
     }
   }
   if (state.pendingSeek) {
+    transcodeStartAttempt?.lateCopyRefinement?.cancel();
     state.pendingSeek.wasPlaying = true;
+    notePauseIntent(video, "pending-resume-intent");
     updateCompatControls();
     return;
   }
+  // Explicit quality refusal is authoritative even if the old direct URL
+  // remains attached. A pending Library selection cannot resume its old URL.
+  if (watchPendingSelection || !sourceQualityAdmitted(state.currentSource)) return;
   // A failed play() promise can reject before a media 'play' event fires.
   // The user still requested Resume; let the resulting media error enter the
   // bounded recovery path instead of treating it as an idle paused player.
   recoveryPauseSerial += 1;
   recoveryPlaybackRequested = true;
+  notePauseIntent(video, "resume-request");
   // A paused Watch can miss a newly completed full-MP4 status notification.
   // Rediscover it before reopening an expired progressive GOP or FFmpeg
   // producer; the authenticated ready callback may promote the same source.
@@ -2995,9 +4138,9 @@ export function resumePlayback() {
   if (resyncTranscodeAfterLongPause()) return;
   const source = state.currentSource;
   const loadId = playbackLoadRequestId;
-  const src = video.src;
+  const src = video.src, detourEpoch = settingsWatchEpoch;
   video.play().catch((error) => {
-    if (state.currentSource !== source || playbackLoadRequestId !== loadId
+    if (detourEpoch !== settingsWatchEpoch || state.currentSource !== source || playbackLoadRequestId !== loadId
       || video.src !== src || !recoveryPlaybackRequested) return;
     // A buffered but disconnected MSE can reject Play without emitting a
     // media error; prefer its one-way native fallback to a dead source.
@@ -3019,7 +4162,7 @@ export function togglePlayback() {
     if (state.currentSource?.kind === "torrent"
       && playbackRecoverySourceKey(state.currentSource.libraryId, state.currentSource.fileIndex) === alternate.sourceKey
       && state.pendingSeek) state.pendingSeek.wasPlaying = alternate.wantsPlay;
-    if (!alternate.wantsPlay) video.pause();
+    if (!alternate.wantsPlay) pauseWithReason(video, "alternate-toggle-pause");
     else if (alternate.phase === "ready") resumePlayback();
     else if (alternate.phase === "failed") {
       recoveryAlternateIntent = null;
@@ -3029,7 +4172,9 @@ export function togglePlayback() {
     return;
   }
   if (state.pendingSeek) {
+    transcodeStartAttempt?.lateCopyRefinement?.cancel();
     state.pendingSeek.wasPlaying = !state.pendingSeek.wasPlaying;
+    notePauseIntent(video, "pending-toggle-intent");
     updateCompatControls();
     return;
   }
@@ -3041,11 +4186,24 @@ export function togglePlayback() {
       alternate.wantsPlay = false;
     recoveryPlaybackRequested = false;
     recoveryPauseSerial += 1;
-    video.pause();
+    pauseWithReason(video, "toggle-pause");
   }
 }
 
 export function seekPlayerTo(seconds) {
+  if (watchPendingSelection || !sourceQualityAdmitted(state.currentSource)) return false;
+  // A phone commit may have retired the cold attempt while preserving its
+  // virtual target. A stale preserved ticket must never act on another decoder.
+  const preservedPending = state.pendingSeek;
+  const preserved = preservedPending?.restartAfterCancellation;
+  const preservedCurrent = Boolean(preserved && preserved.source === state.currentSource
+    && preserved.context === state.transcodeContext && preserved.loadId === playbackLoadRequestId
+    && preserved.src === video.src && preserved.generation === video.__lvlLoadGeneration);
+  if (preserved && !preservedCurrent) return false;
+  if (typeof clearFailedCopySeekAdvisory === "function") clearFailedCopySeekAdvisory();
+  // An explicit seek supersedes any delayed native-copy refinement, including
+  // a tiny in-buffer seek that does not reopen the transcode attempt.
+  activeLateAndroidCopyRefinement?.cancel();
   // Native torrent duration may be only the 13s/65s conversion window. Never
   // clamp an actual movie seek to it when the episode's total is unknown.
   const durationSeconds = playerDurationMs() / 1000;
@@ -3104,7 +4262,14 @@ export function seekPlayerTo(seconds) {
   }
   if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2
     && openProgressiveSeekAt(target, { wasPlaying: playerIsPlaying() })) return true;
-  if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2
+  const warm = remuxMseWarmSeek;
+  const pendingWarm = Boolean(warm && state.pendingSeek === warm.pending
+    && remuxMseSession === warm.session && video.src === warm.src
+    && state.currentSource === warm.source && state.transcodeContext === warm.context
+    && playbackLoadRequestId === warm.loadId);
+  if (video.dataset.mode === "transcode" && pendingWarm && warm.pending.target === target
+    && warmSeekOwnsTarget(warm) && video.currentSrc === warm.src && !video.error) return true;
+  if (video.dataset.mode === "transcode" && (pendingWarm || Math.abs(target - absolutePlaybackSeconds()) > 0.2)
     && typeof seekInsideRemuxMse === "function" && seekInsideRemuxMse(target)) {
     loadMoreEmbeddedSubtitles({ seeked: true });
     return true;
@@ -3118,7 +4283,22 @@ export function seekPlayerTo(seconds) {
   // not as one ever-growing seekable file. Native seeking inside a generated
   // fragment is browser-dependent and was the source of the broken +/-10s
   // behavior. Re-open the transcode at the absolute movie timestamp instead.
-  if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2) {
+  // A pending target is only a virtual clock until its native copy is installed.
+  // Even a tiny change (including phone scrub commit after cancel/preservePending)
+  // must supersede the pending seek rather than write into the old decoder.
+  const pending = state.pendingSeek;
+  const cold = typeof transcodeStartAttempt === "undefined" ? null : transcodeStartAttempt;
+  const liveCold = Boolean(pending && cold?.pending === pending
+    && cold.ownerSource === state.currentSource && cold.ownerContext === state.transcodeContext
+    && cold.ownerLoadId === playbackLoadRequestId && !cold.controller.signal?.aborted
+    && (!cold.installedSrc || cold.installedSrc === video.src));
+  if (video.dataset.mode === "transcode" && liveCold && target === pending.target) return true;
+  const pendingTranscodeRetarget = Boolean(pending
+    && (liveCold || (preservedCurrent && pending === preservedPending) || pending.timer
+      || (!pending.streamInstalled && typeof ownsAcceptedNativeCopy === "function"
+        && ownsAcceptedNativeCopy(acceptedNativeCopyOwner))));
+  if (video.dataset.mode === "transcode"
+    && (pendingWarm || pendingTranscodeRetarget || Math.abs(target - absolutePlaybackSeconds()) > 0.2)) {
     scheduleTranscodeSeek(target);
     // A transcode seek replaces the URL rather than dispatching native
     // seeking/timeupdate on the old video. Request the new subtitle window
@@ -3165,15 +4345,30 @@ export function playerArrowSeek(event, tag) {
 // hidden, Chromium pauses hidden muted video "to save power", and a seek or recovery still
 // in progress then ended in a "Video synchronization unavailable" error. Same as a pause
 // by the user, plus any pending start or seek is dropped.
+// Explicit one-shot capture; callers can arm before Play and take after Stop.
+export function armPauseProvenance() {
+  return armPauseTrace({ video, getContext: () => ({
+    source: state.currentSource, context: state.transcodeContext, remux: remuxMseSession,
+    loadId: playbackLoadRequestId, pending: state.pendingSeek,
+    selectedAudio: state.selectedAudioTrack, audioIndex: state.transcodeContext?.audioIndex,
+    audioMode: normalizeAudioMode(audioOutputMode), base: state.transcodeBaseOffsetSeconds,
+    recoveryWantsPlay: recoveryPlaybackRequested, pauseSerial: recoveryPauseSerial,
+    sourceFramePending: isNewSourceFramePending(),
+    cuePauseEnabled: state.pauseAfterCue, hadCue: Boolean(state.lastCueId),
+  }) });
+}
+export function takePauseProvenance() { return takePauseTrace(video); }
+
 export function suspendPlayerForPopup() {
   cancelTranscodeStart();
   recoveryPlaybackRequested = false;
   recoveryPauseSerial += 1;
-  video.pause();
+  pauseWithReason(video, "popup-suspend");
   clearBufferingTimer();
 }
 
 export function wirePlayerVideoEvents() {
+  if (window.__LVL_PAUSE_PROVENANCE === true) armPauseProvenance();
   // Android's MediaSession passes movie seconds, including after a copied
   // transcode reopened the decoder at an offset. The same source-aware seek
   // transaction as Watch's timeline owns the request and pause intent.
@@ -3209,6 +4404,7 @@ export function wirePlayerVideoEvents() {
       setPlayerLoading(18, "Seeking", formatTime(video.currentTime * 1000));
     }
     renderSubtitles();
+    if (usesAndroidWatchChrome()) updateCompatControls(true);
     // Check the new playhead promptly, even if playback remains paused. Already
     // matched subtitle anchors stay valid; only missing local speech coverage is sought.
     if (audioSync.key) scheduleAudioSync(400);
@@ -3216,6 +4412,9 @@ export function wirePlayerVideoEvents() {
   video.addEventListener("loadedmetadata", updateCompatControls);
   video.addEventListener("loadstart", invalidateSubtitleFrameClock);
   video.addEventListener("seeked", schedulePresentedSubtitleFrame);
+  video.addEventListener("seeked", () => {
+    if (usesAndroidWatchChrome()) updateCompatControls(true);
+  });
   video.addEventListener("loadedmetadata", refreshEpisodeSkipOptions);
   video.addEventListener("durationchange", updateCompatControls);
   video.addEventListener("durationchange", refreshEpisodeSkipOptions);
@@ -3233,6 +4432,11 @@ export function wirePlayerVideoEvents() {
     updateCompatControls();
   });
   video.addEventListener("playing", () => {
+    if (settingsWatchRejectHiddenPlay()) return;
+    if (!sourceQualityAdmitted(state.currentSource)) {
+      pauseWithReason(video, "unadmitted-playing-rejected");
+      return;
+    }
     if (typeof isNewSourceFramePending === "function" && isNewSourceFramePending()) return;
     if (typeof clearStreamStatusLabel === "function") clearStreamStatusLabel();
     if (typeof invalidateStreamStatus === "function") invalidateStreamStatus();
@@ -3259,10 +4463,19 @@ export function wirePlayerVideoEvents() {
     scheduleAudioSync(1500);
   });
   video.addEventListener("play", () => {
+    if (settingsWatchRejectHiddenPlay()) return;
+    if (ownsStorageRecovery(storageRecoveryTicket)) {
+      pauseWithReason(video, "storage-recovery-pause");
+      return;
+    }
     const alternate = recoveryAlternateIntent;
     if (alternate && alternate.loadId === playbackLoadRequestId && !alternate.wantsPlay) {
       // A delayed play() or decoder start from B must not undo a real Pause.
-      video.pause();
+      pauseWithReason(video, "alternate-late-play-rejected");
+      return;
+    }
+    if (watchPendingSelection || !sourceQualityAdmitted(state.currentSource)) {
+      pauseWithReason(video, "unadmitted-play-rejected");
       return;
     }
     if (typeof isNewSourceFramePending === "function" && isNewSourceFramePending()) return;
@@ -3281,6 +4494,7 @@ export function wirePlayerVideoEvents() {
     resyncTranscodeAfterLongPause();
   });
   video.addEventListener("pause", () => {
+    if (ownsStorageRecovery(storageRecoveryTicket)) return;
     if (typeof isNewSourceFramePending === "function" && isNewSourceFramePending()) return;
     if (!recoveryPlaybackRequested && typeof clearStreamStatusLabel === "function") clearStreamStatusLabel();
     if (typeof invalidateStreamStatus === "function") invalidateStreamStatus();
@@ -3294,7 +4508,9 @@ export function wirePlayerVideoEvents() {
       // Browser/media-key Pause during silent preroll changes desired playback
       // intent. Continue only the hidden/muted preroll, then remain paused at
       // the requested frame instead of stranding the seek.
+      transcodeStartAttempt.lateCopyRefinement?.cancel();
       state.pendingSeek.wasPlaying = false;
+      notePauseIntent(video, "preroll-pause-event-intent");
       void video.play().catch(() => {});
       updateCompatControls();
       return;
@@ -3310,6 +4526,7 @@ export function wirePlayerVideoEvents() {
         // resolves. Its synthetic Pause must not cancel the already-requested
         // recovery after one second; explicit Pause clears intent immediately.
         recoveryPlaybackRequested = false;
+        notePauseIntent(video, "pause-grace-cleared-intent");
         if (recoveryDisplayPhase !== "recovering") {
           if (typeof clearStreamStatusLabel === "function") clearStreamStatusLabel();
           recoveryStallDiagnosis = null;
@@ -3321,7 +4538,8 @@ export function wirePlayerVideoEvents() {
     recoveryWaitingSince = null;
     if (recoveryDisplayPhase === "recovering" && !state.pendingSeek && state.loadingProgress >= 100) resetRecoveryDisplay();
     // The old stream pauses while a merged seek waits: keep "Seeking" up until the new one plays.
-    if (!state.pendingSeek && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && $("#video-loading")) $("#video-loading").hidden = true;
+    if (!state.pendingSeek && !video.error && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && $("#video-loading")
+      && !(typeof failedCopySeekAdvisory !== "undefined" && failedCopySeekAdvisory)) $("#video-loading").hidden = true;
     if (!state.pendingSeek) recordWatchProgress({ force: true });
     updateCompatControls();
   });
@@ -3336,11 +4554,16 @@ export function wirePlayerVideoEvents() {
     scheduleBufferingIndicator();
   });
   video.addEventListener("error", () => {
+    if (ownsStorageRecovery(storageRecoveryTicket)) return;
     // Unloading A while B resolves can dispatch an old media error after the
     // branded B loader is already visible. New B errors are still handled once
     // B's assigned currentSrc is actively loading.
-    if (typeof isNewSourceFramePending === "function" && isNewSourceFramePending() && (!sourceFrameGate?.src
-      || video.currentSrc !== sourceFrameGate.src || !video.error)) return;
+    if (typeof isNewSourceFramePending === "function" && isNewSourceFramePending()
+      && (!sourceFrameGateOwnsDecoder(sourceFrameGate) || !video.error)) return;
+    if (typeof failedCopySeekAdvisory !== "undefined" && failedCopySeekAdvisory) {
+      if (!video.error) return;
+      if (retireFailedCopySeekForMediaError()) return;
+    }
     if (state.pendingSeek?.priming) {
       if (!state.pendingSeek.streamInstalled) return;
       if (typeof transcodeStartAttempt !== "undefined" && transcodeStartAttempt?.fallbackToNative?.()) return;
@@ -3350,14 +4573,23 @@ export function wirePlayerVideoEvents() {
       const mediaCode = Number(video.error?.code) || 0;
       const mediaKind = video.currentSrc?.startsWith("blob:") ? "MSE" : "native";
       let responseStatus = 0;
+      let startupFailureContext = "";
       try {
         if (typeof performance !== "undefined" && /^https?:\/\//.test(String(video.currentSrc || ""))) {
           const matches = performance.getEntriesByName(video.currentSrc, "resource");
           const latest = matches?.at(-1);
           const observed = Number(latest?.responseStatus);
           if (Number.isInteger(observed) && observed >= 100 && observed <= 599) responseStatus = observed;
+          // Resource Timing alone cannot identify which backend stage failed.
+          // Require a timing entry from this attempt before appending the
+          // separate, bounded source observation to the existing HTTP detail.
+          startupFailureContext = startupProbeFailureContext(currentStartupProbeAttempt(), latest, Date.now());
         }
       } catch { /* Timing details are optional; never affect playback. */ }
+      playbackMetrics?.record("conversion-media-error", {
+        mediaErrorCode: mediaCode, transport: mediaKind.toLowerCase(),
+        httpStatus: responseStatus || null, targetSeconds: Number(state.pendingSeek.target) || 0,
+      });
       if (typeof waitForMissingTorrentSeek === "function"
         && mediaKind === "native" && mediaCode === 4
         && (!responseStatus || responseStatus === 200)
@@ -3370,15 +4602,13 @@ export function wirePlayerVideoEvents() {
       // before ONE compatibility fallback. Never silently tone-map HDR, repeat
       // a downgrade, or disguise an observed HTTP 429/5xx as a decoder issue.
       const probeVideo = state.currentMediaProbe?.video || {};
-      const probeCompatibility = state.currentMediaProbe?.compatibility?.video || {};
       const inputCodec = String(probeVideo.codec || "").toLowerCase();
       const failedCopy = state.transcodeContext?.copyVideo
         && !state.transcodeContext?.forceH264
         && !transcodeStartAttempt?.pendingCodecFallback && mediaKind === "native";
-      const isHdr = Boolean(probeCompatibility.hdr || probeCompatibility.hdrKind
-        || probeVideo.dolbyVision || ["smpte2084", "arib-std-b67"].includes(String(probeVideo.colorTransfer || "").toLowerCase()));
+      const isHdr = automaticVideoHdrRisk(state.currentMediaProbe);
       const tryCompatibleVideoFallback = ({ requireHttpSuccess = false } = {}) => {
-        if (mediaCode !== 4 || !failedCopy || isHdr || !serverCanConvertVideo()
+        if (!allowCompatibilityFallback(state.currentSource) || mediaCode !== 4 || !failedCopy || isHdr || !serverCanConvertVideo()
           || !["hevc", "h265", "av1"].includes(inputCodec)
           || (responseStatus !== 0 && responseStatus !== 200)
           || (requireHttpSuccess && responseStatus !== 200)) return false;
@@ -3392,9 +4622,10 @@ export function wirePlayerVideoEvents() {
       if (tryCompatibleVideoFallback()) return;
       const details = ["The converted stream failed before the requested frame.",
         mediaCode ? `Media error ${mediaCode} (${mediaKind}).` : "",
-        responseStatus ? `HTTP ${responseStatus}.` : ""].filter(Boolean).join(" ");
+        responseStatus ? `HTTP ${responseStatus}.` : "",
+        startupFailureContext].filter(Boolean).join(" ");
       cancelTranscodeStart();
-      video.pause();
+      pauseWithReason(video, "priming-media-error");
       setPlayerLoading(100, "Video synchronization unavailable",
         details, { error: true });
       return;
@@ -3446,16 +4677,102 @@ export function endScrub() {
 }
 
 export function wirePlayerSourceButtons() {
-  $("#player-retry-source")?.addEventListener("click", () => {
+  wireVideoQualityPreference(app$("#settings-video-quality-intent"),
+    app$("#settings-video-quality-persistence"), app$("#settings-video-quality-save"),
+    message => toast(message, { tone: "error" }));
+  $("#player-clear-storage-retry")?.addEventListener("click", async () => {
+    const ticket = storageRecoveryTicket;
+    if (!ownsStorageRecovery(ticket) || ticket.busy) return;
+    ticket.busy = true;
+    const button = $("#player-clear-storage-retry");
+    if (button) button.disabled = true;
+    try {
+      // A typed failure on the active source may own the largest download.
+      // Detach only that exact failed decoder; a pre-acquisition failure must
+      // never clear the unrelated outgoing player's live lease.
+      if (ticket.failedLease && !ticket.detached) {
+        stopTransferStats();
+        cancelTranscodeStart();
+        video.__lvlSourceOwner = null;
+        setMediaSource({ src: "", title: ticket.owner.title, status: "DEVICE OUT OF STORAGE", mode: "idle" });
+        ticket.detached = true;
+        if (!ownsStorageRecovery(ticket)) return;
+        setPlayerLoading(100, "Device out of storage", "Clearing cached videos…", { error: true, storageRecovery: true });
+      }
+      const result = await postJson("/api/storage/clear-player", {
+        confirmClearDownloads: true, ...(ticket.failedLease ? { ownerLease: ticket.failedLease } : {}),
+      });
+      if (!ownsStorageRecovery(ticket)) return;
+      if (!storageRecoveryCanRetry(result, ticket.requiredFileBytes)) {
+        const remaining = Number(result?.remainingBytes);
+        const detail = Number.isFinite(remaining) && remaining > 0
+          ? `${Math.ceil(remaining / 1024 ** 2)} MB of protected or uncleared downloads remain. Free device storage before retrying.`
+          : "Not enough space was recovered. Free device storage before retrying.";
+        setPlayerLoading(100, "Device out of storage", detail, { error: true, storageRecovery: true });
+        return;
+      }
+      playbackRecovery = createPlaybackRecoveryState();
+      const accepted = await ticket.retry();
+      if (ownsStorageRecovery(ticket)) {
+        if (accepted) storageRecoveryTicket = null;
+        else setPlayerLoading(100, "Couldn't retry this source", "The saved selection changed. Choose it again in Library.", { error: true, storageRecovery: true });
+      }
+    } catch {
+      if (ownsStorageRecovery(ticket))
+        setPlayerLoading(100, "Device out of storage", "Could not clear cached videos. Free device storage and try again.", { error: true, storageRecovery: true });
+    } finally {
+      ticket.busy = false;
+      if (ownsStorageRecovery(ticket) && button) button.disabled = false;
+    }
+  });
+  $("#player-retry-source")?.addEventListener("click", async () => {
+    const selection = sourceRecoveryTicket;
+    if (selection) {
+      // Before acquisition succeeds currentSource may still be the outgoing
+      // episode. Never fall through to retry that unrelated source.
+      if (!ownsSourceRecovery(selection) || selection.busy) return;
+      selection.busy = true;
+      try {
+        resetRecoveryDisplay();
+        playbackRecovery = createPlaybackRecoveryState();
+        const accepted = await selection.retry();
+        if (!accepted && ownsSourceRecovery(selection))
+          setPlayerLoading(100, "Couldn't retry this source", "The saved selection changed. Choose it again in Library.", { error: true, sourceRecovery: true });
+      } catch {
+        if (ownsSourceRecovery(selection))
+          setPlayerLoading(100, "Couldn't retry this source", "Choose the source again in Library.", { error: true, sourceRecovery: true });
+      } finally { selection.busy = false; }
+      return;
+    }
     if (transcodeStartAttempt?.awaitingUserGesture && transcodeStartAttempt.resumeAfterGesture?.()) return;
-    const source = state.currentSource;
-    if (source?.kind !== "torrent") return;
-    const at = absolutePlaybackSeconds();
+    if (failedCopySeekAdvisory) {
+      // MediaError can be populated before the queued error event runs.
+      if (video.error) {
+        retireFailedCopySeekForMediaError();
+        return;
+      }
+      const ticket = failedCopySeekAdvisory;
+      if (ownsFailedCopySeekAdvisory(ticket)) seekPlayerTo(ticket.target);
+      else clearFailedCopySeekAdvisory();
+      return;
+    }
+    const retry = currentWatchRetry(absolutePlaybackSeconds());
     resetRecoveryDisplay();
     playbackRecovery = createPlaybackRecoveryState();
-    void playLibraryEpisode(source.libraryId, Number(source.fileIndex), { resumeAtSeconds: at });
+    const accepted = retry();
+    if (accepted === false)
+      setPlayerLoading(100, "Couldn't retry this source", "The saved selection changed. Choose it again in Library.", { error: true });
+  });
+  $("#player-dismiss-seek-failure")?.addEventListener("click", () => {
+    if (failedCopySeekAdvisory && video.error) {
+      retireFailedCopySeekForMediaError();
+      return;
+    }
+    clearFailedCopySeekAdvisory();
   });
   $("#player-choose-source")?.addEventListener("click", () => {
+    sourceRecoveryTicket = null;
+    clearFailedCopySeekAdvisory();
     resetRecoveryDisplay();
     $("#video-loading").hidden = true;
     $("#player-source-switcher")?.click();

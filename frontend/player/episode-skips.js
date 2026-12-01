@@ -134,14 +134,21 @@ function renderEpisodeSkipOptions() {
   const intro = $("#watch-skip-intro");
   const credits = $("#watch-skip-credits");
   if (!intro || !credits) return;
-  intro.setAttribute("aria-pressed", String(episodeAutoSkip.intro));
-  credits.setAttribute("aria-pressed", String(episodeAutoSkip.outro));
+  // timeupdate calls this even with no matching episode or chapter marker.
+  // Compare against the live nodes (including replacement/PiP nodes), rather
+  // than caching a preference snapshot or suppressing any auto-skip check.
+  const introPressed = String(episodeAutoSkip.intro);
+  const creditsPressed = String(episodeAutoSkip.outro);
+  if (intro.getAttribute("aria-pressed") !== introPressed) intro.setAttribute("aria-pressed", introPressed);
+  if (credits.getAttribute("aria-pressed") !== creditsPressed) credits.setAttribute("aria-pressed", creditsPressed);
   // Keep the controls visually simple. A pressed control stores the user's
   // preference; the existing source-matching safety gate still governs seeks.
-  intro.textContent = "Skip intro";
-  credits.textContent = "Skip ending";
-  intro.title = "Automatically skip a matching opening when available";
-  credits.title = "Automatically skip a matching ending when available";
+  if (intro.textContent !== "Skip intro") intro.textContent = "Skip intro";
+  if (credits.textContent !== "Skip ending") credits.textContent = "Skip ending";
+  const introTitle = "Automatically skip a matching opening when available";
+  const creditsTitle = "Automatically skip a matching ending when available";
+  if (intro.title !== introTitle) intro.title = introTitle;
+  if (credits.title !== creditsTitle) credits.title = creditsTitle;
 }
 
 function applyEpisodeAutoSkips() {

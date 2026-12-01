@@ -1081,7 +1081,8 @@ function publicFavorite(favorite, deps = null) {
     catalogViaExtension: !builtin?.browse && Boolean(runner),
     catalogSupported: Boolean(builtin?.browse || runner),
     host: hostOf(favorite.baseUrl), viaBrowser,
-    supportsVerification: Boolean(deps?.remote?.supportsVerificationFor?.(favorite)),
+    // No check while the source is being moved to its new ID (0.4.0-0.3.0's guard).
+    supportsVerification: !favorite.migration && Boolean(deps?.remote?.supportsVerificationFor?.(favorite)),
     ...(update ? { update } : {}),
     ...(icon ? { icon } : {}) };
 }

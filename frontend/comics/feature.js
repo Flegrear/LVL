@@ -201,9 +201,9 @@ function openComic(ctx, id, options) {
   // Keep the dedicated Comics destination highlighted when a saved
   // Collection card, Discover result or Updates entry opens its title/reader.
   openedFrom = ctx.viewActive("library") ? "library" : ctx.viewActive("comics") ? "comics" : "home";
-  // Workspace cards open their own Comics title, not an associated video.
-  // Legacy Home and Library retain their existing franchise navigation.
-  if (openedFrom === "comics") {
+  // Desktop workspace cards open their own Comics title, not an associated
+  // video. Android's Comics route, Home and Library keep the franchise navigation.
+  if (openedFrom === "comics" && !document.documentElement.classList.contains("lvl-android")) {
     const key = comicKey(id);
     if (key) return ctx.openFeatureTitle({ feature: "comics", item: key, ...options });
     return;
@@ -793,8 +793,8 @@ function installEvents(ctx) {
     const control = event.target.closest("[data-comics-action]");
     if (control) {
       const action = control.dataset.comicsAction;
-      // Android's dedicated Comics route has Discover; desktop retains the
-      // original Home Comics tab and its existing search/browse controls.
+      // The Comics route (desktop and Android) has Discover; without that route,
+      // the Home Comics tab keeps its own search/browse controls.
       if (action === "browse") {
         if (document.querySelector('.nav-btn[data-view="comics"]'))
           return ctx.switchView("comics", { query: "?tab=discover" });
@@ -820,7 +820,7 @@ function installEvents(ctx) {
   });
 }
 
-// The desktop workspace is registered separately. Share the one
+// The desktop workspace and the Android route (phone shell) are registered separately. Share the one
 // existing delegated Comics event handler; never install a competing listener.
 export { installEvents as installComicsEvents };
 

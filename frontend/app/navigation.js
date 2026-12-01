@@ -7,11 +7,12 @@ import {
 import { $, $$ } from "./dom.js";
 import { renderSettings } from "../settings/settings-page.js";
 import { closeUpdateNotificationPopover, paintAppUpdateCard } from "../updates/app-updates.js";
-import { startTransferStats } from "../player/player-core.js";
+import { finishWatchSettingsDetour, startTransferStats } from "../player/player-core.js";
 import { closePlayerPopovers } from "../player/player-menus.js";
 import { clearManualFloating, updateFloatingPlayback } from "../player/floating-player.js";
 import {
   playLibraryEpisode, stopPlaybackIfHiddenAfterNavigation, watchPendingSelection,
+  clearNativeWatchSelection, restoreNativeWatchRecovery, captureSavedPlaybackSelection,
 } from "../player/torrent-playback.js";
 import { playbackIntentOwner } from "../player/playback-intent.js";
 import { clearAutoNext } from "../watch/episode-navigation.js";
@@ -21,12 +22,20 @@ import { renderTitlePage, retireTitleMovieSelection } from "../title/title-page.
 import { loadHomeCatalog, saveHomePlace } from "../home/home-page.js";
 import { refreshRandomPickIndicator } from "../home/random-pick.js";
 import { catalogSearchIsOpen, closeCatalogSearch } from "../catalog/catalog-search.js";
+import { androidSectionsEnabled } from "../phone/android-sections.js";
 
 export function viewActive(name) {
   return Boolean($(`#view-${name}`)?.classList.contains("is-active"));
 }
 
 const LAST_WATCH_SELECTION_KEY = "lvl-last-watch-selection-v1";
+// Read once before switchView rewrites the history entry. The Android Activity
+// supplies only an exact selection receipt in the local URL fragment, never a
+// session credential. Even a malformed receipt must suppress unrelated restore.
+const nativeRecoveryPrefix = "#lvl-native-recovery=";
+const nativeRecoveryFragment = typeof window !== "undefined" && window.LvlAndroid
+  && window.location.pathname === "/watch" && window.location.hash.startsWith(nativeRecoveryPrefix)
+  ? window.location.hash.slice(nativeRecoveryPrefix.length) : null;
 
 let watchRestoreSucceeded = false;
 let watchRestoreAttempt = null;
@@ -52,6 +61,59 @@ export function rememberFailedMoviePlayback(origin) {
   origin.failedAt = Date.now();
 }
 
+let androidMovieSettingsOrigin = null;
+let androidWatchSettingsOrigin = false;
+let androidSettingsPlaybackDetour = false;
+let failedAndroidMoviePlaybackRoute = null;
+let androidSettingsBackEntry = null;
+let androidSettingsBackSerial = 0;
+
+// Only a Settings entry pushed by this live router from its authorized Watch
+// or movie origin owns JS Back. No history-length heuristic or reload restore.
+export function handleAndroidSettingsBack() {
+  const entry = androidSettingsBackEntry;
+  if (!androidSectionsEnabled() || !viewActive("settings") || !entry) return false;
+  if (entry.pending) return true;
+  if (window.location.href !== entry.href ||
+      window.history.state?.lvlAndroidSettingsBack !== entry.id ||
+      typeof window.history.back !== "function") return false;
+  entry.pending = true;
+  try {
+    window.history.back();
+    return true;
+  } catch {
+    entry.pending = false;
+    return false;
+  }
+}
+
+function currentAndroidMovieTitleRoute() {
+  if (!androidSectionsEnabled() || !viewActive("title") || window.location.pathname !== VIEW_ROUTES.title) return null;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("type") !== "movie" || params.has("f") || params.has("item")
+    || !(/^tt\d{5,12}$/.test(params.get("id") || "") || Boolean(params.get("key")))) return null;
+  return { url: `${window.location.pathname}${window.location.search}${window.location.hash}`,
+    search: window.location.search, scroll: window.scrollY, state: window.history.state };
+}
+
+// The Library player may move to /watch before it discovers that the selected
+// movie exceeds the Storage budget. Only a failed Android movie Play can lend
+// that prior title route to the next Settings -> Back traversal.
+export function rememberFailedAndroidMoviePlayback({ url = "", scroll = 0, state: routeState = null } = {}) {
+  if (!androidSectionsEnabled() || !viewActive("watch")) return;
+  let target;
+  try { target = new URL(url, window.location.origin); } catch { return; }
+  const params = target ? new URLSearchParams(target.search) : null;
+  if (!target || target.origin !== window.location.origin || target.pathname !== VIEW_ROUTES.title
+    || params.get("type") !== "movie" || params.has("f") || params.has("item")
+    || !(/^tt\d{5,12}$/.test(params.get("id") || "") || Boolean(params.get("key")))) return;
+  failedAndroidMoviePlaybackRoute = {
+    url: `${target.pathname}${target.search}${target.hash}`, search: target.search,
+    scroll: Math.max(0, Number(scroll) || 0), state: routeState,
+    fromFailedPlay: true, recordedAt: Date.now(),
+  };
+}
+
 export function rememberWatchSelection(libraryId, fileIndex) {
   if (!libraryId || !Number.isInteger(Number(fileIndex))) return;
   try {
@@ -64,18 +126,14 @@ export function rememberWatchSelection(libraryId, fileIndex) {
 function lastWatchSelection() {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(LAST_WATCH_SELECTION_KEY) || "null"); } catch {}
-  const candidates = [saved, ...state.library.filter((entry) => entry.lastPlayedAt)
+  const candidates = [saved, ...state.library.filter((entry) => entry?.lastPlayedAt)
     .sort((a, b) => Number(b.lastPlayedAt) - Number(a.lastPlayedAt))
     .map((entry) => ({ libraryId: entry.id, fileIndex: entry.lastPlayedFileIndex }))];
   for (const candidate of candidates) {
-    const entry = libraryEntryById(candidate?.libraryId);
-    if (candidate?.fileIndex === null || candidate?.fileIndex === undefined || candidate?.fileIndex === "") continue;
-    const fileIndex = Number(candidate?.fileIndex);
-    const episode = entry?.episodes?.find((item) => Number(item.fileIndex) === fileIndex);
-    // Older Library snapshots may contain the source but no chapter listing.
-    // Torrent resolution can still reopen the selected file by its saved index.
-    if (entry?.magnet && Number.isInteger(fileIndex) && fileIndex >= 0)
-      return { entry, episode: episode || { fileIndex } };
+    // Use the same strict saved-file admission as explicit Library playback.
+    // Do not coerce false, empty or malformed legacy selectors into file zero.
+    const selected = captureSavedPlaybackSelection(state.library, candidate?.libraryId, candidate?.fileIndex);
+    if (selected) return selected;
   }
   return null;
 }
@@ -89,6 +147,16 @@ export function restoreLastWatchOnVisit() {
   if ((typeof POPUP_HANDOFF !== "undefined" && POPUP_HANDOFF) || !watchRestoreReady
     || watchRestoreSucceeded || watchRestoreAttempt || !viewActive("watch")
     || state.currentSource?.kind !== "idle" || watchPendingSelection || playbackIntentOwner.hasPendingSelection()) return;
+  if (nativeRecoveryFragment !== null) {
+    watchRestoreSucceeded = true; // Consume before reentering switchView.
+    // A genuine selection during Library hydration supersedes the document's
+    // native receipt even if that selection later failed before adoption.
+    if (playbackIntentOwner.current()) return;
+    let receipt = null;
+    try { receipt = JSON.parse(decodeURIComponent(nativeRecoveryFragment)); } catch {}
+    restoreNativeWatchRecovery(receipt);
+    return;
+  }
   const target = lastWatchSelection();
   if (!target) return;
   // Restore-in-flight and successful one-shot consumption are independent.
@@ -107,7 +175,7 @@ export function restoreLastWatchOnVisit() {
   };
   let pending;
   try {
-    pending = playLibraryEpisode(target.entry.id, Number(target.episode.fileIndex), {
+    pending = playLibraryEpisode(target.pin.libraryId, target.pin.index, {
       resumeAtSeconds: atMs / 1000,
       onIntentStarted: (intent) => { attempt.intent = intent; },
       onLoadRequest: (loadId) => { attempt.loadId = loadId; },
@@ -128,18 +196,102 @@ export function restoreLastWatchOnVisit() {
 
 export function viewFromLocation() {
   const pathname = window.location.pathname.replace(/\/$/, "") || "/";
+  // Retired Android preview pages are noninteractive placeholders. A bookmarked
+  // or restored /books or /learning URL reopens the working Watch catalog.
+  if (androidSectionsEnabled() && (pathname === "/books" || pathname === "/learning")) return "home";
   return ROUTE_VIEWS[pathname] || (pathname === "/tests" ? "test" : "home");
 }
 
+// Android's Watch tab is the existing catalog AND playback destination, not
+// another router view. Determine the selected bottom tab from the real route,
+// including cold /title loads and Back/Forward, rather than a stale prior tab.
+function androidNavigationView(view) {
+  if (view === "home" || view === "watch" || view === "calendar") return "watch";
+  if (view === "comics" || view === "comic" || VIEW_ROUTES[view] === "/comics") return "comics";
+  if (view === "title") {
+    const params = new URLSearchParams(window.location.search);
+    const feature = String(params.get("f") || "").toLowerCase();
+    const section = String(params.get("section") || "").toLowerCase();
+    return feature === "comics" || section === "manga" || section === "comics" ? "comics" : "watch";
+  }
+  return clientFeatures.navFor(view) || view;
+}
+
+// Only a Settings detour originating on the actual player returns there.
+export function androidWatchTabDestination() {
+  return androidSectionsEnabled() && viewActive("settings") && androidWatchSettingsOrigin
+    ? "watch" : "home";
+}
+
 export function switchView(view, { historyMode = "push", restoreScroll = false, query } = {}) {
+  const androidSections = androidSectionsEnabled();
+  // This check MUST precede search dismissal, player cleanup, scroll saves and
+  // history writes: disabled future destinations have zero navigation effects.
+  if (androidSections && (view === "books" || view === "learning")) return;
+  // Old preview deep links are replaced, never added to the Back stack. This
+  // also handles a browser history traversal to one of those old entries.
+  if (androidSections && ["/books", "/learning"].includes(window.location.pathname.replace(/\/$/, ""))) {
+    historyMode = "replace";
+    restoreScroll = false;
+  }
   if (!learningEnabled && ["study", "review", "test"].includes(view)) view = "home";
+  const leavingSettings = androidSections && viewActive("settings") && view !== "settings";
+  // A departure, a replacement, or a traversal into Settings never inherits
+  // the previous entry's authorization. Only the actual push below creates it.
+  if (view !== "settings" || historyMode !== "push") androidSettingsBackEntry = null;
+  let authorizeSettingsBack = false;
+  if (androidSections && view === "settings" && historyMode === "push" && !viewActive("settings")) {
+    // Settings is a sibling route, not the Watch root. Keep the exact
+    // originating movie URL (including its key/query) for Android Back.
+    androidMovieSettingsOrigin = currentAndroidMovieTitleRoute()
+      || (viewActive("watch") && failedAndroidMoviePlaybackRoute
+        && Date.now() - failedAndroidMoviePlaybackRoute.recordedAt < 20 * 60_000
+        ? failedAndroidMoviePlaybackRoute : null);
+    androidWatchSettingsOrigin = viewActive("watch") && !androidMovieSettingsOrigin;
+    authorizeSettingsBack = Boolean(
+      (viewActive("watch") && window.location.pathname === VIEW_ROUTES.watch)
+      || (androidMovieSettingsOrigin && !androidMovieSettingsOrigin.fromFailedPlay
+        && viewActive("title") && window.location.pathname === VIEW_ROUTES.title)
+    );
+    failedAndroidMoviePlaybackRoute = null;
+  }
+  if (leavingSettings && historyMode === "none" && androidMovieSettingsOrigin
+    && (view === "home" && [VIEW_ROUTES.home, "/"].includes(window.location.pathname)
+      || view === "watch" && androidMovieSettingsOrigin.fromFailedPlay
+        && window.location.pathname === VIEW_ROUTES.watch)) {
+    // Some Android WebView history stacks expose an older /home entry when
+    // native Back skips a pushState title entry. Restore that exact title
+    // *in-place*, never push another entry or change an unrelated destination.
+    window.history.replaceState(androidMovieSettingsOrigin.state || { view: "title" },
+      "", androidMovieSettingsOrigin.url);
+    view = "title";
+    restoreScroll = true;
+  }
+  if (leavingSettings && androidMovieSettingsOrigin) {
+    if (view === "title" && window.location.pathname === VIEW_ROUTES.title
+      && window.location.search === androidMovieSettingsOrigin.search)
+      viewScroll.set(`title${androidMovieSettingsOrigin.search}`, androidMovieSettingsOrigin.scroll);
+    androidMovieSettingsOrigin = null;
+  }
+  if (leavingSettings && androidWatchSettingsOrigin) {
+    if (historyMode === "none" && view === "home" && [VIEW_ROUTES.home, "/"].includes(window.location.pathname)) {
+      window.history.replaceState({ view: "watch" }, "", VIEW_ROUTES.watch);
+      view = "watch";
+      restoreScroll = true;
+    }
+    androidWatchSettingsOrigin = false;
+  }
+  if (androidSections && failedAndroidMoviePlaybackRoute && view !== "settings"
+    && (view !== "watch" || viewActive("watch"))) failedAndroidMoviePlaybackRoute = null;
   if (catalogSearchIsOpen()) closeCatalogSearch();
   if (view === "watch") clearManualFloating();
   if (!VIEW_ROUTES[view]) view = "home";
   const settingsReturn = $("#settings-return-title");
-  const fromTitle = view === "settings" && viewActive("title") && historyMode === "push"
+  // Android returns from Settings through its own Back handling (below), not this button.
+  const fromTitle = !androidSections && view === "settings" && viewActive("title") && historyMode === "push"
     && window.location.pathname === "/title";
-  const origin = movieReturnOrigin;
+  // The desktop movie-return flow; Android uses its own Settings Back (above).
+  const origin = androidSections ? null : movieReturnOrigin;
   const enteringMovieWatch = Boolean(origin && !origin.enteredWatch && view === "watch"
     && viewActive("title") && historyMode === "push"
     && origin.url === window.location.pathname + window.location.search + window.location.hash
@@ -157,20 +309,43 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   if (enteringMovieWatch) origin.enteredWatch = true;
   else if (!(view === "watch" && viewActive("watch") && historyMode === "push")) movieReturnOrigin = null;
   if (view !== "title" && viewActive("title")) retireTitleMovieSelection();
-  updateFloatingPlayback(view);
-  stopPlaybackIfHiddenAfterNavigation(view);
+  // A Watch -> Settings detour owns suspension before any new automatic
+  // floating/PiP handoff. Starting one here sets the floating/pending exemption
+  // and bypasses the settled decoder's exact pause ticket. Existing explicit
+  // floating surfaces are still exempt in stopPlaybackIfHiddenAfterNavigation.
+  const preserveSettingsPlayback = authorizeSettingsBack && androidWatchSettingsOrigin && view === "settings";
+  if (!preserveSettingsPlayback) updateFloatingPlayback(view);
+  const returningSettingsPlayback = leavingSettings && view === "watch" && androidSettingsPlaybackDetour;
+  const retiringSettingsPlayback = androidSettingsPlaybackDetour && !returningSettingsPlayback
+    && (leavingSettings || (view === "settings" && historyMode !== "push"));
+  if (retiringSettingsPlayback) {
+    androidSettingsPlaybackDetour = false;
+    if (finishWatchSettingsDetour({ resume: false }))
+      stopPlaybackIfHiddenAfterNavigation(view, { retiringSettingsPlayback: true });
+  }
+  if (stopPlaybackIfHiddenAfterNavigation(view, {
+    preserveSettingsPlayback,
+  })) {
+    androidSettingsPlaybackDetour = true;
+    // An adopted real player has already satisfied the one-shot Watch restore.
+    // Clearing its downloads in Settings must not start a generic last source.
+    watchRestoreSucceeded = true;
+  }
   // The hidden, paused Watch view must not keep refreshing the torrent's
   // 30-minute server TTL. Resume the heartbeat only while Watch is visible;
   // floating playback is deliberately exempt from the hidden-page pause.
   if (view === "watch" && state.currentSource?.sessionId && !state.transferStatsTimer)
     startTransferStats(state.currentSource.sessionId);
   if (view !== "watch") {
+    if (typeof clearNativeWatchSelection === "function") clearNativeWatchSelection();
     clearAutoNext();
     closePlayerPopovers();
     if ($("#player-subtitle-dialog")?.open) $("#player-subtitle-dialog").close();
     phonePlayerNavigationHook?.();
   }
-  if (lastViewKey) viewScroll.set(lastViewKey, window.scrollY);
+  // Capture the old route's scroll before changing which view is visible.
+  const previousScrollY = window.scrollY;
+  if (lastViewKey) viewScroll.set(lastViewKey, previousScrollY);
   if (view !== "home" && state.homeLoaded && $("#view-home")?.classList.contains("is-active")) {
     saveHomePlace();
   }
@@ -180,11 +355,40 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   $(".app-shell")?.setAttribute("data-active-view", view);
   paintAppUpdateCard();
   const topbarLabel = $("#app-topbar-view-label");
-  if (topbarLabel) topbarLabel.textContent = t(({ home: "Home", watch: "Watch", library: "Library", calendar: "Calendar", study: "Study", review: "Review", test: "Tests", settings: "Settings", title: "Library" })[view] || clientFeatures.viewLabel(view));
+  const sectionLabel = androidSections && (view === "home" || view === "watch") ? "Watch"
+    : androidSections && view === "title" ? (androidNavigationView(view) === "comics" ? "Comics" : "Watch")
+    : ({ home: "Home", watch: "Watch", library: "Library", calendar: "Calendar", study: "Study", review: "Review", test: "Tests", settings: "Settings", title: "Library" })[view] || clientFeatures.viewLabel(view);
+  if (topbarLabel) {
+    // The same label is the i18n source of truth; no mutation observer is
+    // necessary and language changes cannot restore an obsolete Android name.
+    if (androidSections) topbarLabel.setAttribute("data-i18n", sectionLabel);
+    topbarLabel.textContent = t(sectionLabel);
+  }
+  if (androidSections) {
+    // These headings are announced even when visually hidden. Keep their i18n
+    // keys aligned, so a later language change cannot restore "Home".
+    const homeHeading = $("#home-heading");
+    if (homeHeading) {
+      homeHeading.setAttribute("data-i18n", "Watch");
+      homeHeading.textContent = t("Watch");
+    }
+    const homeButton = $("#section-home-button");
+    if (homeButton) {
+      homeButton.setAttribute("data-i18n-aria-label", "Watch");
+      homeButton.setAttribute("data-i18n-title", "Watch");
+      homeButton.setAttribute("aria-label", t("Watch"));
+      homeButton.title = t("Watch");
+    }
+  }
   if ($(".app-shell")?.classList.contains("sidebar-expanded")) setSidebarExpanded(false, { persist: false });
-  if (view !== "title") {
-    const navView = clientFeatures.navFor(view) || view;
-    $$(".nav-btn").forEach((button) => button.classList.toggle("is-active", button.dataset.view === navView));
+  if (view !== "title" || androidSections) {
+    const navView = androidSections ? androidNavigationView(view) : clientFeatures.navFor(view) || view;
+    $$(".nav-btn").forEach((button) => {
+      const selected = button.dataset.view === navView;
+      button.classList.toggle("is-active", selected);
+      if (androidSections && selected) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    });
   }
   // Feature views with keepQuery: a sidebar click (push without a query) opens
   // the bare route, internal navigation passes { query }, reload and Back keep it.
@@ -199,9 +403,15 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   // and the explicit Settings return both reach the original title directly.
   if (failedMovieSettings) window.history.replaceState({ view, titleReturn }, "", route);
   else if (historyMode === "replace") window.history.replaceState({ view }, "", route);
-  else if (historyMode === "push" && here !== route)
-    window.history.pushState(titleReturn ? { view, titleReturn }
+  else if (historyMode === "push" && here !== route) {
+    if (authorizeSettingsBack) {
+      // Android: only this Settings entry may answer the app's Back (handleAndroidSettingsBack).
+      const id = ++androidSettingsBackSerial;
+      window.history.pushState({ view, lvlAndroidSettingsBack: id }, "", route);
+      androidSettingsBackEntry = { id, href: window.location.href, pending: false };
+    } else window.history.pushState(titleReturn ? { view, titleReturn }
       : enteringMovieWatch ? { view, movieOriginId: origin.id } : { view }, "", route);
+  }
   if (settingsReturn) {
     const saved = view === "settings" ? window.history.state?.titleReturn : null;
     settingsReturn.hidden = !saved || typeof saved.url !== "string" || !saved.url.startsWith("/title?");
@@ -221,12 +431,12 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
       && Number.isFinite(saved.scroll) && saved.scroll >= 0;
     const top = exact ? saved.scroll : viewScroll.get(lastViewKey) || 0;
     requestAnimationFrame(() => window.scrollTo({ top, behavior: "instant" }));
-  } else if (previousKey && previousKey !== lastViewKey) {
+  } else if (previousKey && previousKey !== lastViewKey && previousScrollY !== 0) {
     window.scrollTo({ top: 0, behavior: "instant" });
   }
   if (view === "library") {
     renderLibrary();
-    void loadHomeCatalog();
+    void loadHomeCatalog({ skipFreshLibraryRecommendations: true });
   }
   if (view === "calendar") calendarUi.activate();
   else calendarUi.deactivate();
@@ -235,7 +445,11 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
     renderSettings();
   }
   if (view === "home") void loadHomeCatalog();
-  if (view === "watch") restoreLastWatchOnVisit();
+  if (returningSettingsPlayback) {
+    androidSettingsPlaybackDetour = false;
+    // The Watch DOM and its actual route are active before any playback request.
+    finishWatchSettingsDetour({ resume: true });
+  } else if (view === "watch") restoreLastWatchOnVisit();
 }
 
 // The phone popover state lives in the app shell, not the router. Register its

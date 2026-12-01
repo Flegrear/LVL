@@ -283,7 +283,7 @@ function streamMetaParts(stream, sizeDetail = "") {
   ].filter(Boolean);
 }
 
-export function catalogStreamRowMarkup(stream, index, { seriesKey = null, compact = false, contentType = null, requestSerial = null, moviePlay = false } = {}) {
+export function catalogStreamRowMarkup(stream, index, { seriesKey = null, compact = false, contentType = null, requestSerial = null, moviePlay = false, playOnly = false } = {}) {
   const releaseName = String(stream.title || "Torrent source").split("\n")[0];
   const kind = catalogSourceKindPresentation({ ...stream, contentType: contentType || stream.contentType });
   const isMovie = (contentType || stream.contentType) === "movie";
@@ -295,8 +295,10 @@ export function catalogStreamRowMarkup(stream, index, { seriesKey = null, compac
       ${metaMarkup([isMovie ? "" : kind.label, ...streamMetaParts(stream, size)])}
       ${streamProviderBadges(stream)}
     </div>
-    <div class="catalog-stream-actions">${isMovie && moviePlay ? buttonMarkup({ label: "Play", variant: "primary", size: "sm", icon: "play", className: "catalog-play-movie" }) : ""}
-    ${isMovie && sourceInLibrary(stream)
+    <div class="catalog-stream-actions">${isMovie && moviePlay && !playOnly ? buttonMarkup({ label: "Play", variant: "primary", size: "sm", icon: "play", className: "catalog-play-movie" }) : ""}
+    ${isMovie && moviePlay && playOnly
+      ? buttonMarkup({ label: "Play", variant: index === 0 ? "primary" : "secondary", size: "sm", icon: "play", className: "catalog-add-stream" })
+      : isMovie && sourceInLibrary(stream)
       ? buttonMarkup({ label: "Added", variant: "ghost", size: "sm", icon: "check", className: "catalog-add-stream", attrs: { disabled: true } })
       : buttonMarkup({ label: kind.action, variant: isMovie && moviePlay ? "secondary" : index === 0 ? "primary" : "secondary", size: "sm", icon: "plus", className: "catalog-add-stream" })}</div>
   </article>`;
@@ -503,7 +505,7 @@ export let manualCatalogPlaybackId = 0;
 // a Library entry that holds only that file (packs included). With play, starts it right away.
 export async function addCatalogChapterSource(view, chapter, stream, {
   play = false, button = null, quiet = false, stillCurrent = null,
-  onPlaybackStart = null, parentIntent = null,
+  onPlaybackStart = null, parentIntent = null, qualityIntent = null,
 } = {}) {
   if (!stream?.magnet) throw new Error("This source did not provide a usable torrent hash.");
   // A direct source click is a root. A catalog/neighbor candidate must inherit
@@ -512,7 +514,7 @@ export async function addCatalogChapterSource(view, chapter, stream, {
     ? playbackIntentOwner.canContinue(parentIntent)
       ? { intent: parentIntent, root: false,
         metadataReservation: playbackSessionReservationOwner.begin(parentIntent, stream.magnet) } : null
-    : claimPlaybackIntent("catalog-source", { magnet: stream.magnet }) : null;
+    : claimPlaybackIntent("catalog-source", { magnet: stream.magnet, qualityIntent }) : null;
   if (play && !claimed) throw new DOMException("Playback selection changed", "AbortError");
   // Adding to Library without playing does not claim a playback selection, but
   // its metadata POST can still reuse a session owned by another operation.

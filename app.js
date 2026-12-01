@@ -3,7 +3,9 @@ import {
   setActiveTab,
 } from "./frontend/ui/ui.js";
 import { normalizeHomeCategory } from "./frontend/catalog/home-feed.js";
+import { androidSectionsEnabled } from "./frontend/phone/android-sections.js";
 import { installPlaybackTrace } from "./frontend/player/performance-trace.js";
+import { pauseWithReason } from "./frontend/player/pause-provenance.js";
 import { createRecsUi } from "./frontend/recommendations/recs-ui.js";
 import { ANILIST_STATUS_FILTERS } from "./frontend/anilist/anilist-library.js";
 import {
@@ -11,6 +13,7 @@ import {
 } from "./frontend/anilist/anilist-auto-client.js";
 import { readUnconfirmedAniListScore, resolveAniListScorePart } from "./frontend/anilist/anilist-score-sync.js";
 import { normalizeLearningLocale } from "./shared/settings/language-settings.js";
+import { verifiedSubtitleStreamReference } from "./shared/subtitles/subtitle-identity.js";
 import { createCalendarView } from "./frontend/calendar/calendar-view.js";
 import { installUiI18n, registerUiTranslations, t } from "./frontend/ui/ui-i18n.js";
 import { installSeeMore } from "./frontend/ui/see-more.js";
@@ -24,9 +27,10 @@ import {
 import { $, $$, setToolStatus } from "./frontend/app/dom.js";
 import { fetchJson, postJson } from "./frontend/app/http.js";
 import {
-  activeSidebarLauncher, navigateWatchToLibrary, restoreLastWatchOnVisit, setSidebarExpanded,
+  activeSidebarLauncher, androidWatchTabDestination, handleAndroidSettingsBack, navigateWatchToLibrary, restoreLastWatchOnVisit, setSidebarExpanded,
   registerPhonePlayerNavigationHook, switchView, viewActive, viewFromLocation,
 } from "./frontend/app/navigation.js";
+import { registerAndroidSettingsBackHandler } from "./frontend/phone/android-bridge.js";
 import { closePopupMenu, openMenuState, openPopupMenu, wirePopupMenu } from "./frontend/ui/popup-menu.js";
 import { registerOverlayOwner } from "./frontend/ui/overlay-host.js";
 import { createPendingSelection } from "./frontend/ui/pending-selection.js";
@@ -51,11 +55,11 @@ import {
   wirePlayerVideoEvents, wireSourceFrameGate, usesDesktopPlayerControls,
 } from "./frontend/player/player-core.js";
 import {
-  activeTrack, applyLanguagePreferencesToTracks, currentSourceTracks, preferredSourceTracks,
+  activeTrack, applyLanguagePreferencesToTracks, currentSourceTracks,
 } from "./frontend/player/player-tracks.js";
 import {
   closePlayerPopovers, openPlayerSubtitleManager, renderPlayerAudioMenu, renderPlayerSourceMenu,
-  renderPlayerSubtitleMenu, togglePlayerSubtitleMenu,
+  refreshOpenPlayerSubtitleMenu, renderPlayerSubtitleMenu, togglePlayerSubtitleMenu,
 } from "./frontend/player/player-menus.js";
 import {
   cuePlaybackMs, currentCueIndex, renderSubtitles, renderTracks, seekTo, subtitleRenderMemo,
@@ -81,10 +85,10 @@ import {
   finishPopupWindow, FLOAT_AUTO_KEY, popupHost, refreshPopupAvailability, siteFloatEdge,
   startPopupPlayback, updateFloatingControls, warmPopupPlayer, wireFloatingFrame, wireFloatingPlayer,
 } from "./frontend/player/floating-player.js";
-import { openMagnetDialog, resolveMagnet, wireLocalVideoInput } from "./frontend/player/torrent-playback.js";
+import { openMagnetDialog, playbackLoadRequestId, resolveMagnet, wireLocalVideoInput } from "./frontend/player/torrent-playback.js";
 import { createTimelineScrubController } from "./frontend/player/phone-seek-input.js";
 import { createOverlayEscapeCoordinator } from "./frontend/player/overlay-escape.js";
-import { registerPhonePlayerLifecycle } from "./frontend/player/phone-seek-lifecycle.js";
+import { registerPhonePlayerLifecycle, releaseAndroidTransportTouchFocus } from "./frontend/player/phone-seek-lifecycle.js";
 import { installPhonePlayerControls } from "./frontend/phone/player-controls.js";
 import {
   openTitleEpisodeContextMenu, openWatchEpisodeContextMenu, scrollWatchEpisodesOnWheel,
@@ -101,7 +105,7 @@ import {
 } from "./frontend/library/library-data.js";
 import {
   closeLibraryContextMenu, confirmLibraryRemoval, copyLibraryMagnet, customCoverDataUrl, handleLibraryCardAction,
-  isLibraryTitleMarkedWatched, LIBRARY_VIEW_KEY, libraryContextSeriesKey, mountDesktopLibraryMagnetSearch, openLibraryContextMenu,
+  isLibraryTitleMarkedWatched, LIBRARY_VIEW_KEY, libraryContextSeriesKey, mountAndroidLibraryMagnetSearch, mountDesktopLibraryMagnetSearch, openLibraryContextMenu,
   openLibraryRemoveDialog, renderLibrary, saveLibraryView, setLibrarySeasonWatched,
   setLibraryTitleWatched, wireLibraryRemoveDialog,
 } from "./frontend/library/library-page.js";
@@ -343,6 +347,23 @@ const player$ = selector => frame?.querySelector?.(selector) || $(selector);
 // existing typed closePopupMenu focus and ownership contract.
 const overlayEscape = createOverlayEscapeCoordinator({
   window, document,
+  // These are precisely the membership attributes read by candidates below.
+  // Ordinary playback class/hidden mutations (captions, chapters, controls,
+  // progress) cannot open a new overlay. Escape and click still refresh
+  // synchronously; current owners are always rechecked by the coordinator.
+  isCandidateMutation: ({ target, attributeName }) => {
+    if (attributeName === "open")
+      return target.matches?.("dialog, #title-hero .title-rating-wrap") === true;
+    if (attributeName === "class")
+      return target.matches?.(".app-shell, #title-hero .title-rating-wrap") === true;
+    if (attributeName === "hidden")
+      return target === openMenuState?.menu || [
+        "app-notifications-popover", "catalog-search-shell", "player-source-menu",
+        "player-audio-menu", "player-subtitle-menu", "player-speed-menu",
+        "phone-player-more-panel",
+      ].includes(target.id);
+    return false;
+  },
   candidates: () => [
     ...[...document.querySelectorAll("dialog[open]")].map((node) => ({
       node, active: true, native: true, register: false, dismiss: () => node.close(),
@@ -438,10 +459,11 @@ export const audioSync = { key: "", generation: 0, windows: [], caches: new Map(
 
 // Lines of the base-language track that belong with a cue of another track, in video time.
 export const pairedCueMemo = new Map();
-export function renderSubtitleWorkspace() {
+export function renderSubtitleWorkspace(options = {}) {
   renderTracks();
   renderSubtitles();
   updatePlayerPreferenceButtons();
+  if (options.refreshCaptionMenu !== false) refreshOpenPlayerSubtitleMenu();
 }
 
 export function renderAll() {
@@ -610,7 +632,28 @@ export function empty(title, copy) {
 
 wireLocalVideoInput();
 
-$("#subtitle-input").addEventListener("change", (event) => handleSubtitleFiles([...event.target.files]));
+let subtitleFilePickerOwner = null;
+function captureSubtitleFileOwner() {
+  return { source: state.currentSource, loadId: playbackLoadRequestId };
+}
+function subtitleFileOwnerCurrent(owner) {
+  return Boolean(owner && state.currentSource === owner.source && playbackLoadRequestId === owner.loadId);
+}
+function importOwnedSubtitleFiles(files, owner) {
+  if (!files.length || !subtitleFileOwnerCurrent(owner)) return;
+  void handleSubtitleFiles(files).catch((error) => {
+    if (subtitleFileOwnerCurrent(owner))
+      $("#media-status").textContent = error.message || "Couldn't read that subtitle file";
+  });
+}
+$("#subtitle-input").addEventListener("cancel", () => { subtitleFilePickerOwner = null; });
+$("#subtitle-input").addEventListener("change", (event) => {
+  const owner = subtitleFilePickerOwner;
+  subtitleFilePickerOwner = null;
+  const files = [...event.target.files];
+  event.target.value = "";
+  importOwnedSubtitleFiles(files, owner);
+});
 $("#magnet-form").addEventListener("submit", resolveMagnet);
 // Both entry points reuse the same non-modal live search panel and results.
 $("#catalog-search-form").addEventListener("submit", searchCatalogTitles);
@@ -644,14 +687,17 @@ $("#catalog-search-shell")?.addEventListener("keydown", (event) => {
 });
 document.addEventListener("pointerdown", (event) => {
   if (!catalogSearchIsOpen()) return;
-  if (event.target.closest("#catalog-search-shell, #home-search-title, #section-search-title")) return;
+  // The Android header magnifier is a real search opener too. Treating its
+  // pointerdown as outside dismisses a focused input before the following
+  // click reopens it, which can drop the soft keyboard and search draft.
+  if (event.target.closest("#catalog-search-shell, #home-search-title, #section-search-title, #phone-top-search")) return;
   closeCatalogSearch();
 });
 $("#home-open-library")?.addEventListener("click", () => switchView("library"));
 $("#section-open-library")?.addEventListener("click", () => switchView("library"));
 $("#sidebar-brand-link")?.addEventListener("click", () => {
   if (viewActive("home")) window.scrollTo({ top: 0, behavior: "instant" });
-  switchView("home");
+  switchView(androidWatchTabDestination());
 });
 const RANDOM_SOURCE_KEY = "lvl-random-source";
 export let randomSource = localStorage.getItem(RANDOM_SOURCE_KEY) === "anything" ? "anything" : "recommended";
@@ -674,6 +720,14 @@ bindTabs($("#home-tabs"), {
     ++animeBrowser.openRequestId;
     window.clearTimeout(animeBrowserPrefetchTimer);
     if (catalogSearchIsOpen()) closeCatalogSearch();
+    // The Android Video catalog has only All / Movies / TV Shows / Anime.
+    // The former Comics Home tab is now the separate Comics destination,
+    // backed by its existing content; desktop keeps the original tab.
+    if (androidSectionsEnabled() && value === "comics") {
+      if (ROUTE_VIEWS["/comics"]) switchView(ROUTE_VIEWS["/comics"]);
+      else { homeBrowseCategory = "all"; setActiveTab($("#home-tabs"), "all"); renderHome(); }
+      return;
+    }
     homeBrowseCategory = typeof clientFeatures !== "undefined" && clientFeatures.homeCategoryIds.includes(value)
       ? value : normalizeHomeCategory(value);
     localStorage.setItem("blackline-home-filter", homeBrowseCategory);
@@ -826,8 +880,8 @@ window.addEventListener("resize", () => {
 });
 $("#title-progress")?.addEventListener("click", (event) => { void handleTitleAniListLink(event); });
 $("#title-main")?.addEventListener("click", handleTitleMainClick);
-$("#library-add-magnet").addEventListener("click", () => {
-  openMagnetDialog();
+$("#library-add-magnet")?.addEventListener("click", () => {
+  if (!androidSectionsEnabled()) openMagnetDialog();
 });
 
 wireFloatingPlayer();
@@ -947,13 +1001,80 @@ $("#subtitle-preview-rotate")?.addEventListener("click", () => {
 });
 (() => {
   const page = $("#view-library");
+  const androidLibrary = androidSectionsEnabled();
+  const booksTab = $("#library-filter-books-unavailable");
+  if (androidLibrary) {
+    // Feature tabs are installed before this wiring. Books follows Comics and
+    // is always disabled, with no route, filter value or corresponding view.
+    if (booksTab) { booksTab.hidden = false; $("#library-filter")?.append(booksTab); }
+    const list = $("#library-status-filter");
+    const menu = $("#library-status-menu");
+    if (list && menu) menu.append(list); // One existing status list for every tab.
+    const picker = $("#library-status-picker");
+    if (picker) picker.hidden = false;
+    // Android picks the status from its menu; the desktop Status select isn't used here.
+    $("#library-status-select")?.closest("label")?.remove();
+    const add = $("#library-add-magnet");
+    if (add) add.hidden = true;
+  } else {
+    if (booksTab) booksTab.hidden = true;
+    // Preserve desktop's original toolbar, tab order and sidebar.
+    const toolbar = page?.querySelector(".lib-toolbar");
+    if (toolbar) toolbar.prepend($("#library-filter"));
+  }
+  // Android has its own magnet search; every other window uses the desktop one.
+  const magnetSearch = androidLibrary ? mountAndroidLibraryMagnetSearch() : mountDesktopLibraryMagnetSearch();
+  const statusPicker = $("#library-status-picker");
+  const statusTrigger = $("#library-status-trigger");
+  const statusMenu = $("#library-status-menu");
+  const closeStatusMenu = (restoreFocus = false) => {
+    if (!statusMenu || statusMenu.hidden) return;
+    statusMenu.hidden = true;
+    statusTrigger?.setAttribute("aria-expanded", "false");
+    if (restoreFocus) statusTrigger?.focus({ preventScroll: true });
+  };
+  if (androidLibrary && statusTrigger && statusMenu) {
+    statusTrigger.addEventListener("click", () => {
+      const opening = statusMenu.hidden;
+      statusMenu.hidden = !opening;
+      statusTrigger.setAttribute("aria-expanded", String(opening));
+      if (opening) (statusMenu.querySelector('[data-library-status][aria-pressed="true"]')
+        || statusMenu.querySelector("[data-library-status]"))?.focus({ preventScroll: true });
+    });
+    statusMenu.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeStatusMenu(true);
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+      const options = [...statusMenu.querySelectorAll("[data-library-status]")];
+      if (!options.length) return;
+      event.preventDefault();
+      const at = options.indexOf(document.activeElement);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? options.length - 1
+        : (at + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+      options[next]?.focus({ preventScroll: true });
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (!statusMenu.hidden && !statusPicker?.contains(event.target)) closeStatusMenu();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !statusMenu.hidden) {
+        event.preventDefault();
+        closeStatusMenu(true);
+      }
+    });
+    new MutationObserver(() => {
+      if (!viewActive("library")) closeStatusMenu();
+    }).observe(page, { attributes: true, attributeFilter: ["class"] });
+  }
   page?.addEventListener("click", handleLibraryCardAction);
   page?.addEventListener("contextmenu", (event) => {
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
     const holder = target?.closest("#library-list [data-series-key], #library-continue [data-series-key]");
     if (holder) openLibraryContextMenu(event, holder.dataset.seriesKey, { anchor: holder });
   });
-  const magnetSearch = mountDesktopLibraryMagnetSearch();
   bindTabs($("#library-filter"), {
     onChange: (value) => {
       if (catalogSearchIsOpen()) closeCatalogSearch();
@@ -978,8 +1099,10 @@ $("#subtitle-preview-rotate")?.addEventListener("click", () => {
   let searchTimer = 0;
   $("#library-search")?.addEventListener("input", (event) => {
     window.clearTimeout(searchTimer);
-    if (libraryView.filter !== "comics" && magnetSearch.input(event.target.value)) {
-      libraryView.query = ""; renderLibrary(); return;
+    if (libraryView.filter !== "comics" && magnetSearch?.input(event.target.value)) {
+      libraryView.query = "";
+      renderLibrary();
+      return;
     }
     searchTimer = window.setTimeout(() => {
       libraryView.query = event.target.value.trim();
@@ -1002,6 +1125,7 @@ $("#subtitle-preview-rotate")?.addEventListener("click", () => {
     libraryView.status = button.dataset.libraryStatus;
     saveLibraryView();
     renderLibrary();
+    if (androidLibrary) closeStatusMenu(true);
   });
   const moreButton = $("#library-more");
   const moreMenu = $("#library-more-menu");
@@ -1068,9 +1192,11 @@ $("#sync-subtitles")?.addEventListener("click", async () => {
   const statusAtClick = $("#media-status");
   const pendingStatus = "Lining up tracks…";
   statusAtClick.textContent = pendingStatus;
-  const ownsPendingStatus = () => clickSerial === subtitleSyncClickStatusSerial
-    && $("#media-status") === statusAtClick && statusAtClick.textContent === pendingStatus;
   const sourceAtClick = state.currentSource;
+  const loadIdAtClick = playbackLoadRequestId;
+  const ownsPendingStatus = () => clickSerial === subtitleSyncClickStatusSerial
+    && state.currentSource === sourceAtClick && playbackLoadRequestId === loadIdAtClick
+    && $("#media-status") === statusAtClick && statusAtClick.textContent === pendingStatus;
   const sourceKeyAtClick = [sourceAtClick?.sessionId, sourceAtClick?.fileIndex,
     sourceAtClick?.sourceTag, sourceAtClick?.fileName, sourceAtClick?.episode?.code].join("|");
   const audioAtClick = state.selectedAudioTrack;
@@ -1082,7 +1208,7 @@ $("#sync-subtitles")?.addEventListener("click", async () => {
   const result = await alignCurrentSubtitleSet();
   const liveTracks = currentSourceTracks();
   if (clickSerial !== subtitleSyncClickStatusSerial || result?.stale
-    || state.currentSource !== sourceAtClick
+    || state.currentSource !== sourceAtClick || playbackLoadRequestId !== loadIdAtClick
     || [state.currentSource?.sessionId, state.currentSource?.fileIndex,
       state.currentSource?.sourceTag, state.currentSource?.fileName,
       state.currentSource?.episode?.code].join("|") !== sourceKeyAtClick
@@ -1100,7 +1226,12 @@ $("#sync-subtitles")?.addEventListener("click", async () => {
     statusAtClick.textContent = `Tracks lined up with ${reference?.label || "the best-timed track"}`;
   renderSubtitleWorkspace({ includeLearning: false });
 });
-$("#subtitle-add-file")?.addEventListener("click", () => $("#subtitle-input")?.click());
+$("#subtitle-add-file")?.addEventListener("click", () => {
+  const input = $("#subtitle-input");
+  if (!input) return;
+  subtitleFilePickerOwner = captureSubtitleFileOwner();
+  input.click();
+});
 $("#subtitle-dock-style")?.addEventListener("click", () => openSubtitleStyleDialog());
 (() => {
   const dock = $(".subtitle-dock");
@@ -1123,7 +1254,7 @@ $("#subtitle-dock-style")?.addEventListener("click", () => openSubtitleStyleDial
       $("#media-status").textContent = "Drop .srt or .vtt files";
       return;
     }
-    handleSubtitleFiles(files).catch((error) => { $("#media-status").textContent = error.message || "Couldn't read that subtitle file"; });
+    importOwnedSubtitleFiles(files, captureSubtitleFileOwner());
   });
 })();
 $("#subtitle-web-form").addEventListener("submit", searchWebSubtitles);
@@ -1238,7 +1369,7 @@ for (const launcher of [$("#app-sidebar-toggle"), $("#section-sidebar-toggle")])
   $("#sidebar-toggle")?.focus();
 });
 
-$("#section-home-button")?.addEventListener("click", () => switchView("home"));
+$("#section-home-button")?.addEventListener("click", () => switchView(androidWatchTabDestination()));
 
 $(".app-sidebar").addEventListener("click", (event) => {
   if (event.target.closest("button, input, #sidebar-toggle")) return;
@@ -1291,7 +1422,10 @@ frame.addEventListener("click", (event) => {
     hidePlayerControls();
     return;
   }
-  if (event.target.closest("#compat-controls")) schedulePlayerControlsHide();
+  if (event.target.closest("#compat-controls")) {
+    releaseAndroidTransportTouchFocus(event, playerChrome, frame.ownerDocument, Boolean(window.LvlAndroid));
+    schedulePlayerControlsHide();
+  }
 });
 
 video.addEventListener("timeupdate", () => {
@@ -1343,7 +1477,7 @@ video.addEventListener("ended", () => {
     if (!state.pendingSeek.streamInstalled) return;
     if (typeof transcodeStartAttempt !== "undefined" && transcodeStartAttempt?.fallbackToNative?.()) return;
     cancelTranscodeStart();
-    video.pause();
+    pauseWithReason(video, "priming-ended");
     setPlayerLoading(100, "Video synchronization unavailable",
       "The converted stream ended before the requested frame.", { error: true });
     return;
@@ -1465,8 +1599,77 @@ $("#player-volume").addEventListener("input", (event) => {
   setPlayerMutePreference(video.volume === 0);
   updateCompatControls();
 });
-$("#player-toggle-subs").addEventListener("click", togglePlayerSubtitleMenu);
-$("#floating-player-captions")?.addEventListener("click", togglePlayerSubtitleMenu);
+// A delegated click must belong to the rows actually rendered for this
+// playback load. A numeric stream index is not a cross-source identity.
+const captionMenuRows = new WeakMap();
+function validCaptionStreamIndex(value) {
+  return (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value)))
+    && Number.isSafeInteger(Number(value)) && Number(value) >= 0;
+}
+function captionMenuEmbeddedRow(scoped, source, stream) {
+  const rows = scoped.filter((track) => track.origin === "embedded"
+    && ((validCaptionStreamIndex(track.embeddedStreamIndex) && Number(track.embeddedStreamIndex) === stream)
+      || track.verifiedStreamReference?.streamIndex === stream));
+  if (rows.length > 1) return null;
+  const track = rows[0] || null;
+  const reference = track?.verifiedStreamReference;
+  const expected = verifiedSubtitleStreamReference(source, stream);
+  if (track && (!validCaptionStreamIndex(track.embeddedStreamIndex)
+    || Number(track.embeddedStreamIndex) !== stream
+    || (reference && (!expected || reference.schema !== expected.schema
+      || reference.mediaOwner !== expected.mediaOwner || reference.streamIndex !== stream)))) return null;
+  return { track };
+}
+function captureCaptionMenuRows(menu) {
+  const source = state.currentSource, probe = state.currentMediaProbe;
+  const loadId = playbackLoadRequestId;
+  const scoped = currentSourceTracks();
+  const buttons = [...menu.querySelectorAll("button")];
+  // Match the renderer's row order, including malformed values it coerces
+  // to integers. Those rows must not borrow a valid stream with the same
+  // displayed index (e.g. null and 0).
+  const renderedMeta = (probe?.subtitleTracks || []).filter((track) =>
+    track?.textBased && Number.isInteger(Number(track.streamIndex)));
+  const embeddedButtons = buttons.filter((button) => button.hasAttribute("data-caption-embedded"));
+  for (const button of buttons) {
+    captionMenuRows.delete(button);
+    const owner = { menu, source, probe, loadId, show: !button.classList.contains("is-active") };
+    if (button.hasAttribute("data-caption-customize")) owner.action = "customize";
+    else if (button.hasAttribute("data-caption-off")) owner.action = "off";
+    else if (button.hasAttribute("data-caption-track")) {
+      const rows = scoped.filter((track) => track.id === button.dataset.captionTrack);
+      if (rows.length !== 1 || rows[0].origin === "embedded") continue;
+      owner.action = "track";
+      owner.track = rows[0];
+      owner.trackId = button.dataset.captionTrack;
+    } else if (button.hasAttribute("data-caption-embedded")) {
+      if (!validCaptionStreamIndex(button.dataset.captionEmbedded)) continue;
+      const stream = Number(button.dataset.captionEmbedded);
+      const meta = renderedMeta[embeddedButtons.indexOf(button)];
+      if (embeddedButtons.length !== renderedMeta.length || !meta
+        || !validCaptionStreamIndex(meta.streamIndex) || Number(meta.streamIndex) !== stream) continue;
+      const candidates = (probe?.subtitleTracks || []).filter((track) => track?.textBased
+        && validCaptionStreamIndex(track.streamIndex) && Number(track.streamIndex) === stream);
+      const row = captionMenuEmbeddedRow(scoped, source, stream);
+      if (candidates.length !== 1 || candidates[0] !== meta || !row) continue;
+      owner.action = "embedded";
+      owner.stream = stream;
+      owner.meta = meta;
+      owner.track = row.track;
+    } else continue;
+    captionMenuRows.set(button, owner);
+  }
+}
+function toggleOwnedCaptionMenu(event) {
+  togglePlayerSubtitleMenu(event);
+  const menu = player$("#player-subtitle-menu");
+  if (menu && !menu.hidden) captureCaptionMenuRows(menu);
+}
+$("#player-subtitle-menu")?.addEventListener("lvl:caption-menu-rows", (event) => {
+  if (!event.currentTarget.hidden) captureCaptionMenuRows(event.currentTarget);
+});
+$("#player-toggle-subs").addEventListener("click", toggleOwnedCaptionMenu);
+$("#floating-player-captions")?.addEventListener("click", toggleOwnedCaptionMenu);
 // Keep the original player menus as the only action owners. Phone controls
 // manage touch dismissal and geometry without installing duplicate handlers.
 const phonePlayerUi = installPhonePlayerControls({
@@ -1483,39 +1686,46 @@ registerPhonePlayerNavigationHook(() => {
 });
 $("#player-subtitle-menu")?.addEventListener("click", (event) => {
   const button = event.target.closest("button");
-  if (!button) return;
-  if (button.hasAttribute("data-caption-customize")) { openPlayerSubtitleManager(); return; }
-  if (button.hasAttribute("data-caption-off")) {
+  const owner = button && captionMenuRows.get(button);
+  const menu = event.currentTarget;
+  if (!owner || owner.menu !== menu || menu.hidden || !menu.contains(button)
+    || state.currentSource !== owner.source || state.currentMediaProbe !== owner.probe
+    || playbackLoadRequestId !== owner.loadId) return;
+  if (owner.action === "customize") { openPlayerSubtitleManager(); return; }
+  const scoped = currentSourceTracks();
+  const setVisible = (track) => {
+    noteSubtitleVisibilityIntent();
+    if (owner.show && !state.subtitlesVisible) scoped.forEach((item) => { item.visible = false; });
+    track.visible = owner.show;
+    if (owner.show) state.subtitlesVisible = true;
+  };
+  if (owner.action === "off") {
     noteSubtitleVisibilityIntent();
     state.subtitlesVisible = false;
-  } else if (button.hasAttribute("data-caption-track")) {
-    const track = preferredSourceTracks().find((item) => item.id === button.dataset.captionTrack);
-    if (!track) return;
-    noteSubtitleVisibilityIntent();
-    const enabled = state.subtitlesVisible && track.visible;
-    if (!state.subtitlesVisible) currentSourceTracks().forEach((item) => { item.visible = false; });
-    track.visible = !enabled;
-    state.subtitlesVisible = true;
-  } else if (button.hasAttribute("data-caption-embedded")) {
-    const stream = Number(button.dataset.captionEmbedded);
-    const embedded = (state.currentMediaProbe?.subtitleTracks || []).find((item) =>
-      Number(item.streamIndex) === stream && item.textBased);
-    if (!embedded) return;
-    const imported = currentSourceTracks().find((item) => Number(item.embeddedStreamIndex) === stream);
-    // Partial or still-streaming subtitles can already be visible. Hide/Show
-    // must work immediately instead of starting another import and making the
-    // current lines unexpectedly disappear or reappear.
-    if (imported?.cues?.length) {
-      noteSubtitleVisibilityIntent();
-      const enabled = state.subtitlesVisible && imported.visible;
-      if (!state.subtitlesVisible) currentSourceTracks().forEach((item) => { item.visible = false; });
-      imported.visible = !enabled;
-      state.subtitlesVisible = true;
-    } else void importEmbeddedSubtitleTrack(embedded);
+  } else if (owner.action === "track") {
+    const rows = scoped.filter((track) => track.id === owner.trackId);
+    if (rows.length !== 1 || rows[0] !== owner.track || owner.track.origin === "embedded") return;
+    setVisible(owner.track);
+  } else if (owner.action === "embedded") {
+    const candidates = (state.currentMediaProbe?.subtitleTracks || []).filter((track) => track?.textBased
+      && validCaptionStreamIndex(track.streamIndex) && Number(track.streamIndex) === owner.stream);
+    const row = captionMenuEmbeddedRow(scoped, owner.source, owner.stream);
+    if (candidates.length !== 1 || candidates[0] !== owner.meta || !row
+      || (owner.track && row.track !== owner.track)) return;
+    // Honor what the user clicked even if extraction completed since render.
+    // Hide works for empty as well as partial or fully populated tracks.
+    if (row.track) {
+      setVisible(row.track);
+      if (owner.show && !row.track.cues?.length) void importEmbeddedSubtitleTrack(owner.meta);
+    } else if (owner.show) {
+      if (!state.subtitlesVisible) scoped.forEach((item) => { item.visible = false; });
+      void importEmbeddedSubtitleTrack(owner.meta);
+    } else return;
   } else return;
   refreshSubtitleClockForInteraction();
-  renderSubtitleWorkspace({ includeLearning: false });
+  renderSubtitleWorkspace({ includeLearning: false, refreshCaptionMenu: false });
   renderPlayerSubtitleMenu();
+  captureCaptionMenuRows(menu);
   clearPlayerControlsHideTimer();
 });
 $("#subtitle-manager-close")?.addEventListener("click", () => $("#player-subtitle-dialog")?.close());
@@ -1603,12 +1813,19 @@ $("#next-cue").addEventListener("click", () => { const i = currentCueIndex(); co
 $("#repeat-cue").addEventListener("click", () => { const i = currentCueIndex(); const cues = allPrimaryCues(); const track = activeTrack(); if (i >= 0) seekTo(cuePlaybackMs(cues[i], track)); });
 
 $$('.nav-btn').forEach((button) => button.addEventListener("click", () => {
-  if (["library", "calendar"].includes(button.dataset.view) && viewActive("watch")) {
-    void navigateWatchToLibrary(() => switchView(button.dataset.view));
-  } else switchView(button.dataset.view);
+  // Keep the actual /watch route for playback, restoration and direct links.
+  // The Android Watch button opens the catalog except after a Watch Settings detour.
+  const androidSections = androidSectionsEnabled();
+  const destination = androidSections && button.dataset.view === "watch" ? androidWatchTabDestination()
+    : androidSections && button.dataset.view === "comics" && ROUTE_VIEWS["/comics"]
+      ? ROUTE_VIEWS["/comics"] : button.dataset.view;
+  if (["library", "calendar"].includes(destination) && viewActive("watch")) {
+    void navigateWatchToLibrary(() => switchView(destination));
+  } else switchView(destination);
 }));
 if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
 window.addEventListener("popstate", () => switchView(viewFromLocation(), { historyMode: "none", restoreScroll: true }));
+if (window.LvlAndroid) registerAndroidSettingsBackHandler(window, handleAndroidSettingsBack);
 $("#dialog-close").addEventListener("click", () => $("#detail-dialog").close());
 
 $("#settings-base-language").addEventListener("change", (event) => renderLocaleOptions("#settings-base-locale", event.target.value, ""));

@@ -68,7 +68,7 @@ export async function newChapters({ entries, unitsFor, readSummary, fetchLatest,
   return out.sort((a, b) => Date.parse(b.chapter.publishedAt || 0) - Date.parse(a.chapter.publishedAt || 0));
 }
 
-// Workspace-only, opt-in chronological feed. The legacy Home shelf above is
+// Opt-in chronological feed for the Comics Updates views (desktop and Android). The legacy Home shelf above is
 // deliberately unchanged: it filters CURRENT/REPEATING and unread releases.
 // Here the caller supplies one bounded lookup per saved work; the shared
 // three-worker pool never fans out one request per title simultaneously.

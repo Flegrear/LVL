@@ -36,8 +36,8 @@ import { json, localRequestRejected, methodNotAllowed, readJsonBody } from "./ba
 import { addBuiltInAssets, PUBLIC_ASSETS, serveStatic } from "./backend/app/static-files.js";
 import { handleApi } from "./backend/app/api-routes.js";
 import {
-  evictTorrentSessionIfIdle, internalTorrentSource, removeTorrentSession,
-  retireOrphanTorrentDirectoryIfIdle, torrentSessionHasActiveBorrower,
+  evictTorrentSessionIfIdle, clearDownloadedTorrentSession, internalTorrentSource, removeTorrentSession,
+  retireOrphanTorrentDirectoryIfIdle, torrentSessionHasActiveBorrower, drainTorrentSourceBorrowers,
 } from "./backend/torrents/torrent-sessions.js";
 import { emitProgressiveReady } from "./backend/streaming/torrent-stream.js";
 import { isVideoConversionAvailable } from "./backend/streaming/transcode.js";
@@ -123,8 +123,9 @@ export const storage = createStorageManager({
     busy: torrentSessionHasActiveBorrower(session),
   })),
   removeSession: (id, incarnation) => evictTorrentSessionIfIdle(id, incarnation),
-  retireOrphanDirectoryIfIdle: (id, removeDirectory) =>
-    retireOrphanTorrentDirectoryIfIdle(id, removeDirectory),
+  clearDownloadedSession: (id, incarnation, ownerLease) => clearDownloadedTorrentSession(id, incarnation, ownerLease),
+  retireOrphanDirectoryIfIdle: (id, removeDirectory, options) =>
+    retireOrphanTorrentDirectoryIfIdle(id, removeDirectory, options),
 });
 // Every optional cache writer shares the same original-source headroom gate.
 // All physical bytes are counted by storage.playerCacheAllowance's fresh
@@ -324,7 +325,7 @@ const server = http.createServer(async (req, res) => {
 let shuttingDown = false;
 const stopOwnedMedia = createMediaResourceShutdown({
   popupWindow, popupProgram, activeTranscodes, torrentSessions,
-  removeTorrentSession, timeoutMs: 2200,
+  removeTorrentSession, drainBorrowers: [drainTorrentSourceBorrowers], timeoutMs: 2200,
 });
 const ownedTimers = new Set();
 const ownedWork = new Set();

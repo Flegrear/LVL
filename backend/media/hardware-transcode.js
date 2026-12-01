@@ -15,11 +15,25 @@ const PROBE_WIDTH = 128;
 const PROBE_FRAME = Buffer.alloc(PROBE_WIDTH * PROBE_WIDTH * 3 / 2, 128);
 PROBE_FRAME.fill(16, 0, PROBE_WIDTH * PROBE_WIDTH);
 
-export function hardwareVideoEncodingArgs(encoder, height = 1080) {
+// The Windows hardware encoders default to a 250-frame GOP (10.4 s at 24 fps).
+// With frag_keyframe, the first fMP4 fragment at startup and after every
+// conversion seek waits for the second keyframe. AMF ignores
+// -force_key_frames, so set the GOP length itself to about two seconds.
+const CONVERSION_KEYFRAME_SECONDS = 2;
+const DEFAULT_GOP_FRAMES = 48;
+export function conversionGopFrames(frameRate) {
+  const fps = Number(frameRate);
+  return Number.isFinite(fps) && fps >= 1 && fps <= 240
+    ? Math.max(1, Math.round(fps * CONVERSION_KEYFRAME_SECONDS))
+    : DEFAULT_GOP_FRAMES;
+}
+
+export function hardwareVideoEncodingArgs(encoder, height = 1080, frameRate = null) {
   const targetBitrate = Number(height) >= 2160 ? "18000k" : Number(height) > 1080 ? "10000k" : "6000k";
   return encoder === "libx264"
     ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
     : ["-c:v", encoder, "-b:v", targetBitrate, "-maxrate", targetBitrate, "-bufsize", targetBitrate,
+      ...(WINDOWS_H264_ENCODERS.includes(encoder) ? ["-g", String(conversionGopFrames(frameRate))] : []),
       // The standalone FFmpeg process is not attached to Android's Java VM.
       // Force the NDK MediaCodec interface instead of assuming JNI is usable.
       ...(encoder === "h264_mediacodec" ? ["-ndk_codec", "1"] : [])];

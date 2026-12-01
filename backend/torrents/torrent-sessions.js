@@ -2,6 +2,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import FSChunkStore from "fs-chunk-store";
+import { createStorageGuardedStore } from "./storage-guarded-store.js";
+import { maybeTrackWholeSourceStoreClass } from "../media/whole-source-backing.js";
+import { createTorrentSourceRetirementFence } from "./source-retirement-fence.js";
 import { dropSpeechTapes } from "../media/speech-tape.js";
 import { attachPeerManager } from "../media/peer-manager.js";
 import {
@@ -16,7 +20,8 @@ import { getCachedMediaProbe } from "../media/torrent-probe.js";
 import { invalidateSpeechWindowSession } from "../media/speech-activity.js";
 import { mediaAdmissionsClosed } from "../media/media-shutdown.js";
 import { attachTorrentRequestScheduler } from "./request-scheduler.js";
-import { canRetireTorrentBorrower, createTorrentDirectoryAdmission } from "./directory-admission.js";
+import { canRetireTorrentBorrower, canClearDownloadedTorrent, createTorrentDirectoryAdmission, oldestIdleTorrentSession, canRetireTorrentForCapacity, occupiedTorrentSessionSlots, awaitTorrentProducerRetirements } from "./directory-admission.js";
+import { PLAYER_DISK_RESERVE_BYTES } from "../persistence/storage.js";
 
 const MAX_MAGNET_LENGTH = 16 * 1024;
 const MAX_TORRENT_SESSIONS = 4;
@@ -28,19 +33,53 @@ const MAX_SESSION_LEASES = 256;
 // acquisition has reached its abandonment deadline.
 const ACTIVE_STREAM_GAP_MS = 5 * 60_000;
 const pendingTorrentDisposals = new Map();
+// A vanished Map entry and WebTorrent's destroyed flag are not store-drain
+// receipts. Keep these directories and hashes quarantined until proven closed.
+const pendingDirectoryDisposals = new Set();
+const pendingTorrentObjects = new Map();
+const failedTorrentDisposals = new Set();
+const torrentDisposalReceipts = new WeakMap();
+const sourceRetirements = createTorrentSourceRetirementFence({
+  isCurrent: session => {
+    const receipt = torrentDisposalReceipts.get(session.torrent);
+    return !mediaAdmissionsClosed() && torrentSessions.get(session.id) === session &&
+      receipt?.started === false && session.torrent._destroy === receipt.wrapper;
+  },
+});
+// Trusted backend-only contract. Registration is synchronous and exact-object
+// scoped; no source authority is minted here. Owner close uses the same receipt.
+export function registerTorrentSourceRetirement(record) {
+  return sourceRetirements.register(record);
+}
+export function retireTorrentSourceBorrower(record) {
+  return sourceRetirements.retire(record);
+}
+export function drainTorrentSourceBorrowers() {
+  const sourceDrain = sourceRetirements.drainAll();
+  // A removal started before shutdown has already disappeared from the media
+  // shutdown Map snapshot. Join its exact disposal, including directory work.
+  const disposals = [...pendingTorrentObjects.values()]
+    .map(torrent => sourceRetirements.ownedSession(torrent)).filter(Boolean)
+    .map(session => session.disposalPromise ?? false);
+  return Promise.allSettled([sourceDrain, ...disposals]).then(results =>
+    results[0].status === "fulfilled" && results[0].value === true &&
+    results.slice(1).every(result => result.status === "fulfilled" && result.value !== false));
+}
 // Storage orphan cleanup and POST allocation share a synchronous reservation.
 // The slot exists before either starts asynchronous filesystem/WebTorrent work.
 // Hash slots also serialize distinct desktop UUID sessions for one infohash.
-const { withFence: withTorrentDirectoryFence } = createTorrentDirectoryAdmission();
+const { withFence: withTorrentDirectoryFence, hasFence: hasTorrentDirectoryFence } = createTorrentDirectoryAdmission();
 
 // Storage owns disk paths and the deletion policy. It MUST use this API
 // instead of deleting an absent-session folder from a stale async scan.
 // The supplied callback performs only the already-selected, own-root removal.
-export function retireOrphanTorrentDirectoryIfIdle(id, removeDirectory) {
+export function retireOrphanTorrentDirectoryIfIdle(id, removeDirectory, { nonBlocking = false } = {}) {
   if (typeof id !== "string" || !/^[a-zA-Z0-9-]{1,64}$/.test(id)
     || typeof removeDirectory !== "function") return Promise.resolve(false);
-  return withTorrentDirectoryFence(`dir:${id}`, async () => {
-    if (torrentSessions.has(id)) return false;
+  const key = `dir:${id}`;
+  if (nonBlocking && hasTorrentDirectoryFence(key)) return Promise.resolve(false);
+  return withTorrentDirectoryFence(key, async () => {
+    if (torrentSessions.has(id) || pendingDirectoryDisposals.has(id)) return false;
     await removeDirectory();
     return true;
   });
@@ -333,16 +372,90 @@ function validateTorrentManifest(torrent, { preferredFileIndex = null } = {}) {
   return { ok: true, fileCount: files.length, videoFiles, sidecarFiles, totalBytes };
 }
 
+// Frozen WebTorrent 3.0.21 uses _destroy(err, opts, cb) for both user
+// destruction and fatal asynchronous store errors. The destroyed flag and
+// close event precede parallel store/discovery/reader callbacks.
+function observeTorrentDisposal(torrent) {
+  if (!torrent) return null;
+  if (torrentDisposalReceipts.has(torrent)) return torrentDisposalReceipts.get(torrent);
+  if (torrent.destroyed || typeof torrent._destroy !== "function") return null;
+  let settle;
+  const completion = new Promise(resolve => { settle = resolve; });
+  const receipt = { started: false, completion };
+  const destroy = torrent._destroy;
+  torrent._destroy = function(error, options, callback) {
+    if (typeof options === "function") { callback = options; options = null; }
+    if (receipt.started) return;
+    receipt.started = true;
+    // Fatal asynchronous errors and client-wide destruction both come here.
+    // Preserve WebTorrent's synchronous bookkeeping; the exact store's guard
+    // delays its physical disposal, and the receipt also joins borrower drain
+    // in case run-parallel reports another teardown error early.
+    const sourceDrain = sourceRetirements.begin(torrent);
+    let done = false;
+    const finish = failure => {
+      if (done) return;
+      done = true;
+      const publish = ok => {
+        const finalError = failure || (ok === true ? null : Error("Torrent source retirement unproven"));
+        settle(!finalError);
+        if (typeof callback === "function") callback(finalError || failure);
+      };
+      if (sourceDrain) void sourceDrain.then(publish, () => publish(false));
+      else publish(true);
+    };
+    try { return destroy.call(this, error, options, finish); }
+    catch (failure) { finish(failure); throw failure; }
+  };
+  receipt.wrapper = torrent._destroy;
+  torrentDisposalReceipts.set(torrent, receipt);
+  return receipt;
+}
+async function awaitTorrentDisposal(torrent, options) {
+  if (!torrent) return;
+  const receipt = observeTorrentDisposal(torrent);
+  if (!receipt) throw Error("Torrent disposal completion is unknown");
+  if (!receipt.started) torrent.destroy(options);
+  if (!receipt.started) throw Error("Torrent disposal did not start");
+  let timeout;
+  try {
+    const proven = await Promise.race([receipt.completion, new Promise(resolve => {
+      timeout = setTimeout(() => resolve(false), 8000);
+    })]);
+    if (!proven) throw Error("Torrent disposal failed or was not acknowledged");
+  } finally { clearTimeout(timeout); }
+}
+async function retireUnpublishedTorrent(torrent, id, infoHash, options) {
+  if (!torrent) return;
+  try { await awaitTorrentDisposal(torrent, options); }
+  catch (error) {
+    pendingDirectoryDisposals.add(id);
+    pendingTorrentObjects.set(id, torrent);
+    if (infoHash) failedTorrentDisposals.add(infoHash);
+    throw error;
+  }
+}
+
 export async function removeTorrentSession(id, { deleteFiles = false } = {}) {
   const session = torrentSessions.get(id);
   if (!session) return;
   if (session.closing) return session.disposalPromise;
   session.closing = true;
+  pendingDirectoryDisposals.add(id);
+  pendingTorrentObjects.set(id, session.torrent);
   torrentSessions.delete(id);
   const pendingHash = String(session.infoHash || session.torrent?.infoHash || "").toLowerCase();
   // Publish the disposal fence before the first await. A new POST for the
   // same infohash must not reuse a half-destroyed WebTorrent instance.
   const finished = (async () => {
+  const sourceDrain = sourceRetirements.begin(session.torrent);
+  if (sourceDrain && !await sourceDrain)
+    throw Error("Torrent source retirement unproven");
+  // A disconnected response may have released openStreams before its
+  // FFmpeg and recorder have physically retired. Keep the directory and
+  // admission slot fenced until their exact receipts settle.
+  if (KEEP_DOWNLOADS && !await awaitTorrentProducerRetirements(session))
+    throw Error("Foreground remux retirement unproven");
   // Stop only the background conversion for this session; it may still be
   // reading selected pieces through an internal local HTTP stream.
   await indexedVideoCache.stopSession(id);
@@ -354,7 +467,7 @@ export async function removeTorrentSession(id, { deleteFiles = false } = {}) {
   // associated start; unused islands are bounded globally and on Settings OFF.
   if (!progressiveStarts.size) progressiveIslandStarts.clear();
   closeProgressiveReadyListeners(id);
-  await remuxSegmentCache.dropSession(id).catch(() => {});
+  await remuxSegmentCache.dropSession(id, KEEP_DOWNLOADS ? { requireDrained: true } : undefined);
   invalidateSpeechWindowSession(session);
   streamHealth.clear(session);
   internalReaderRoles.clear(session);
@@ -368,23 +481,25 @@ export async function removeTorrentSession(id, { deleteFiles = false } = {}) {
   clearInterval(session.resumeTimer);
   saveDownloadResume(session);
   session.requestScheduler?.dispose();
-  try {
-    if (session.torrent && !session.torrent.destroyed) {
-      await session.torrent.destroy({ destroyStore: !KEEP_DOWNLOADS });
-    }
-  } catch (error) {
-    console.warn(`Failed to destroy torrent session ${id}:`, error.message);
-  }
+  // Even automatic fatal-error teardown must have an actual completion
+  // callback. Never remove files or release the fence on a swallowed error.
+  await awaitTorrentDisposal(session.torrent, { destroyStore: !KEEP_DOWNLOADS });
   // Storage eviction on Android must remove persistent files while the hash
   // disposal fence still blocks a fresh POST from reusing this directory.
   if (deleteFiles) await fs.promises.rm(path.join(torrentRoot, id), {
     recursive: true, force: true, maxRetries: 2,
-  }).catch((error) => console.warn(`Failed to evict torrent files ${id}:`, error.message));
+  });
   })();
   session.disposalPromise = finished;
   if (pendingHash) pendingTorrentDisposals.set(pendingHash, finished);
-  try { await finished; }
-  finally {
+  try {
+    await finished;
+    pendingDirectoryDisposals.delete(id);
+    pendingTorrentObjects.delete(id);
+  } catch (error) {
+    if (pendingHash) failedTorrentDisposals.add(pendingHash);
+    throw error;
+  } finally {
     if (pendingTorrentDisposals.get(pendingHash) === finished) pendingTorrentDisposals.delete(pendingHash);
   }
 }
@@ -418,6 +533,22 @@ export async function evictTorrentSessionIfIdle(id, expectedIncarnation = null) 
   return true;
 }
 
+export async function clearDownloadedTorrentSession(id, expectedIncarnation, ownerLease) {
+  let session = torrentSessions.get(id);
+  // A just-detached player may still be closing its HTTP reader. Only wait
+  // for the exact user-confirmed lease, then recheck the current incarnation.
+  if (ownerLease?.id === id && ownerLease.incarnation === expectedIncarnation) {
+    for (let attempt = 0; attempt < 4 && session?.incarnation === expectedIncarnation
+        && session.leases?.has(ownerLease.leaseToken) && session.openStreams > 0; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 350));
+      session = torrentSessions.get(id);
+    }
+  }
+  if (!canClearDownloadedTorrent(session, { expectedIncarnation, ownerLease })) return false;
+  await removeTorrentSession(id, { deleteFiles: true });
+  return true;
+}
+
 export async function releaseTorrentSessionLease(id, leaseToken, incarnation) {
   const session = torrentSessions.get(id);
   if (!session || session.closing) return { status: 204 };
@@ -432,6 +563,7 @@ export async function releaseTorrentSessionLease(id, leaseToken, incarnation) {
     return { status: 409, error: "torrent_session_in_use" };
   session.leases.delete(leaseToken);
   if (session.leases.size > 0) return { status: 204 };
+  session.finalLeaseReleased = KEEP_DOWNLOADS;
   // An HTTP Range reader may have just ended, while the player is decoding
   // buffered data. Keep the exact incarnation until its finite grace expires.
   if (torrentSessionHasActiveBorrower(session)) {
@@ -468,10 +600,27 @@ function acquireTorrentSessionLease(session) {
   if (session.leases.size >= MAX_SESSION_LEASES) return null;
   const leaseToken = crypto.randomUUID();
   session.leases.set(leaseToken, Date.now() + TORRENT_SESSION_TTL_MS);
+  session.finalLeaseReleased = false;
   // Storage's idle policy uses lastUsedAt. A POST has already acquired a real
   // borrower before the first status GET, so it must not appear idle since 1970.
   session.lastUsedAt = Date.now();
   return { leaseToken, incarnation: session.incarnation };
+}
+
+// Only the exact direct response's fenced byte-progress callback may call
+// this. Preserve the existing abandonment TTL; do not renew on status,
+// headers, reader creation, or a watchdog. An expired lease is never revived.
+export function renewTorrentLeaseAfterMediaProgress(session, fileIndex, leaseToken, incarnation) {
+  const now = Date.now(), deadline = session.leases?.get(leaseToken);
+  if (torrentSessions.get(session.id) !== session || session.closing || session.state !== "ready"
+    || session.torrent?.destroyed || mediaAdmissionsClosed() || session.incarnation !== incarnation
+    || !(session.activeStreamFiles?.get(fileIndex) > 0)
+    || !Number.isFinite(deadline) || deadline <= now) return false;
+  // Limit writes to one per existing active-stream grace interval, without
+  // reducing a valid longer deadline or changing any other borrower's lease.
+  if (deadline < now + TORRENT_SESSION_TTL_MS - ACTIVE_STREAM_GAP_MS)
+    session.leases.set(leaseToken, now + TORRENT_SESSION_TTL_MS);
+  return true;
 }
 
 export function scheduleSessionExpiry(session) {
@@ -489,7 +638,9 @@ export function scheduleSessionExpiry(session) {
       scheduleSessionExpiry(session);
       return;
     }
-    void removeTorrentSession(session.id);
+    void removeTorrentSession(session.id).catch(error => {
+      console.warn(`Torrent expiry cleanup unconfirmed ${session.id}:`, error.message);
+    });
   }, TORRENT_SESSION_TTL_MS);
   session.expiryTimer.unref?.();
 }
@@ -516,17 +667,52 @@ export function fileDownloadMap(session, fileIndex, buckets = 120) {
   return { buckets, progress: Number(file.progress) || 0, map: Buffer.from(values).toString("base64") };
 }
 
+function benchRequestSchedulerPayload(session) {
+  const handle = session.requestScheduler;
+  const snapshot = handle?.benchSnapshot?.() ?? {
+    enabled: handle?.enabled === true, supported: handle?.supported === true,
+    attached: false, reason: handle?.reason ?? null,
+  };
+  const wires = session.torrent.wires;
+  if (!Array.isArray(wires)) return { ...snapshot, wireSnapshotAvailable: false };
+  let liveRequestBearingWires = 0, unchokedRequestBearingWires = 0;
+  let ordinaryRequestBearingWires = 0, unchokedOrdinaryRequestBearingWires = 0;
+  let webSeedRequestBearingWires = 0, outstandingRequests = 0, unknownRequestWires = 0;
+  for (const wire of wires) {
+    if (!wire || wire.destroyed) continue;
+    if (!Array.isArray(wire.requests)) { unknownRequestWires++; continue; }
+    if (!wire.requests.length) continue;
+    liveRequestBearingWires++;
+    outstandingRequests += wire.requests.length;
+    if (wire.peerChoking === false) unchokedRequestBearingWires++;
+    if (wire.type === "webSeed") webSeedRequestBearingWires++;
+    else {
+      ordinaryRequestBearingWires++;
+      if (wire.peerChoking === false) unchokedOrdinaryRequestBearingWires++;
+    }
+  }
+  return { ...snapshot, wireSnapshotAvailable: true,
+    liveRequestBearingWires, unchokedRequestBearingWires,
+    ordinaryRequestBearingWires, unchokedOrdinaryRequestBearingWires,
+    webSeedRequestBearingWires, outstandingRequests, unknownRequestWires };
+}
+
 export function sessionPayload(session) {
   const torrent = session.torrent;
+  const bench = KEEP_DOWNLOADS && session.state === "ready"
+    && session.infoHash === "b6d0745446fb127d45e5dfd5273e0c380ce2e6a9" && torrent.infoHash === session.infoHash
+    && session.preferredFileIndex === 0;
   return {
     id: session.id,
     state: session.state,
     error: session.error || null,
+    errorCode: session.errorCode || null,
     infoHash: torrent.infoHash || session.infoHash,
     name: torrent.name || session.displayName || "Resolving torrent…",
     length: torrent.length || 0,
     preferredFileIndex: Number.isInteger(session.preferredFileIndex) ? session.preferredFileIndex : null,
     numPeers: torrent.numPeers || 0,
+    ...(bench ? { benchRequestScheduler: benchRequestSchedulerPayload(session) } : {}),
     progress: torrent.progress || 0,
     downloaded: Number(torrent.downloaded) || (torrent.files || []).reduce((sum, file) => sum + (Number(file.downloaded) || 0), 0),
     uploaded: Number(torrent.uploaded) || 0,
@@ -634,11 +820,20 @@ export async function createTorrentSession(req, res) {
     if (status === 200 || status === 202) responseCommitted = true;
   };
   try {
-  await withTorrentDirectoryFence(`hash:${infoHash}`, async () => {
+  // Android retains downloaded bytes and may reclaim idle sessions. Serialize
+  // its POST admission across different hashes, through actual publication.
+  const admit = () => withTorrentDirectoryFence(`hash:${infoHash}`, async () => {
   // A concurrent last-lease release may already have removed the old Map
   // entry but still be destroying its underlying WebTorrent instance.
   const pendingDisposal = pendingTorrentDisposals.get(infoHash);
-  if (pendingDisposal) await pendingDisposal;
+  if (pendingDisposal) {
+    try { await pendingDisposal; }
+    catch { send(503, { error: "Torrent cleanup was not confirmed. Restart the app before retrying." }); return; }
+  }
+  if (failedTorrentDisposals.has(infoHash)) {
+    send(503, { error: "Torrent cleanup was not confirmed. Restart the app before retrying." });
+    return;
+  }
   if (canceled()) { send(410, { error: "torrent_acquisition_cancelled" }); return; }
   let existingSession = [...torrentSessions.values()].find((session) =>
     session.infoHash === infoHash || session.torrent?.infoHash?.toLowerCase() === infoHash,
@@ -646,7 +841,10 @@ export async function createTorrentSession(req, res) {
   // Retry transient tracker/network failures even for magnet-only playback.
   // Keep deterministic safety rejections cached unless a different file was requested.
   if (shouldRetryErroredTorrentSession(existingSession, preferredFileIndex)
-      && !existingSession?.leases?.size) {
+      && (KEEP_DOWNLOADS ? canRetireTorrentForCapacity(existingSession, {
+        now: Date.now(), streamGapMs: ACTIVE_STREAM_GAP_MS,
+        observedReaderCount: session => streamHealth.snapshot(session).activeReaderCount,
+      }) : !existingSession?.leases?.size)) {
     await removeTorrentSession(existingSession.id);
     existingSession = null;
   }
@@ -667,24 +865,61 @@ export async function createTorrentSession(req, res) {
     return;
   }
 
-  if (torrentSessions.size >= MAX_TORRENT_SESSIONS) {
+  // Pending/failed disposal still occupies a physical session slot even
+  // after the public Map entry disappears. Never reuse a quarantined slot.
+  const occupied = (requestedOrphan = null) => occupiedTorrentSessionSlots(
+    torrentSessions, pendingDirectoryDisposals, pendingTorrentObjects, torrentClient.torrents, requestedOrphan);
+  const requestedOrphan = KEEP_DOWNLOADS && torrentClient.torrents.find(candidate =>
+    candidate.infoHash?.toLowerCase() === infoHash) || null;
+  if (KEEP_DOWNLOADS && occupied(requestedOrphan) >= MAX_TORRENT_SESSIONS && pendingTorrentDisposals.size) {
+    const results = await Promise.allSettled([...pendingTorrentDisposals.values()]);
+    if (results.some(result => result.status === "rejected")) {
+      send(503, { error: "Torrent cleanup was not confirmed. Restart the app before retrying." });
+      return;
+    }
+  }
+  if (canceled()) { send(410, { error: "torrent_acquisition_cancelled" }); return; }
+  if (mediaAdmissionsClosed()) { send(503, { error: "media_shutdown" }); return; }
+  if (!KEEP_DOWNLOADS && torrentSessions.size >= MAX_TORRENT_SESSIONS) {
     send(429, { error: `Maximum of ${MAX_TORRENT_SESSIONS} active torrent sessions reached` });
     return;
   }
+  if (KEEP_DOWNLOADS && occupied(requestedOrphan) >= MAX_TORRENT_SESSIONS) {
+    const observedReaderCount = session => streamHealth.snapshot(session).activeReaderCount;
+    const victim = oldestIdleTorrentSession(torrentSessions, Date.now(), ACTIVE_STREAM_GAP_MS, observedReaderCount);
+    // No await between exact owner/readers recheck and synchronous retirement fence.
+    if (!victim || torrentSessions.get(victim.id) !== victim
+        || !canRetireTorrentForCapacity(victim, {
+          now: Date.now(), streamGapMs: ACTIVE_STREAM_GAP_MS, observedReaderCount,
+        })) {
+      send(429, { error: `Maximum of ${MAX_TORRENT_SESSIONS} active torrent sessions reached` });
+      return;
+    }
+    try { await removeTorrentSession(victim.id, { deleteFiles: false }); }
+    catch {
+      send(503, { error: "Torrent cleanup was not confirmed. Restart the app before retrying." });
+      return;
+    }
+    if (occupied(requestedOrphan) >= MAX_TORRENT_SESSIONS) {
+      send(429, { error: `Maximum of ${MAX_TORRENT_SESSIONS} active torrent sessions reached` });
+      return;
+    }
+  }
+  if (canceled()) { send(410, { error: "torrent_acquisition_cancelled" }); return; }
+  if (mediaAdmissionsClosed()) { send(503, { error: "media_shutdown" }); return; }
 
   // A previous failed request can leave a WebTorrent instance registered even
   // when our session map no longer knows about it. Remove that orphan so a
   // retry of the same magnet does not fail as a duplicate torrent.
-  const orphan = torrentClient.torrents.find((candidate) => candidate.infoHash?.toLowerCase() === infoHash);
-  if (orphan) {
-    try {
-      await orphan.destroy({ destroyStore: !KEEP_DOWNLOADS });
-    } catch {}
-  }
-  if (canceled()) { send(410, { error: "torrent_acquisition_cancelled" }); return; }
-
   const id = KEEP_DOWNLOADS && /^[0-9a-f]{40}$/.test(infoHash) ? downloadSessionId(infoHash) : crypto.randomUUID();
   await withTorrentDirectoryFence(`dir:${id}`, async () => {
+  if (pendingDirectoryDisposals.has(id)) {
+    send(503, { error: "Torrent cleanup was not confirmed. Restart the app before retrying." });
+    return;
+  }
+  const orphan = torrentClient.torrents.find((candidate) => candidate.infoHash?.toLowerCase() === infoHash);
+  if (orphan) await retireUnpublishedTorrent(orphan, id, infoHash, { destroyStore: !KEEP_DOWNLOADS });
+  if (canceled()) { send(410, { error: "torrent_acquisition_cancelled" }); return; }
   // If storage was retiring an orphan, allocation resumed after its deletion.
   // Recheck the exact session object before reusing this directory.
   const afterDirectoryWait = torrentSessions.get(id);
@@ -711,15 +946,40 @@ export async function createTorrentSession(req, res) {
     send(503, { error: "media_shutdown" });
     return;
   }
-  fs.mkdirSync(torrentRoot, { recursive: true });
+  const capacity = await storage.liveLimits({ fresh: true });
+  if (canceled()) { send(410, { error: "torrent_acquisition_cancelled" }); return; }
+  if (mediaAdmissionsClosed()) { send(503, { error: "media_shutdown" }); return; }
+  if (capacity.disk.playerFreeBytes === null || capacity.disk.playerFreeBytes <= PLAYER_DISK_RESERVE_BYTES
+      || capacity.disk.playerBudgetMaxBytes === 0) {
+    send(507, { error: "Device out of storage. Clear cached videos and retry.", code: "device_out_of_storage" });
+    return;
+  }
+  try { fs.mkdirSync(torrentRoot, { recursive: true }); }
+  catch (error) {
+    if (error?.code === "ENOSPC" || error?.code === "EDQUOT") {
+      send(507, { error: "Device out of storage. Clear cached videos and retry.", code: "device_out_of_storage" });
+      return;
+    }
+    throw error;
+  }
   const resume = KEEP_DOWNLOADS ? readDownloadResume(id) : null;
 
+  // No credit or inference at the actual add boundary: orphan disposal has
+  // now completed, and all physical/quarantined slots must fit under four.
+  if (KEEP_DOWNLOADS && occupied() >= MAX_TORRENT_SESSIONS) {
+    send(429, { error: `Maximum of ${MAX_TORRENT_SESSIONS} active torrent sessions reached` });
+    return;
+  }
   let torrent;
+  const guardedStore = createStorageGuardedStore(FSChunkStore, {
+    reserve: bytes => storage.reserveTorrentWrite(bytes, id),
+  });
   try {
     torrent = torrentClient.add(resume?.torrentFile || magnet, {
       path: path.join(torrentRoot, id),
       addUID: true,
       deselect: true,
+      store: maybeTrackWholeSourceStoreClass(guardedStore),
       destroyStoreOnDestroy: !KEEP_DOWNLOADS,
       announce: fallbackTrackersForMagnet(magnet),
       ...(resume?.bitfield?.length ? { bitfield: resume.bitfield } : {}),
@@ -729,10 +989,13 @@ export async function createTorrentSession(req, res) {
     // A synchronous error inside add() can leave a half-created torrent in
     // the client before add() returns an object on which to install listeners.
     const partial = torrentClient.torrents?.find(candidate => candidate.infoHash?.toLowerCase() === infoHash);
-    if (partial) await partial.destroy({ destroyStore: !KEEP_DOWNLOADS }).catch(() => {});
-    send(500, { error: error.message || "Unable to create torrent session" });
+    if (partial) await retireUnpublishedTorrent(partial, id, infoHash, { destroyStore: !KEEP_DOWNLOADS });
+    if (error?.code === "ENOSPC" || error?.code === "EDQUOT")
+      send(507, { error: "Device out of storage. Clear cached videos and retry.", code: "device_out_of_storage" });
+    else send(500, { error: error.message || "Unable to create torrent session" });
     return;
   }
+  observeTorrentDisposal(torrent);
   // Install the torrent's terminal owner immediately after add returns,
   // before scheduler/peer attachment (which may synchronously emit errors).
   const displayName = (() => {
@@ -752,6 +1015,10 @@ export async function createTorrentSession(req, res) {
     session.resumeTimer = null;
     session.state = "error";
     session.error = error?.message || "Torrent error";
+    if (error?.code === "ENOSPC" || error?.code === "EDQUOT") {
+      session.errorCode = "device_out_of_storage";
+      session.error = "Device out of storage. Clear cached videos and retry.";
+    }
     session.requestScheduler?.dispose();
     session.peerManager?.stop();
   };
@@ -760,12 +1027,12 @@ export async function createTorrentSession(req, res) {
     // A stale or damaged metadata file must never seed another torrent's
     // pieces into this infohash-derived directory.
     forgetDownloadResume(id);
-    await torrent.destroy({ destroyStore: false }).catch(() => {});
+    await retireUnpublishedTorrent(torrent, id, infoHash, { destroyStore: false });
     send(409, { error: "Saved torrent details didn't match; try again" });
     return;
   }
   if (canceled()) {
-    await torrent.destroy({ destroyStore: !KEEP_DOWNLOADS }).catch(() => {});
+    await retireUnpublishedTorrent(torrent, id, infoHash, { destroyStore: !KEEP_DOWNLOADS });
     send(410, { error: "torrent_acquisition_cancelled" });
     return;
   }
@@ -774,7 +1041,11 @@ export async function createTorrentSession(req, res) {
     // Browser/Windows torrents retain the original scheduling. Guard the
     // lifecycle for synchronous events emitted during either attachment.
     if (session.state !== "error" && KEEP_DOWNLOADS && typeof attachTorrentRequestScheduler === "function") {
-      session.requestScheduler = attachTorrentRequestScheduler(torrent, { enabled: true });
+      session.requestScheduler = attachTorrentRequestScheduler(torrent, {
+        enabled: true,
+        ...(infoHash === "b6d0745446fb127d45e5dfd5273e0c380ce2e6a9" && preferredFileIndex === 0
+          ? { maxWiresPerTick: 1, benchDiagnostics: true } : {}),
+      });
       if (session.state === "error") session.requestScheduler?.dispose();
       if (!session.requestScheduler.supported)
         console.warn(`Android torrent request scheduling unavailable: ${session.requestScheduler.reason}`);
@@ -798,7 +1069,8 @@ export async function createTorrentSession(req, res) {
   scheduleSessionExpiry(session);
 
   const markReady = () => {
-    if (session.state === "ready" || session.state === "error") return;
+    if (session.closing || torrentSessions.get(id) !== session
+        || session.state === "ready" || session.state === "error") return;
     clearTimeout(session.slowTimer);
     session.slowTimer = null;
     for (const file of torrent.files || []) file.deselect();
@@ -844,6 +1116,8 @@ export async function createTorrentSession(req, res) {
   send(202, { ...sessionPayload(session), ...acquired, reused: false });
   });
   });
+  if (KEEP_DOWNLOADS) await withTorrentDirectoryFence("admission:torrent", admit);
+  else await admit();
   } finally {
     // Drop the exact token synchronously before settling duplicate waiters.
     // Physical disposal may await caches; never mask the original POST error.
@@ -919,8 +1193,8 @@ export function getTorrentSession(id) {
   if (!session) return null;
   session.lastUsedAt = Date.now();
   // Generic status/file reads have no ownership authority. Only a new
-  // acquisition can extend the finite lease deadline; a live stream defers
-  // session expiry. Anonymous GET polls cannot pin abandoned borrowers.
+  // acquisition or exact fenced direct media progress can extend a lease;
+  // anonymous GET polls cannot pin abandoned borrowers.
   return session;
 }
 
@@ -951,6 +1225,10 @@ export function trackOpenStream(session, res, fileIndex = null) {
 export function rejectOversizeVideo(res, file) {
   const limit = storage.limits().playerBytes;
   if (Number(file?.length) <= limit) return false;
+  if (Number(file?.length) > storage.currentPlayerBudgetMaxBytes()) {
+    json(res, 507, { error: "Device out of storage. Clear cached videos and retry.", code: "device_out_of_storage" });
+    return true;
+  }
   json(res, 507, { error: `This video is ${(Number(file.length) / 1024 ** 3).toFixed(1)} GB, more than the ${Math.round(limit / 1024 ** 3)} GB of player storage. Raise the limit in Settings, Storage.`, code: "player_storage_too_small" });
   return true;
 }

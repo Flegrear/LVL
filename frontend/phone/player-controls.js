@@ -1,7 +1,7 @@
 // Phone-only player popover lifecycle. This module does not own playback,
 // caption visibility, track selection, seeking, or the tap/double-tap gesture.
 // Those actions stay in app.js / phone-layout / player-seeking.
-import { translateUi } from "../ui/ui-i18n.js";
+import { t, translateUi } from "../ui/ui-i18n.js";
 
 export const CAPTION_APPEARANCE_FIELDS = Object.freeze([
   "subtitle-style-font",
@@ -110,6 +110,10 @@ export function installPhonePlayerControls({
     "player-audio-menu", "player-speed-menu"].map((id) => doc.getElementById(id)).filter(Boolean);
   let disposed = false;
   const root = doc.documentElement;
+  // Only the native Android bridge sets this class for app fullscreen.
+  // Web Fullscreen API and the ordinary Android inline player keep More.
+  const nativeAppFullscreen = () => Boolean(win.LvlAndroid)
+    && root.classList.contains("android-fullscreen");
   const moreButton = doc.createElement("button");
   moreButton.id = "phone-player-more";
   moreButton.type = "button";
@@ -157,6 +161,7 @@ export function installPhonePlayerControls({
     return true;
   };
   const openMore = () => {
+    if (nativeAppFullscreen()) return;
     for (const node of popovers) node.hidden = true;
     closePopovers?.();
     morePanel.hidden = false;
@@ -284,9 +289,16 @@ export function installPhonePlayerControls({
     rowInFullscreen = false;
     closeMore();
     if (hasPopover()) closePopovers?.();
+    // Move back only what is out of place. Re-appending the whole row also
+    // detaches the focused fullscreen button; restoring that focus forces a
+    // synchronous style and layout of the page while the screen rotates,
+    // which dropped 9-20 video frames on a phone.
+    let cursor = row.firstElementChild;
     for (const node of originalRowChildren) {
       node.classList?.remove("phone-fullscreen-extra");
-      row.append(node);
+      while (cursor && (cursor === moreButton || !originalRowChildren.includes(cursor))) cursor = cursor.nextElementSibling;
+      if (node === cursor) { cursor = cursor.nextElementSibling; continue; }
+      row.insertBefore(node, cursor);
     }
     moreButton.remove?.();
     morePanel.remove?.();
@@ -299,9 +311,9 @@ export function installPhonePlayerControls({
       else timeParent.append(time);
     }
     delete row.dataset.fullscreenSingleRow;
-    if (focusWasInOverflow) doc.getElementById("player-fullscreen")?.focus?.();
-    else if (focusBeforeRestore?.isConnected && originalRowChildren.some((node) =>
-      node === focusBeforeRestore || node.contains?.(focusBeforeRestore))) focusBeforeRestore.focus?.();
+    if (focusWasInOverflow) doc.getElementById("player-fullscreen")?.focus?.({ preventScroll: true });
+    else if (focusBeforeRestore !== doc.activeElement && focusBeforeRestore?.isConnected && originalRowChildren.some((node) =>
+      node === focusBeforeRestore || node.contains?.(focusBeforeRestore))) focusBeforeRestore.focus?.({ preventScroll: true });
   };
   const syncFullscreenRow = () => {
     if (!row || !touch()) return;
@@ -315,9 +327,17 @@ export function installPhonePlayerControls({
     const target = Number(win.innerWidth) <= 360 ? 40 : 44;
     const budget = fullscreenPlayerRowBudget(rectWidth, { target });
     const focusedBeforeLayout = doc.activeElement;
+    const focusWasInOverflow = focusedBeforeLayout === moreButton
+      || morePanel.contains?.(focusedBeforeLayout);
+    const nativeFullscreen = nativeAppFullscreen();
+    // Closing an already-open overflow menu also closes any nested player
+    // popover. On later native resize, retain the direct row menus normally.
+    if (nativeFullscreen && (!rowInFullscreen || moreButton.isConnected || !morePanel.hidden))
+      dismiss({ includeDialogs: false, reason: "native-fullscreen" });
     const byId = new Map(originalRowChildren.filter((node) => node.id).map((node) => [node.id, node]));
-    // Reserve one full target for More before allocating visible actions.
-    // At 320px the row fits five controls + More; audio moves into More.
+    // Preserve the existing inline allocation, including More's reserved
+    // width, when native fullscreen suppresses More. No overflow action is
+    // promoted into the space left by its missing trigger.
     const inlineLimit = Math.max(0, budget.capacity - 1);
     const inline = new Set();
     const orderedEssentials = ["player-seek-back", "compat-play", "player-seek-forward",
@@ -332,27 +352,70 @@ export function installPhonePlayerControls({
       if (inline.size >= inlineLimit) break;
       if (!node.hidden) inline.add(node);
     }
-    if (time && timeline) timeline.append(time);
-    controls.append(morePanel);
+    // Resize and fullscreen notifications can repeat an unchanged layout.
+    // Check the actual trailing child order: appending every control again
+    // would detach focused nodes and enqueue redundant subtree mutations.
+    let rowTail = row.lastChild;
+    let panelTail = morePanel.lastChild;
+    let alreadyPlaced = rowInFullscreen && controls.lastChild === morePanel
+      && (!time || !timeline || timeline.lastChild === time)
+      && (nativeFullscreen ? !moreButton.parentNode : rowTail === moreButton);
+    if (!nativeFullscreen) rowTail = rowTail?.previousSibling;
+    for (let i = originalRowChildren.length - 1; alreadyPlaced && i >= 0; i--) {
+      const node = originalRowChildren[i];
+      if (inline.has(node)) {
+        alreadyPlaced = rowTail === node;
+        rowTail = rowTail?.previousSibling;
+      } else {
+        alreadyPlaced = panelTail === node;
+        panelTail = panelTail?.previousSibling;
+      }
+    }
+    if (!alreadyPlaced && time && timeline) timeline.append(time);
+    // Keep unavailable controls connected under a hidden parent: the player
+    // still addresses volume, speed and source nodes by their original IDs.
+    if (!alreadyPlaced) controls.append(morePanel);
     translateUi(morePanel);
     translateUi(moreButton);
     for (const node of originalRowChildren) {
       node.classList?.toggle("phone-fullscreen-extra", !inline.has(node));
-      if (inline.has(node)) row.append(node);
-      else morePanel.append(node);
     }
-    row.append(moreButton);
-    moreButton.hidden = false;
+    if (!alreadyPlaced) {
+      // Park extras first, then put inline controls in order, moving only
+      // nodes that are out of place. The focused fullscreen button normally
+      // stays attached, so no focus restore (and its forced layout) is needed.
+      for (const node of originalRowChildren) if (!inline.has(node)) morePanel.append(node);
+      let cursor = row.firstElementChild;
+      for (const node of originalRowChildren) {
+        if (!inline.has(node)) continue;
+        while (cursor && !inline.has(cursor)) cursor = cursor.nextElementSibling;
+        if (node === cursor) { cursor = cursor.nextElementSibling; continue; }
+        row.insertBefore(node, cursor);
+      }
+    }
+    if (nativeFullscreen) {
+      // Park extras in the hidden panel. None are accessible in native app
+      // fullscreen, but player lookups and original listeners still work.
+      closeMore();
+      moreButton.hidden = true;
+      moreButton.remove?.();
+    } else {
+      if (!alreadyPlaced) row.append(moreButton);
+      moreButton.hidden = false;
+    }
     rowInFullscreen = true;
     if (morePanel.hidden === false && morePanel.children.length <= 1) closeMore({ focusReturn: true });
-    if (focusedBeforeLayout === moreButton && moreButton.isConnected) moreButton.focus?.();
-    if (focusedBeforeLayout?.isConnected && focusedBeforeLayout !== doc.activeElement) {
-      const movedInline = [...inline].some((node) => node.contains?.(focusedBeforeLayout)
-        || node === focusedBeforeLayout);
-      if (movedInline || (!morePanel.hidden && morePanel.contains?.(focusedBeforeLayout)))
+    if (focusedBeforeLayout !== doc.activeElement) {
+      const movedInline = [...inline].some((node) => node === focusedBeforeLayout
+        || node.contains?.(focusedBeforeLayout));
+      if (movedInline || (!morePanel.hidden && morePanel.contains?.(focusedBeforeLayout))) {
         focusedBeforeLayout.focus?.();
-      else if (morePanel.hidden && originalRowChildren.some((node) => node.contains?.(focusedBeforeLayout)
-        || node === focusedBeforeLayout)) moreButton.focus?.();
+      } else if (focusWasInOverflow || originalRowChildren.some((node) =>
+        node === focusedBeforeLayout || node.contains?.(focusedBeforeLayout))) {
+        const fullscreen = byId.get("player-fullscreen");
+        const fallback = inline.has(fullscreen) ? fullscreen : [...inline][0];
+        (nativeFullscreen ? fallback : moreButton)?.focus?.();
+      }
     }
     row.dataset.fullscreenSingleRow = "true";
   };
@@ -363,6 +426,17 @@ export function installPhonePlayerControls({
     // at the document's real fullscreenElement rather than orientation.
     const full = root.classList.contains("android-fullscreen")
       || Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+    // Announce the action available after the actual native/web acknowledgement.
+    // Keep the i18n keys in sync so later translation and DOM moves agree.
+    const fullscreenButton = doc.getElementById("player-fullscreen");
+    if (fullscreenButton) {
+      const key = full ? "Exit fullscreen" : "Fullscreen";
+      const label = t(key);
+      for (const [attr, value] of [["data-i18n-aria-label", key], ["data-i18n-tooltip", key],
+        ["aria-label", label], ["data-tooltip", label]]) {
+        if (fullscreenButton.getAttribute(attr) !== value) fullscreenButton.setAttribute(attr, value);
+      }
+    }
     if (root.classList.contains("phone-player-fullscreen") !== full) {
       if (full) root.classList.add("phone-player-fullscreen");
       else root.classList.remove("phone-player-fullscreen");

@@ -524,6 +524,7 @@ export function createAppDatabase(databasePath) {
     }
 
   const readStatement = db.prepare("SELECT value_json, updated_at FROM app_state WHERE section = ?");
+  const revisionStatement = db.prepare("SELECT updated_at FROM app_state WHERE section = ?");
   const writeStatement = db.prepare(`
     INSERT INTO app_state(section, value_json, updated_at)
     VALUES (?, ?, ?)
@@ -579,7 +580,7 @@ export function createAppDatabase(databasePath) {
 
   function sectionUpdatedAt(section) {
     if (!APP_STATE_SECTIONS.includes(section)) return 0;
-    return Math.max(0, Number(readStatement.get(section)?.updated_at) || 0);
+    return Math.max(0, Number(revisionStatement.get(section)?.updated_at) || 0);
   }
 
   // Only call this with an active SQLite write transaction. Shared by CAS,

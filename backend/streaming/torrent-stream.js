@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { probeCopiedSeekOrigin } from "../media/transcode-start.js";
+import { probeCopiedSeekOrigin, pipeOwnedMediaResponse, av1SeekPublicFailure } from "../media/transcode-start.js";
+import { mediaAdmissionsClosed } from "../media/media-shutdown.js";
 import { verifyTorrentFileByteRange } from "../media/verified-torrent-range.js";
 import { isTorrentFileFullyVerified } from "../media/verified-torrent-file.js";
 import { indexedCacheEligibility } from "../media/indexed-video-cache.js";
@@ -18,7 +19,8 @@ import { json, localRequestRejected, methodNotAllowed } from "../app/http-helper
 import {
   internalTorrentSource, rejectOversizeVideo, safeTorrentRelativePath, trackOpenStream,
 } from "../torrents/torrent-sessions.js";
-import { getCachedMediaProbe } from "../media/torrent-probe.js";
+import { getCachedMediaProbe, probeTorrentFile, isCurrentNativeMediaProbe, nativeCopyProbeGeneration, isCurrentNativeDirectSource, noteNativeDirectMediaProgress } from "../media/torrent-probe.js";
+import { originalSourceStreamEvidence } from "../../shared/media/source-video-evidence.js";
 
 const MAX_COPIED_SEEK_PROBES = 2;
 const MAX_COPIED_SEEK_SUBSCRIBERS = 16;
@@ -363,16 +365,22 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
     inputPath };
   if (url.pathname.endsWith('/progressive/events')) {
     const status = await progressiveIndexCache.status(params);
+    if (req.aborted || res.destroyed || res.writableEnded) return;
+    // Status can finish after the exact session was retired or recycled.
+    if (mediaAdmissionsClosed() || session.closing || torrentSessions.get(session.id) !== session
+      || session.torrent?.files?.[fileIndex] !== file) {
+      json(res, 404, {error:'Progressive events unavailable'}); return;
+    }
     if (req.method !== 'GET' || !status.identityKey
       || storage.limits().remuxCacheEnabled !== true) {
       json(res, 404, {error:'Progressive events unavailable'}); return;
     }
     const key = status.identityKey;
     let clients = progressiveReadyListeners.get(key);
-    if (!clients) { clients = new Set(); progressiveReadyListeners.set(key,clients); }
-    if (clients.size >= 8 || progressiveReadyListeners.size > 64) {
+    if (clients ? clients.size >= 8 : progressiveReadyListeners.size >= 64) {
       json(res, 429, {error:'Too many active progressive viewers'}); return;
     }
+    if (!clients) { clients = new Set(); progressiveReadyListeners.set(key,clients); }
     res.writeHead(200, {'Content-Type':'text/event-stream; charset=utf-8',
       'Cache-Control':'no-store', 'Connection':'keep-alive',
       'X-Content-Type-Options':'nosniff'});
@@ -385,7 +393,8 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
     res.write(': verified-sections\n\n');
     const remove=()=>{
       clients.delete(entry);
-      if (!clients.size) progressiveReadyListeners.delete(key);
+      if (!clients.size && progressiveReadyListeners.get(key) === clients)
+        progressiveReadyListeners.delete(key);
     };
     req.once('aborted',remove);
     res.once('close',remove);
@@ -393,6 +402,12 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
   }
   if (statusOnly) {
     const status = await progressiveIndexCache.status(params);
+    if (req.aborted || res.destroyed || res.writableEnded) return;
+    // Do not record a retry attempt or start work for a retired request.
+    if (mediaAdmissionsClosed() || session.closing || torrentSessions.get(session.id) !== session
+      || session.torrent?.files?.[fileIndex] !== file) {
+      json(res, 404, {error:'Progressive source unavailable'}); return;
+    }
     // HEAD must remain read-only; GET explicitly opts into the bounded local
     // producer. A cache miss cannot prevent the original playback response.
     // Partial means a previous producer stopped/faulted but its individually
@@ -435,7 +450,11 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
   const id = /\/progressive\/window\/([a-f0-9]{64})$/.exec(url.pathname)?.[1];
   if (!id) { json(res, 400, { error: "Invalid progressive video window" }); return; }
   const reader = await progressiveIndexCache.open(params, id);
-  if (!reader) { json(res, 404, { error: "Verified video window unavailable" }); return; }
+  if (!reader) {
+    if (!req.aborted && !res.destroyed && !res.writableEnded)
+      json(res, 404, { error: "Verified video window unavailable" });
+    return;
+  }
   try {
     // Cache.open() validates its pin, but a source switch or Settings OFF can
     // occur after that async validation and before the HTTP response starts.
@@ -449,7 +468,8 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
         ? verifyTorrentFileByteRange(session.torrent,fileIndex,
             {start:0,end:reader.sourceByteEnd}).verified === true
         : isTorrentFileFullyVerified(session.torrent,fileIndex);
-    if (torrentSessions.get(session.id) !== session
+    if (mediaAdmissionsClosed() || session.closing || torrentSessions.get(session.id) !== session
+      || session.torrent?.files?.[fileIndex] !== file
       || storage.limits().remuxCacheEnabled !== true || !proof) {
       json(res, 404, { error: "Verified video window unavailable" });
       return;
@@ -461,6 +481,13 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
       "X-LVL-Progressive-Start-Seconds": String(reader.start),
       "X-LVL-Progressive-End-Seconds": String(reader.end),
       "X-LVL-Progressive-Source": session.id,
+      "X-LVL-Progressive-File": String(fileIndex),
+      "X-LVL-Progressive-Audio": String(audioIndex),
+      "X-LVL-Progressive-Audio-Mode": audioMode,
+      "X-LVL-Progressive-Window": reader.id,
+      "X-LVL-Progressive-Media-Start-Seconds": String(reader.mediaStart),
+      "X-LVL-Progressive-Timeline-Offset-Seconds": String(reader.timelineOffsetSeconds ?? 0),
+      "X-LVL-Progressive-Init-Hash": reader.initHash,
     };
     if (req.method === "HEAD") { res.writeHead(200, headers); res.end(); return; }
     trackOpenStream(session, res, fileIndex);
@@ -492,6 +519,16 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
   }
   if (rejectOversizeVideo(res, file)) return;
 
+  const directToken=requestUrl?.searchParams?.get("originalDirect");
+  const explicitDirect=directToken!=null || requestUrl?.searchParams?.getAll("video")?.includes("copy");
+  const directOwnerCurrent=()=>!explicitDirect || (session.torrent?.files?.[fileIndex]===file && isCurrentNativeDirectSource(session,fileIndex,directToken));
+  if (explicitDirect) {
+    if (requestUrl.searchParams.getAll("originalDirect").length!==1
+      || requestUrl.searchParams.getAll("video").length!==1 || requestUrl.searchParams.get("video")!=="copy"
+      || !directOwnerCurrent()) {
+      json(res,409,{error:"Original direct source owner expired"}); return;
+    }
+  }
   // HEAD describes the full resource, independently of any Range header.
   const range = req.method === "HEAD" ? null : parseRange(req.headers.range, file.length);
   if (range === false) {
@@ -509,6 +546,7 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
   };
 
   if (req.method === "HEAD") {
+    if (!directOwnerCurrent()) { json(res,409,{error:"Original direct source owner expired"}); return; }
     res.writeHead(200, { ...commonHeaders, "Content-Length": file.length });
     res.end();
     return;
@@ -524,6 +562,7 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
     return;
   }
 
+  if (!directOwnerCurrent()) { stream.destroy(); json(res,409,{error:"Original direct source owner expired"}); return; }
   const pipeTorrentReader = () => {
     // Only server-issued, scoped opaque tags identify LVL-owned FFmpeg/FFprobe
     // readers. Anonymous browser/direct readers remain unknown. This role is
@@ -570,7 +609,12 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
     stream.once("end", detach);
     stream.once("close", detach);
     stream.on("error", () => res.destroy());
-    stream.pipe(res);
+    if (explicitDirect) {
+      void pipeOwnedMediaResponse(stream,req,res,directOwnerCurrent,
+        bytes=>noteNativeDirectMediaProgress(session,fileIndex,directToken,bytes)).catch(()=>{
+        if (!res.destroyed) res.destroy();
+      });
+    } else stream.pipe(res);
   };
 
   if (range) {
@@ -592,7 +636,8 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
 // Preflight for a copy-video fMP4 stream: FFmpeg seeks to a preceding video
 // keyframe, not to the requested timestamp. Only verified *decoded* timestamps
 // may be used as the absolute movie clock by the client. Never guess on errors.
-export async function copiedSeekOrigin(session, fileIndex, startSeconds, signal) {
+export async function copiedSeekOrigin(session, fileIndex, startSeconds, signal, nativeMedia = null) {
+  if (mediaAdmissionsClosed()) throw Object.assign(new Error("Media server is shutting down"), { statusCode: 503 });
   if (session.state !== "ready") throw Object.assign(new Error("Torrent metadata is not ready"), { statusCode: 425 });
   const file = session.torrent?.files?.[fileIndex];
   if (!file) throw Object.assign(new Error("Torrent file not found"), { statusCode: 404 });
@@ -602,23 +647,34 @@ export async function copiedSeekOrigin(session, fileIndex, startSeconds, signal)
     throw Object.assign(new Error("Torrent video exceeds size limit"), { statusCode: 413 });
   if (!Number.isFinite(startSeconds) || startSeconds < 0 || startSeconds > 24 * 60 * 60)
     throw Object.assign(new Error("Invalid seek start time"), { statusCode: 400 });
-  const knownDuration = Number(getCachedMediaProbe(session.id, fileIndex)?.durationSeconds) || 0;
+  const knownDuration = Number((nativeMedia || getCachedMediaProbe(session.id, fileIndex))?.durationSeconds) || 0;
   if (knownDuration && startSeconds > Math.max(0, knownDuration - 0.25))
     throw Object.assign(new Error("Seek is beyond playable video duration"), { statusCode: 422 });
   if (signal?.aborted) throw Object.assign(new Error("Seek origin request cancelled"), { statusCode: 499 });
+  const torrent=session.torrent, incarnation=session.incarnation, infoHash=session.infoHash,
+    fileName=file.name, filePath=file.path, fileLength=Number(file.length);
+  const ownerCurrent=()=>torrentSessions.get(session.id)===session && session.state==="ready"
+    && session.torrent===torrent && !torrent.destroyed && torrent.files[fileIndex]===file
+    && session.incarnation===incarnation && session.infoHash===infoHash && file.name===fileName
+    && file.path===filePath && Number(file.length)===fileLength && !mediaAdmissionsClosed()
+    && (!nativeMedia || isCurrentNativeMediaProbe(session,fileIndex,nativeMedia));
+  const generation=nativeMedia ? nativeCopyProbeGeneration(session,fileIndex,nativeMedia) : null;
+  if (!ownerCurrent() || nativeMedia && (!originalSourceStreamEvidence(nativeMedia) || !Number.isSafeInteger(generation)))
+    throw Object.assign(new Error("Copied-video source identity unavailable"),{statusCode:409});
   if (startSeconds === 0) return { requestedStartSeconds: 0, effectiveStartSeconds: 0, prerollSeconds: 0, verified: true };
-  const key = `${session.id}:${fileIndex}:${startSeconds}`;
+  const key = `${session.id}:${fileIndex}:${startSeconds}:${generation??"legacy"}`;
   const cached = copiedSeekOriginCache.get(key);
-  if (cached && cached.session === session && cached.expiresAt > Date.now()) return cached.result;
+  if (cached && cached.ownerCurrent?.() && cached.file===file && cached.expiresAt > Date.now()) return cached.result;
+  if (cached) copiedSeekOriginCache.delete(key);
   const shared = copiedSeekOriginInflight.get(key);
   if (shared) {
-    if (shared.session !== session || shared.controller.signal.aborted || shared.finished)
+    if (shared.session !== session || shared.file!==file || !shared.ownerCurrent() || shared.controller.signal.aborted || shared.finished)
       throw Object.assign(new Error("Copied-video source changed during lookup"), { statusCode: 410 });
     return subscribeCopiedSeekOrigin(shared, signal);
   }
   if (activeCopiedSeekProbes >= MAX_COPIED_SEEK_PROBES)
     throw Object.assign(new Error("Copied-video seek probe is busy"), { statusCode: 429 });
-  const flight = { key, session, controller: new AbortController(), subscribers: new Set(), finished: false };
+  const flight = { key, session, file, ownerCurrent, controller: new AbortController(), subscribers: new Set(), finished: false };
   activeCopiedSeekProbes += 1;
   copiedSeekOriginInflight.set(key, flight);
   const subscribed = subscribeCopiedSeekOrigin(flight, signal);
@@ -627,31 +683,49 @@ export async function copiedSeekOrigin(session, fileIndex, startSeconds, signal)
   void (async () => {
     let result;
     let failure;
-    const tagged = typeof internalTorrentSource === "function"
-      ? internalTorrentSource(session, fileIndex, "probe") : null;
-    const source = tagged?.url || `http://127.0.0.1:${port}/api/torrents/${encodeURIComponent(session.id)}/files/${fileIndex}/stream`;
+    let tagged = null;
+    let probeEntered = false;
+    let retired = false;
+    const retire = () => {
+      if (retired) return;
+      retired = true;
+      // This is the only release of the admission and source-reader lease.
+      // A timed-out/aborted HTTP promise can settle while its FFprobe still
+      // owns pipes and a PID; the callback runs on close or no-PID failure.
+      try { tagged?.release(); }
+      catch { /* A stale reader's release must not strand the physical probe slot. */ }
+      finally { activeCopiedSeekProbes -= 1; }
+    };
     try {
       if (flight.controller.signal.aborted) throw Object.assign(new Error("Seek origin request cancelled"), { statusCode: 499 });
+      tagged = typeof internalTorrentSource === "function"
+        ? internalTorrentSource(session, fileIndex, "probe") : null;
+      const source = tagged?.url || `http://127.0.0.1:${port}/api/torrents/${encodeURIComponent(session.id)}/files/${fileIndex}/stream`;
+      probeEntered = true;
       result = await probeCopiedSeekOrigin({ source, requestedStartSeconds: startSeconds,
-        executable: ffprobePath, signal: flight.controller.signal });
+        executable: ffprobePath, signal: flight.controller.signal, onRetired: retire,
+        expectedVideo: nativeMedia ? {index:nativeMedia.video.streamIndex,codec:nativeMedia.video.codec} : null });
       // An abandoned probe can complete despite cancellation. Its result must
       // never enter the cache or overwrite a subsequent fresh probe's result.
       if (flight.controller.signal.aborted)
         throw Object.assign(new Error("Seek origin request cancelled"), { statusCode: 499 });
-      if (torrentSessions.get(session.id) !== session || session.state !== "ready")
+      if (mediaAdmissionsClosed())
+        throw Object.assign(new Error("Media server is shutting down"), { statusCode: 503 });
+      if (!ownerCurrent())
         throw Object.assign(new Error("Copied-video source changed during lookup"), { statusCode: 410 });
       if (flight.subscribers.size) {
         for (const [itemKey, item] of copiedSeekOriginCache) if (item.expiresAt <= Date.now()) copiedSeekOriginCache.delete(itemKey);
         if (copiedSeekOriginCache.size >= MAX_COPIED_SEEK_CACHE_ENTRIES) copiedSeekOriginCache.delete(copiedSeekOriginCache.keys().next().value);
-        copiedSeekOriginCache.set(key, { result, session, expiresAt: Date.now() + COPIED_SEEK_CACHE_TTL_MS });
+        copiedSeekOriginCache.set(key, { result, session, file, ownerCurrent, expiresAt: Date.now() + COPIED_SEEK_CACHE_TTL_MS });
       }
     } catch (error) {
       failure = error;
     } finally {
-      tagged?.release();
+      // If admission failed before invoking the probe, no child exists to
+      // retire. Otherwise only the owned-child callback can release the slot.
+      if (!probeEntered) retire();
       flight.finished = true;
       if (copiedSeekOriginInflight.get(key) === flight) copiedSeekOriginInflight.delete(key);
-      activeCopiedSeekProbes -= 1;
       for (const subscriber of flight.subscribers) {
         subscriber.signal?.removeEventListener("abort", subscriber.cancel);
         if (failure) subscriber.reject(failure);
@@ -677,7 +751,8 @@ function subscribeCopiedSeekOrigin(flight, signal) {
       reject(Object.assign(new Error("Seek origin request cancelled"), { statusCode: 499 }));
       if (!flight.subscribers.size && !flight.finished) {
         // Remove abandoned work from the coalescing map immediately. The job
-        // slot remains occupied until the underlying FFprobe promise settles.
+        // slot and source lease remain occupied until the owned child retires,
+        // even if its HTTP-facing probe promise rejects before that close.
         if (copiedSeekOriginInflight.get(flight.key) === flight) copiedSeekOriginInflight.delete(flight.key);
         flight.controller.abort();
       }
@@ -713,11 +788,15 @@ export async function copiedSeekOriginEndpoint(req, res, session, fileIndex, url
   req.once("aborted", cancel);
   res.once("close", cancel);
   try {
-    const result = await copiedSeekOrigin(session, fileIndex, start, controller.signal);
+    const nativeMedia = url.searchParams.get("original") === "1"
+      ? await probeTorrentFile(session,fileIndex,{requireNative:true}) : null;
+    if (controller.signal.aborted) return;
+    const result = await copiedSeekOrigin(session, fileIndex, start, controller.signal,nativeMedia);
     if (!controller.signal.aborted && !res.destroyed && !res.writableEnded) json(res, 200, result);
   } catch (error) {
     if (!controller.signal.aborted && !res.destroyed && !res.writableEnded)
       json(res, error?.statusCode && error.statusCode !== 499 ? error.statusCode : 422,
+        av1SeekPublicFailure(error) ||
         { error: String(error?.message || "Could not verify copied-video seek origin").slice(0, 300) });
   } finally {
     req.off("aborted", cancel);
@@ -727,7 +806,8 @@ export async function copiedSeekOriginEndpoint(req, res, session, fileIndex, url
 
 export async function serveRemuxWarmWindow(req,res,session,fileIndex,requestUrl){
   if(req.method!=="GET")return methodNotAllowed(res,["GET"]);
-  if(!session.torrent?.files?.[fileIndex]){
+  const file=session.torrent?.files?.[fileIndex];
+  if(!file){
     json(res,404,{error:"Torrent video unavailable"});return;
   }
   const producerToken=requestUrl.searchParams.get("producer")||"";
@@ -739,7 +819,11 @@ export async function serveRemuxWarmWindow(req,res,session,fileIndex,requestUrl)
     sessionId:session.id,fileIndex,sourceIdentity:session.infoHash,
     producerToken,startSeconds:Number(start),maxWindowBytes:16*1024*1024,
   });
-  if(!window){json(res,404,{error:"Warm remux window unavailable"});return;}
+  if(!window){
+    if(!req.aborted&&!res.destroyed&&!res.writableEnded)
+      json(res,404,{error:"Warm remux window unavailable"});
+    return;
+  }
   async function* segments(){
     for(const range of window.ranges){
       for(let offset=range.start;offset<=range.end;){
@@ -752,7 +836,12 @@ export async function serveRemuxWarmWindow(req,res,session,fileIndex,requestUrl)
     }
   }
   try{
-    if(res.destroyed||res.writableEnded)return;
+    if(req.aborted||res.destroyed||res.writableEnded)return;
+    // A pinned cache lookup is not authority to admit a retired source.
+    if(mediaAdmissionsClosed()||session.closing||torrentSessions.get(session.id)!==session
+      ||session.torrent?.files?.[fileIndex]!==file||storage.limits().remuxCacheEnabled!==true){
+      json(res,404,{error:"Warm remux window unavailable"});return;
+    }
     res.writeHead(200,{
       "Content-Type":"video/mp4","Content-Length":String(window.bytes),
       "Cache-Control":"no-store","Accept-Ranges":"none",

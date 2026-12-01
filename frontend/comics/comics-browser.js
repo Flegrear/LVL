@@ -52,23 +52,25 @@ export function comicBrowserMarkup(filters = state.filters, { year = new Date().
     + `<div class="anime-browser-footer">${buttonMarkup({ label: "Load more", attrs: { "data-comic-browser-more": "", hidden: true } })}</div></section>`;
 }
 
-export function comicBrowserCardMarkup(comic, { inLibrary = false, desktopPosterOverlay = false } = {}) {
+export function comicBrowserCardMarkup(comic, { inLibrary = false, desktopPosterOverlay = false, androidPosterOverlay = false } = {}) {
   const meta = [t(formatLabel(comic)), comic.year ? String(comic.year) : "", Number(comic.score) > 0 ? `${Number(comic.score).toFixed(1)}/10` : ""].filter(Boolean).join(" - ");
   const catalog = catalogArtworkMark(comic.anilistId, comic.cover);
   const imageAttrs = catalog ? ` data-comics-art-id="${catalog.id}" data-comics-art-original="${escapeHtml(catalog.url)}"` : "";
-  // Opt in only through the Android Discover wrapper. Keep the exact opened
+  // Opt in only through the desktop or Android Discover wrapper. Keep the exact opened
   // AniList identity, signed art attributes and saved badge for both variants.
   const numericScore = Number(comic.score);
   const score = Number.isFinite(numericScore) && numericScore > 0 && numericScore <= 10
     ? numericScore.toFixed(1) : "";
-  const overlay = desktopPosterOverlay
-    ? (score ? `<span class="desktop-comics-poster-score" title="${escapeHtml(t("Score"))}: ${score}/10">${score}</span>` : "")
-      + `<strong class="desktop-comics-poster-title">${escapeHtml(comic.title)}</strong>`
+  // The desktop and the Android Comics sections each style their own overlay.
+  const posterOverlay = desktopPosterOverlay ? "desktop" : androidPosterOverlay ? "android" : "";
+  const overlay = posterOverlay
+    ? (score ? `<span class="${posterOverlay}-comics-poster-score" title="${escapeHtml(t("Score"))}: ${score}/10">${score}</span>` : "")
+      + `<strong class="${posterOverlay}-comics-poster-title">${escapeHtml(comic.title)}</strong>`
     : "";
-  return `<button class="anime-browser-card comic-browser-card${desktopPosterOverlay ? " desktop-comics-card" : ""}" type="button" data-comics-open="${escapeHtml(String(comic.anilistId))}">`
+  return `<button class="anime-browser-card comic-browser-card${posterOverlay ? ` ${posterOverlay}-comics-card` : ""}" type="button" data-comics-open="${escapeHtml(String(comic.anilistId))}">`
     + `<span class="anime-browser-art">${comic.cover ? `<img src="${escapeHtml(comic.cover)}" alt="" loading="lazy" decoding="async" data-fallback="poster" data-fallback-title="${escapeHtml(comic.title)}"${imageAttrs} />` : ""}`
     + (inLibrary ? `<span class="comic-browser-badge">${escapeHtml(t("In Library"))}</span>` : "") + overlay + "</span>"
-    + (desktopPosterOverlay ? "</button>"
+    + (posterOverlay ? "</button>"
       // Only the title shows below the cover; format, year and score stay for screen readers.
       : `<strong>${escapeHtml(comic.title)}</strong><span class="ui-visually-hidden">${escapeHtml(meta)}</span></button>`);
 }

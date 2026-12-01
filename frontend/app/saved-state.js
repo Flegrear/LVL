@@ -120,6 +120,8 @@ const APP_DB_TAB_LIBRARY_PENDING_KEY = "blackline-db-library-pending-tab-v1";
 // sessionStorage. The browser cache already owns the pending full Library; only
 // a small, verified pre-edit tracking certificate needs durable storage.
 const APP_DB_LIBRARY_RECOVERY_KEY = "blackline-db-library-tracking-recovery-v1";
+// A downloaded conflict copy acknowledges only that exact visible export in
+// its local profile/storage scope, never the conflict or its pending CAS.
 const APP_DB_LIBRARY_NOTICE_BACKUP_KEY = "blackline-library-notice-backup-v1";
 let persistentAppReviewScope = null;
 
@@ -425,12 +427,23 @@ function libraryReviewScopeFromClaim(claim) {
       claim.profileId, claim.accountFingerprint, claim.syncFingerprint,
       claim.syncGeneration, claim.accountState,
     ]));
-  // Without a verified profile/account claim, do not persist suppression.
+  // An unconfirmed/partial claim can still name the durable local profile.
+  // Hash the identifier; never persist a raw profile/account/repository ID.
+  if (typeof claim?.profileId === "string" && claim.profileId.length >= 16
+    && claim.profileId.length <= 256)
+    return "profile:" + persistentLibraryCacheFingerprint(claim.profileId);
+  // No stable profile from the backend: bind this UI-only acknowledgement to
+  // the WebView storage origin, never to an invented account identity.
+  try {
+    const origin = typeof location === "undefined" ? null : location.origin;
+    if (typeof origin === "string" && origin && origin !== "null")
+      return "origin:" + persistentLibraryCacheFingerprint(origin);
+  } catch {}
   return null;
 }
 
 function currentLibraryReviewIdentity(exportContents = null) {
-  const scope = persistentAppReviewScope;
+  const scope = persistentAppReviewScope || libraryReviewScopeFromClaim(null);
   if (!scope) return null; // If no stable storage origin exists, keep warning.
   try {
     const contents = typeof exportContents === "string"
@@ -1362,7 +1375,8 @@ function saveLegacyBootstrapOrigin(claim) {
 }
 
 export async function hydratePersistentAppState() {
-  persistentAppReviewScope = null;
+  // A restarted hydration cannot reuse another profile's prior notice scope.
+  persistentAppReviewScope = libraryReviewScopeFromClaim(null);
   // Unsaved changes of a section whose browser copy didn't fit can't be recovered from that copy
   // (it holds nothing): keep the database's version instead of replacing it with an empty one.
   for (const key of localCopyUnloaded) {

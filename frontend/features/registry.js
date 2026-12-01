@@ -7,6 +7,17 @@
 import { comicsFeature } from "../comics/feature.js";
 import { desktopComicsFeature } from "../comics/desktop-comics.js";
 import { phoneLayoutFeature } from "../phone/phone-layout.js";
+import { androidSectionsEnabled, androidSectionsFeature } from "../phone/android-sections.js";
 import { syncFeature } from "../sync/feature.js";
 
-export const CLIENT_FEATURES = Object.freeze([comicsFeature, desktopComicsFeature, phoneLayoutFeature, syncFeature]);
+// The Android-only shell must never change desktop or ordinary browser-phone UI.
+// Both Comics sections register the /comics view: the Android app gets its own
+// (inside the Android shell), every other window gets the desktop one.
+const androidApp = androidSectionsEnabled();
+export const CLIENT_FEATURES = Object.freeze([
+  comicsFeature,
+  ...(androidApp ? [] : [desktopComicsFeature]),
+  phoneLayoutFeature,
+  ...(androidApp ? [androidSectionsFeature] : []),
+  syncFeature,
+]);

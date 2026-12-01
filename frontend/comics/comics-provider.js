@@ -83,13 +83,18 @@ export function mountProviderBrowser(section, ctx, { standalone = false, isCurre
   // The existing Android panel still calls this favorite-only browser. Route
   // just that mounted Sources panel to the new full directory, without
   // changing the desktop provider or the caller's synchronous disposal API.
-  if (standalone && section.closest('.desktop-comics-panel[data-comics-tab="sources"]')) {
+  // The desktop and the Android Comics sections each have their own Sources view.
+  const desktopPanel = section.closest('.desktop-comics-panel[data-comics-tab="sources"]');
+  if (standalone && (desktopPanel || section.closest('.android-comics-panel[data-comics-tab="sources"]'))) {
     const holder = section.parentElement;
     let disposed = false;
     let cleanup = null;
-    void import("./desktop-comics-sources.js").then(({ mountDesktopComicsSources }) => {
+    const view = desktopPanel
+      ? import("./desktop-comics-sources.js").then((module) => module.mountDesktopComicsSources)
+      : import("./android-comics-sources.js").then((module) => module.mountAndroidComicsSources);
+    void view.then((mountSources) => {
       if (disposed || !holder?.isConnected || !isCurrent()) return;
-      cleanup = mountDesktopComicsSources(holder, ctx, { isCurrent });
+      cleanup = mountSources(holder, ctx, { isCurrent });
     }).catch((error) => {
       if (!disposed && section.isConnected && isCurrent()) {
         const message = section.querySelector(".comic-provider__status");

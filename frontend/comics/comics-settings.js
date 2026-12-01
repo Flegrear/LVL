@@ -47,7 +47,6 @@ export function comicsSwitchMarkup(on) {
 }
 
 function adultFilterMarkup(settings) {
-
   const known = typeof settings?.showAdult === "boolean";
   const filtered = known && settings.showAdult === false;
   return `<section class="settings-card comics-card comics-settings__adult"><div class="settings-card__head"><h2>${escapeHtml(t("Content"))}</h2></div>`

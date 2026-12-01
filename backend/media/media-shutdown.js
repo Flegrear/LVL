@@ -10,26 +10,42 @@ export function mediaAdmissionsClosed() { return admissionClosed; }
 // objects before returning to the event loop so shutdown can stop and drain
 // them even when an HTTP request has already gone away.
 const ownedMediaChildren = new Set();
-export function registerMediaShutdownChild(child) {
+export function registerMediaShutdownChild(child, onRetired = null) {
   if (!child || typeof child.once !== 'function') throw new TypeError('Expected an owned media child');
-  if (admissionClosed) {
-    // A spawn racing the final admission check is still ours to retire.
-    void stopChild(child, 2500);
-    return false;
-  }
+  // Register even when admission closed between the caller's preflight and
+  // spawn. A rejected child still belongs to us until physical close/no-PID
+  // failure; its caller must keep any process slot and source lease until then.
+  let retired = false;
+  const retire = () => {
+    if (retired) return;
+    retired = true;
+    ownedMediaChildren.delete(child);
+    onRetired?.();
+  };
   ownedMediaChildren.add(child);
   child.once('close', () => {
     child.closeConfirmed = true;
-    ownedMediaChildren.delete(child);
+    retire();
   });
   child.once('error', () => {
     if (Number.isSafeInteger(child.pid) && child.pid > 0) return;
     child.spawnFailure = true;
-    ownedMediaChildren.delete(child);
+    retire();
   });
+  if (admissionClosed) {
+    void stopChild(child, 2500);
+    return false;
+  }
   return true;
 }
 export function mediaShutdownChildCount() { return ownedMediaChildren.size; }
+
+// Cancellation outside the server's final shutdown uses the same exact-child
+// TERM, overdue KILL, and exited-pipe drain protocol. A deadline only ends
+// the wait; the registry continues owning a child whose close is unconfirmed.
+export function stopRegisteredMediaChild(child, timeoutMs = 2500) {
+  return stopChild(child, timeoutMs);
+}
 
 function stopChild(child, timeoutMs) {
   return new Promise(resolve => {
@@ -55,7 +71,9 @@ function stopChild(child, timeoutMs) {
     };
     child.once?.('close', onClose);
     child.on?.('error', onError);
-    try { if (child.exitCode == null && child.signalCode == null) child.kill?.('SIGTERM'); } catch {}
+    const runningWithPid = () => Number.isSafeInteger(child.pid) && child.pid > 0
+      && child.exitCode == null && child.signalCode == null;
+    try { if (runningWithPid()) child.kill?.('SIGTERM'); } catch {}
     // After cancellation there is no response consumer left to drain paused
     // media output. Read to EOF to allow ChildProcess 'close' to arrive.
     const pipes = [child.stdout, child.stderr, child.stdio?.[3]]
@@ -64,9 +82,9 @@ function stopChild(child, timeoutMs) {
       try { pipe.resume?.(); } catch {}
     }
     killTimer = setTimeout(() => {
-      if (child.exitCode == null && child.signalCode == null) {
+      if (runningWithPid()) {
         try { child.kill?.('SIGKILL'); } catch {}
-      } else {
+      } else if (child.exitCode != null || child.signalCode != null) {
         // A confirmed exited child can still hold a never-ending synthetic
         // pipe. Break those handles without ever signalling a recycled PID.
         for (const pipe of pipes) {
@@ -118,11 +136,17 @@ export function createMediaResourceShutdown({
       });
       const results = await Promise.race([all, expired]);
       clearTimeout(timer);
+      // A process can be spawned just after the shutdown snapshot and rejected
+      // by registerMediaShutdownChild(). It is still tracked and being stopped;
+      // never report shutdown complete while that exact child is unretired.
+      const unretiredMediaChildCount = ownedMediaChildren.size;
       return {
         complete: Array.isArray(results) && results.every(value =>
-          value.status === 'fulfilled' && value.value !== false && value.value?.complete !== false),
+          value.status === 'fulfilled' && value.value !== false && value.value?.complete !== false)
+          && unretiredMediaChildCount === 0,
         childCount: children.length,
         registeredChildCount: tracked.length,
+        unretiredMediaChildCount,
         confirmedChildren: Array.isArray(results) ? childStops.filter((_, i) =>
           results[i + 2]?.status === 'fulfilled' && results[i + 2].value === true).length : 0,
         sessionCount: sessions.length,

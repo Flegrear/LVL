@@ -1,0 +1,64 @@
+/* Android Comics Sources directory and per-source browsing. Desktop is unchanged. */
+.android-comics-directory, .android-comics-source-detail { color: var(--text, #f1f1f3); padding: 0 0 20px; }
+.android-comics-directory[hidden], .android-comics-source-detail[hidden] { display: none !important; }
+.android-comics-directory-heading { margin: 0 0 16px; }
+.android-comics-directory-heading h2 { margin: 0 0 4px; font-size: 1.14rem; font-weight: 720; }
+.android-comics-directory-heading p, .android-comics-directory-status, .android-comics-source-detail-status { margin: 0 0 12px; color: var(--text-muted, #999eaa); font-size: .82rem; line-height: 1.45; }
+.android-comics-directory-status.is-error, .android-comics-source-detail-status.is-error { color: var(--error, #ec8989); }
+.android-comics-directory-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(116px, .45fr); gap: 8px; margin: 0 0 12px; }
+.android-comics-directory-filters label { min-width: 0; }
+.android-comics-directory-filters input, .android-comics-directory-filters select { width: 100%; height: 42px; min-width: 0; padding: 0 11px; border: 1px solid var(--border, #35363b); background: var(--surface, #1a1b1f); color: inherit; border-radius: 9px; font: inherit; font-size: .88rem; }
+.android-comics-source-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0; }
+.android-comics-source-row { display: flex; align-items: center; min-height: 66px; border-bottom: 1px solid var(--border, #2d2e33); gap: 6px; }
+.android-comics-source-open { display: flex; align-items: center; gap: 11px; min-width: 0; flex: 1; padding: 9px 0; color: inherit; border: 0; background: none; text-align: left; font: inherit; cursor: pointer; }
+.android-comics-source-row:not(.is-favorite) .android-comics-source-open { color: #b6b9c1; }
+.android-comics-source-mark { display: grid; place-items: center; position: relative; width: 39px; height: 46px; flex: 0 0 auto; color: var(--text-muted, #aab0b8); font-size: 1.04rem; font-weight: 650; }
+.android-comics-source-mark:has(img) > span { visibility: hidden; }
+.android-comics-source-mark img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; }
+.android-comics-source-copy { min-width: 0; display: flex; flex: 1; flex-direction: column; gap: 4px; }
+.android-comics-source-copy strong { font-size: .92rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.android-comics-source-copy small { font-size: .75rem; color: var(--text-muted, #9296a0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.android-comics-source-open:focus-visible, .android-comics-source-favorite:focus-visible { outline: 2px solid #fff; outline-offset: 2px; border-radius: 7px; }
+.android-comics-source-favorite { width: 43px; height: 44px; padding: 11px; flex: 0 0 auto; display: grid; place-items: center; border: 0; background: transparent; color: #787d88; cursor: pointer; }
+.android-comics-source-favorite svg { width: 22px; height: 22px; fill: transparent; transition: fill .15s ease, color .15s ease; }
+.android-comics-source-favorite.is-favorite { color: #fff; }
+.android-comics-source-favorite.is-favorite svg { fill: currentColor; }
+.android-comics-source-favorite:disabled { opacity: .45; cursor: progress; }
+.android-comics-sources-more { display: block; min-height: 42px; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--border, #37393f); color: inherit; background: var(--surface, #24262c); margin: 15px auto; font: inherit; font-size: .82rem; cursor: pointer; }
+.android-comics-sources-more[hidden] { display: none !important; }
+.android-comics-source-manager { margin: 22px 0 0; border-top: 1px solid var(--border, #37393f); padding-top: 10px; }
+.android-comics-source-manager > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 2px; font-size: .89rem; font-weight: 650; cursor: pointer; list-style: none; }
+.android-comics-source-manager > summary::-webkit-details-marker { display: none; }
+.android-comics-source-manager[open] > summary > svg { transform: rotate(180deg); }
+.android-comics-source-repositories { color: var(--text-muted, #999eaa); font-size: .76rem; line-height: 1.45; margin: 4px 0 10px; overflow-wrap: anywhere; }
+.android-comics-source-manager [data-android-source-manager-body] { display: grid; gap: 12px; padding: 8px 0 18px; }
+.android-comics-source-manager .comics-settings__group { min-width: 0; }
+.android-comics-source-detail-head { display: flex; align-items: center; gap: 9px; min-height: 55px; margin: 0 0 12px; }
+.android-comics-source-detail-head > button { border: 0; background: none; color: inherit; width: 34px; height: 40px; flex: 0 0 34px; display: grid; place-items: center; cursor: pointer; }
+.android-comics-source-detail-head > button svg { width: 20px; height: 20px; }
+.android-comics-source-mark--header { width: 42px; height: 42px; flex: 0 0 42px; border-radius: 8px; background: #111; color: #b9bdc4; font-size: .87rem; letter-spacing: .02em; overflow: hidden; }
+.android-comics-source-mark--header img { object-fit: contain; }
+.android-comics-source-detail-name { min-width: 0; flex: 1; padding-left: 6px; }
+.android-comics-source-detail-name h2 { font-size: 1.03rem; margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.android-comics-source-detail-name small { display: block; font-size: .7rem; color: var(--text-muted, #9599a3); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.android-comics-source-modes { display: flex; border-bottom: 1px solid var(--border, #37393f); margin: 0 0 8px; gap: 21px; }
+.android-comics-source-modes button { border: 0; background: none; border-bottom: 2px solid transparent; color: var(--text-muted, #9296a0); padding: 11px 2px 12px; font: inherit; font-size: .95rem; font-weight: 600; cursor: pointer; }
+.android-comics-source-modes button[aria-selected="true"] { color: #fff; border-bottom-color: #fff; }
+.android-comics-source-cover-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 17px 8px; }
+.android-comics-source-help { display: flex; gap: 9px; margin: 0 0 12px; flex-wrap: wrap; }
+.android-comics-source-help[hidden], .android-comics-source-help button[hidden] { display: none !important; }
+.android-comics-source-help button { border: 1px solid var(--border, #34363c); background: var(--surface, #24262c); color: inherit; border-radius: 8px; min-height: 38px; padding: 7px 12px; font: inherit; font-size: .82rem; cursor: pointer; }
+.android-comics-source-cover { position: relative; display: block; min-width: 0; width: 100%; aspect-ratio: 2 / 3; padding: 0; overflow: hidden; border: 0; border-radius: 6px; background: var(--surface-elevated, #2b2c31); color: #fff; font: inherit; text-align: left; cursor: pointer; }
+.android-comics-source-cover-art { position: absolute; inset: 0; display: block; background: var(--surface-elevated, #2b2c31); }
+.android-comics-source-cover-art img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.android-comics-source-cover strong { position: absolute; inset: auto 0 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; padding: 14px 7px 7px; background: linear-gradient(180deg, transparent 0%, rgba(0,0,0,.34) 42%, rgba(0,0,0,.72) 100%); color: #fff; font: var(--ui-type-card-title, 600 13px/1.3 var(--font-sans)); text-shadow: 0 1px 3px rgba(0,0,0,.95); }
+.android-comics-source-detail-status { margin-bottom: 8px; }
+.android-comics-source-detail-status:empty { display: none; }
+.android-comics-source-cover:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.android-comics-source-cover:disabled { opacity: .6; }
+.android-comics-source-preview { position: relative; margin-top: 16px; padding: 16px; border: 1px solid #fff; border-radius: 10px; background: var(--surface, #1a1b1f); }
+.android-comics-source-preview h3 { margin: 0 32px 8px 0; }
+.android-comics-source-preview p { font-size: .82rem; color: var(--text-muted, #aab0b8); }
+.android-comics-source-preview > button { position: absolute; right: 8px; top: 8px; border: 0; background: transparent; color: #fff; padding: 8px; cursor: pointer; }
+.android-comics-source-preview img { display: block; max-width: 120px; max-height: 180px; object-fit: cover; border-radius: 8px; margin-bottom: 10px; }
+@media (max-width: 360px) { .android-comics-source-cover-grid { gap: 13px 6px; } .android-comics-source-detail-head { gap: 5px; } .android-comics-directory-filters { grid-template-columns: minmax(0, 1fr) 112px; } }

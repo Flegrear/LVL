@@ -375,7 +375,7 @@ export function createRemuxSegmentCache({sessionsRoot,enabled=()=>false,allowanc
       producerToken:crypto.randomBytes(24).toString('hex'),
       path:path.join(group.dir,key+'.part'),readyPath:path.join(group.dir,key+'.mp4'),
       pending:0,queue:[],pumping:false,pumpPromise:null,handle:null,
-      disabled:false,closed:false,finalized:false,
+      disabled:false,closed:false,finalized:false,retryTimer:null,
       quota:createSharedCacheReservation({ sessionsRoot,
         allowance:bytes=>allowance(bytes,identity) })};
     let resolveFinalization;
@@ -387,20 +387,33 @@ export function createRemuxSegmentCache({sessionsRoot,enabled=()=>false,allowanc
     };
     record.settleFinalization=settleFinalization;
     group.entries.set(key,record);
-    async function stopAndDiscard(){
+    let discardPromise=null,discarded=false;
+    const disableRecording=()=>{
       record.disabled=true;record.queue.length=0;record.pending=0;
+      record.quota.cancelReservations();
+    };
+    function stopAndDiscard(){
+      disableRecording();
+      if(discardPromise)return discardPromise;
+      if(discarded)return Promise.resolve();
+      if(record.retryTimer!==null){clearTimeout(record.retryTimer);record.retryTimer=null;}
+      discardPromise=discardOnce().finally(()=>{discardPromise=null;});
+      return discardPromise;
+    }
+    async function discardOnce(){
       try{
         if(record.handle){
           try{await record.handle.close();record.handle=null;}
           catch{
             // The writer still owns bytes even if the platform rejected close.
             // Retry this exact handle and retain admission instead of unlinking.
-            const retry=setTimeout(()=>{void stopAndDiscard();},1000);
-            retry.unref?.();
+            record.retryTimer=setTimeout(()=>{record.retryTimer=null;void stopAndDiscard();},1000);
+            record.retryTimer.unref?.();
             return;
           }
         }
         record.quota.release();
+        discarded=true;
         if(group.pins){
           // A pinned reader owns the old directory's exact bytes. Retire that
           // directory as a whole, so the same key may start a fresh generation
@@ -433,9 +446,11 @@ export function createRemuxSegmentCache({sessionsRoot,enabled=()=>false,allowanc
       // A cryptographically random exclusive subdirectory prevents untrusted
       // torrent filenames from colliding with cache files.
       await fs.mkdir(path.join(sessionsRoot,identity.sessionId),{recursive:true});
+      if(record.disabled||!enabled())return false;
       await fs.mkdir(group.dir,{recursive:true});
+      if(record.disabled||!enabled())return false;
       record.handle=await fs.open(record.path,'wx');
-      return true;
+      return !record.disabled&&enabled();
     }
     record.discard=stopAndDiscard;
     let budgetBytes=0;
@@ -485,7 +500,7 @@ export function createRemuxSegmentCache({sessionsRoot,enabled=()=>false,allowanc
     function capture(bytes){
       if(record.disabled||record.closed)return;
       if(!enabled()||record.pending+bytes.length>MAX_PENDING||record.bytes+record.pending+bytes.length>entryCap){
-        record.disabled=true;record.queue.length=0;
+        disableRecording();
         if(!record.pumping)void stopAndDiscard();
         return;
       }
@@ -503,17 +518,23 @@ export function createRemuxSegmentCache({sessionsRoot,enabled=()=>false,allowanc
     async function finish({success=false}={}){
       if(record.finalized)return record.finalization;
       record.finalized=true;record.closed=true;
+      if(!success){
+        // The producer has retired. Cancel admission before waiting for the
+        // disk pump, so a slow quota scan cannot keep the canceled recording
+        // alive or cause it to write queued fragments after a seek. Existing
+        // reservations still protect any write that has actually started.
+        disableRecording();
+      }
       try{
         if(record.pumpPromise)await record.pumpPromise;
         if(record.pumping&&record.pumpPromise)await record.pumpPromise;
-        if(record.disabled)return;
         if(!success){
-          // Interrupted streams have verified *fragments*, not a native
-          // seekable movie. Without a proven MSE consumer those bytes provide
-          // no playable reuse and only compete with unfinished source pieces.
+          // A previously completed pump may own an idle file handle. The
+          // idempotent discard also covers empty or already retired output.
           await stopAndDiscard();
           return;
         }
+        if(record.disabled)return;
         try{
           if(record.handle){
             await record.handle.sync();
@@ -541,6 +562,10 @@ export function createRemuxSegmentCache({sessionsRoot,enabled=()=>false,allowanc
   }
   async function removeGroup(group){
     if(group.pins||!group.retired)return;
+    // A retired group can have both a reader and an independently draining
+    // writer. Never unlink its directory while a writer still owns a handle.
+    if((process.platform==="android"||group.requireDrained)
+      && [...group.entries.values()].some(record=>record.pumping||record.handle))return;
     if(group.cleanupPromise)return group.cleanupPromise;
     group.cleanupPromise=(async()=>{
       try {
@@ -715,12 +740,36 @@ export function createRemuxSegmentCache({sessionsRoot,enabled=()=>false,allowanc
         producerToken:record.producerToken,sourceGeneration:record.producerToken};
     }catch{await lease.release();return null;}
   }
-  async function dropSession(sessionId){
+  async function dropSession(sessionId,{requireDrained=false}={}){
     if(!SESSION.test(String(sessionId)))return;
-    const group=sessions.get(sessionId);
+    const current=sessions.get(sessionId);
+    if(current){
+      sessions.delete(sessionId);
+      current.retired=true;retiredGroups.add(current);
+    }
+    if(requireDrained){
+      const groups=[...retiredGroups].filter(group=>group.id===sessionId);
+      // Fence all old producers synchronously before waiting for any writer.
+      for(const group of groups)group.requireDrained=true;
+      for(const group of groups)for(const record of group.entries.values()){
+        record.disabled=true;record.queue.length=0;record.pending=0;
+        record.quota.cancelReservations();
+      }
+      for(const group of groups){
+        for(const record of group.entries.values()){
+          if(record.pumpPromise)await record.pumpPromise;
+          await record.discard();
+          if(record.handle||record.pumping||record.retryTimer!==null)
+            throw Error("Remux cache writer retirement unproven");
+        }
+        if(group.pins)throw Error("Remux cache reader retirement unproven");
+        await removeGroup(group);
+        if(retiredGroups.has(group))throw Error("Remux cache directory retirement unproven");
+      }
+      return;
+    }
+    const group=current;
     if(!group)return;
-    sessions.delete(sessionId);
-    group.retired=true;retiredGroups.add(group);
     for(const record of group.entries.values()){
       record.disabled=true;record.queue.length=0;
       // Abort this owner's pending quota wait immediately. The shared ledger
@@ -729,7 +778,7 @@ export function createRemuxSegmentCache({sessionsRoot,enabled=()=>false,allowanc
       record.quota.release();
       record.settleFinalization?.();
       if(record.pumpPromise)await record.pumpPromise.catch(()=>{});
-      if(record.handle)await record.handle.close().catch(()=>{});
+      if(record.handle)await record.handle.close().then(()=>{if(process.platform==="android")record.handle=null;}).catch(()=>{});
     }
     // Never remove the WebTorrent store, only this instance's generated
     // unguessable cache subdirectory inside the exact UUID session.

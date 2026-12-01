@@ -64,8 +64,9 @@ android {
 
     buildTypes {
         getByName("debug") {
+            // Test builds keep the release version name (e.g. 0.3.0) but install as a
+            // separate app, so they never replace the everyday install or its Library.
             applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
         }
         getByName("release") {
             // Comics extensions call the app's classes (OkHttp, Jsoup, the source API) by

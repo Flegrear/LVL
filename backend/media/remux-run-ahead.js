@@ -64,6 +64,13 @@ export class BoundedRemuxOutputSpool extends Duplex {
   }
   _read() {this._flush();}
   read(size) {
+    // super.read can emit an already queued chunk even when _read notices
+    // retirement. Check before entering Node\u0027s readable delivery path.
+    if(this.destroyed)return null;
+    if(!this._validSource()) {
+      this.destroy(Error("Run-ahead source generation or local completion revoked"));
+      return null;
+    }
     const value=super.read(size);
     // _read() is invoked *before* Node consumes its internal readable queue.
     // A full-window pending write could be rejected there and otherwise never
@@ -92,6 +99,10 @@ export class BoundedRemuxOutputSpool extends Duplex {
       callback();
     }
     while(this.queue.length) {
+      // A write callback or downstream data listener can synchronously retire
+      // this owner while _flush is still on the stack.
+      if(this.destroyed)return;
+      if(!this._validSource()) {this.destroy(Error("Run-ahead source generation or local completion revoked"));return;}
       const chunk=this.queue.shift();
       this.queuedBytes-=chunk.length;
       if(!this.push(chunk))break;
@@ -127,7 +138,7 @@ export class BoundedRemuxOutputSpool extends Duplex {
 // Caller must provide remuxRecorder.transform as source, NOT ffmpeg.stdout.
 // This ordering keeps one recorder and the exact active MSE producer token.
 // The returned promise settles after both HTTP and recorder stream teardown.
-export function pipeRemuxAhead({source,response,signal,sourceGeneration,
+export function pipeRemuxAhead({source,response,outputGate=null,signal,sourceGeneration,
   getCurrentGeneration,isVerifiedComplete,maxBufferedBytes=DEFAULT_MAX_BYTES,
   maxChunkBytes=DEFAULT_MAX_CHUNK,onAbort=()=>{}}={}) {
   let verified=false;
@@ -138,7 +149,7 @@ export function pipeRemuxAhead({source,response,signal,sourceGeneration,
     return {started:false,reason:'run-ahead requires verified source and active response'};
   const spool=new BoundedRemuxOutputSpool({maxBufferedBytes,maxChunkBytes,
     sourceGeneration,getCurrentGeneration,isVerifiedComplete,signal,onAbort});
-  const done=pipeline(source,spool,response)
+  const done=(outputGate ? pipeline(source,spool,outputGate,response) : pipeline(source,spool,response))
     .then(()=>({completed:true,bytes:spool.totalAcceptedBytes,peakBufferedBytes:spool.peakBufferedBytes}))
     .catch(error=>({completed:false,error,bytes:spool.totalAcceptedBytes,
       peakBufferedBytes:spool.peakBufferedBytes}));

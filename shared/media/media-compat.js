@@ -1,5 +1,6 @@
 import { planCompatibleAudio, normalizeAudioMode } from "./audio-policy.js";
-import { browserVideoProfileSafe } from "./video-profile.js";
+import { browserVideoProfileSafe, ambiguousHevcHdrColor } from "./video-profile.js";
+import { resolveVideoBitDepth, strictVideoEvidence } from "./source-video-evidence.js";
 
 const HDR_TRANSFERS = new Map([
   ["smpte2084", "pq"],
@@ -52,6 +53,7 @@ export function hdrKind(video) {
   const transfer = String(video?.colorTransfer ?? video?.color_transfer ?? "").toLowerCase();
   if (HDR_TRANSFERS.has(transfer)) return HDR_TRANSFERS.get(transfer);
   if (String(video?.colorPrimaries ?? video?.color_primaries ?? "").toLowerCase() === "bt2020" && (videoBitDepth(video) || 0) >= 10) return "unknown-hdr";
+  if (ambiguousHevcHdrColor(video, resolveVideoBitDepth({video}).depth)) return "unknown-hdr";
   return null;
 }
 
@@ -81,7 +83,7 @@ export function browserFriendlyAudioCodec(codec) {
 export function inspectMediaCompatibility(media, { fileName = "" } = {}) {
   const video = media?.video || null;
   const codec = normalizeMediaCodec(video?.codec) || inferVideoCodecFromName(fileName) || null;
-  const bitDepth = videoBitDepth(video);
+  const bitDepth = resolveVideoBitDepth({video}).depth;
   const hdr = hdrKind(video);
   const width = Number(video?.width) || null;
   const height = Number(video?.height) || null;
@@ -145,10 +147,15 @@ export function createTranscodePlan(media, {
   // Explicit copy requests preserve the original (including HEVC 10-bit HDR)
   // when reopening a stream after a seek. Stream-copy seeks land on a nearby
   // keyframe; this is preferable to permanently downgrading HDR to H.264 SDR.
-  const copySafe = (!seeked || requestedVideoMode === "copy") && (h264CopySafe || optInCopySafe);
+  const strict = strictVideoEvidence(media);
+  const explicitSafe = strict.mp4Copy && (strict.codec === "h264"
+    || strict.codec === "hevc" && clientHevc || strict.codec === "av1" && clientAv1);
+  const copySafe = requestedVideoMode === "copy" ? explicitSafe
+    : !seeked && !strict.conflict && (h264CopySafe || optInCopySafe);
   const copyRequested = requestedVideoMode === "copy" || requestedVideoMode === "auto";
   const copyVideo = copyRequested && copySafe;
   const sourceHdrKind = hdrKind(sourceVideo);
+  const ambiguousConversion = !copyVideo && ambiguousHevcHdrColor(sourceVideo, resolveVideoBitDepth({video:sourceVideo}).depth);
 
   let videoFallbackReason = null;
   if (!copyVideo && requestedVideoMode === "copy") {
@@ -168,9 +175,10 @@ export function createTranscodePlan(media, {
       mode: copyVideo ? "copy" : "h264",
       requestedMode: requestedVideoMode,
       tag: copyVideo && sourceCodec === "hevc" ? "hvc1" : null,
-      bitDepth: videoBitDepth(sourceVideo),
+      bitDepth: requestedVideoMode === "copy" ? strict.depth : videoBitDepth(sourceVideo),
       hdrKind: sourceHdrKind,
-      toneMapToSdr: Boolean(!copyVideo && sourceHdrKind),
+      toneMapToSdr: Boolean(!copyVideo && sourceHdrKind && !ambiguousConversion),
+      ...(ambiguousConversion ? { conversionBlockedReason: "hdr-color-metadata-unverified" } : {}),
       keyframeSeek: Boolean(seeked && copyVideo),
       fallbackReason: videoFallbackReason,
     },
@@ -179,6 +187,8 @@ export function createTranscodePlan(media, {
 }
 
 export function transcodeVideoFilter(plan) {
+  if (plan?.video?.conversionBlockedReason)
+    throw Object.assign(new Error("HDR transfer and primaries are unverified; video conversion refused"), { statusCode: 422 });
   if (plan?.video?.mode === "copy") return null;
   if (plan?.video?.toneMapToSdr) {
     return "setpts=PTS-STARTPTS,zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p";

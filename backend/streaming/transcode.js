@@ -9,8 +9,9 @@ import { SPEECH_SAMPLE_RATE } from "../../shared/subtitles/subtitle-sync.js";
 import { speechTapeWriter } from "../media/speech-tape.js";
 import { createTranscodePlan, transcodeVideoFilter } from "../../shared/media/media-compat.js";
 import { detectHardwareH264Encoder, hardwareVideoEncodingArgs } from "../media/hardware-transcode.js";
+import { classifyFfmpegFailure, conversionDecoderMissing, conversionDecoderMissingMessage } from "../media/conversion-capability.js";
 import { pruneExitedTranscodes } from "../media/transcode-slot-lifecycle.js";
-import { mediaAdmissionsClosed } from "../media/media-shutdown.js";
+import { mediaAdmissionsClosed, stopRegisteredMediaChild } from "../media/media-shutdown.js";
 import { pipeRemuxAhead } from "../media/remux-run-ahead.js";
 import { isTorrentFileFullyVerified } from "../media/verified-torrent-file.js";
 import { evaluateEncodedH264CacheEligibility } from "../media/transcode-cache-eligibility.js";
@@ -23,7 +24,11 @@ import {
   internalTorrentSource, rejectOversizeVideo, scheduleSessionExpiry, trackOpenStream,
 } from "../torrents/torrent-sessions.js";
 import { copiedSeekOrigin } from "./torrent-stream.js";
-import { getCachedMediaProbe, probeTorrentFile } from "../media/torrent-probe.js";
+import { trackTorrentProducerRetirement } from "../torrents/directory-admission.js";
+import { getCachedMediaProbe, probeTorrentFile, isCurrentNativeMediaProbe, nativeCopyProbeGeneration, createActiveNativeHevcCopyOwner, acquireCurrentHevcSourceConfig } from "../media/torrent-probe.js";
+import { originalSourceStreamEvidence } from "../../shared/media/source-video-evidence.js";
+import {observeHevcOutputConfig,hevcOutputDiagnosticHeaders} from "../media/hevc-output-config-diagnostic.js";
+import { createTranscodeMp4StartupGate, createOwnedMediaByteGate, watchOriginalMediaOwner, pipeOwnedMediaResponse, av1SeekPublicFailure } from "../media/transcode-start.js";
 
 // Only the optional, short, verified SDR encoded-output cache needs a precise
 // FFmpeg binary identity. Hash real bytes lazily with bounded streaming memory;
@@ -153,22 +158,35 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     json(res, 400, { error: "A valid audio track index is required" });
     return;
   }
-  const maximumStart = media?.durationSeconds ? Math.max(0, Number(media.durationSeconds) - 0.25) : requestedStart;
-  const startSeconds = Number.isFinite(requestedStart) && requestedStart > 0
-    ? Math.max(0, Math.min(requestedStart, maximumStart))
-    : 0;
+  const clampStart = () => {
+    const maximumStart = media?.durationSeconds ? Math.max(0, Number(media.durationSeconds) - 0.25) : requestedStart;
+    return Number.isFinite(requestedStart) && requestedStart > 0
+      ? Math.max(0, Math.min(requestedStart, maximumStart)) : 0;
+  };
+  let startSeconds = clampStart();
   const truthyParam = (name) => /^(?:1|true|yes)$/i.test(String(requestUrl?.searchParams?.get(name) || ""));
-  const requestedVideoMode = requestUrl?.searchParams?.get("video") || "auto";
+  const requestedVideoMode = String(requestUrl?.searchParams?.get("video") || "auto").trim().toLowerCase();
   // Explicit copy must never quietly turn a seeked HDR source into SDR just
   // because media metadata is not yet cached when the video is reopened.
-  if (!media && (requestedAudio > 0 || startSeconds > 0 && requestedVideoMode === "copy"
-    || androidVideoEncoder && (requestedVideoMode === "copy"
-      || Number.isInteger(requestedAudio) && requestedAudio > 0))) {
-    try { media = await probeTorrentFile(session, fileIndex); }
+  const explicitCopy = requestedVideoMode === "copy";
+  let activeHevcCopyOwner = null;
+  const strictCopyOwnerCurrent = () => !explicitCopy || (
+    session.torrent?.files?.[fileIndex] === file && isCurrentNativeMediaProbe(session,fileIndex,media));
+  const copyOwnerCurrent = () => activeHevcCopyOwner ? activeHevcCopyOwner() : strictCopyOwnerCurrent();
+  const refuseRetiredCopy = () => {
+    if (strictCopyOwnerCurrent()) return false;
+    if (!req.aborted && !res.destroyed && !res.writableEnded) {
+      if (!res.headersSent) json(res,409,{error:"Original video metadata or source owner changed"});
+      else res.destroy();
+    }
+    return true;
+  };
+  if (explicitCopy ? !copyOwnerCurrent() : !media && requestedAudio > 0) {
+    if (req.aborted || res.destroyed || res.writableEnded) return;
+    try { media = await probeTorrentFile(session, fileIndex, {requireNative:explicitCopy}); }
     catch (error) {
       if (!res.destroyed && !res.writableEnded) json(res, error.statusCode || 422, {
-        error: androidVideoEncoder || requestedAudio > 0 ? "Cannot verify media metadata for the selected video/audio stream"
-          : "Cannot verify source compatibility for copied-video seeking",
+        error: "Cannot verify media metadata for the selected video/audio stream",
       });
       return;
     }
@@ -178,6 +196,8 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
       return;
     }
   }
+  if (refuseRetiredCopy()) return;
+  if (explicitCopy) startSeconds = clampStart();
   const audioTracks = Array.isArray(media?.audioTracks) ? media.audioTracks : [];
   if (Number.isInteger(requestedAudio) && requestedAudio > 0
     && requestedAudio >= audioTracks.length) {
@@ -187,6 +207,13 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   const audioTrackOrder = Number.isInteger(requestedAudio) && requestedAudio >= 0 && requestedAudio < Math.max(1, audioTracks.length)
     ? requestedAudio
     : 0;
+  if (explicitCopy && !originalSourceStreamEvidence(media,audioTrackOrder)) {
+    json(res,422,{error:"Original video or selected audio stream identity is unavailable"}); return;
+  }
+  const copyProbeGeneration = explicitCopy ? nativeCopyProbeGeneration(session,fileIndex,media) : null;
+  if (explicitCopy && !Number.isSafeInteger(copyProbeGeneration)) {
+    json(res,409,{error:"Original source probe retired"}); return;
+  }
   const plan = createTranscodePlan(media, {
     fileName: file.name,
     startSeconds,
@@ -202,10 +229,31 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     audioReason: plan.audio.reason, audioOutputCodec: plan.audio.outputCodec,
     audioOutputChannels: plan.audio.channels, startSeconds,
   }, traceToken);
-  if (startSeconds > 0 && requestedVideoMode === "copy" && plan.video.hdrKind && plan.video.mode !== "copy") {
-    json(res, 422, { error: "This HDR video cannot be safely copied with the requested browser codec capabilities" });
+  // An explicit copy request also defines the client's seek clock. Never
+  // serve an encoded window under that request; compatibility playback must
+  // ask for auto or H.264 separately.
+  if (plan.video.requestedMode === "copy" && plan.video.mode !== "copy") {
+    if (startSeconds > 0 && plan.video.hdrKind) {
+      json(res, 422, { error: "This HDR video cannot be safely copied with the requested browser codec capabilities" });
+    } else {
+      json(res, 422, { error: "This video cannot be safely copied with the requested browser codec capabilities" });
+    }
     return;
   }
+  if (plan.video.conversionBlockedReason) {
+    json(res, 422, { error: "HDR transfer and primaries are unverified; video conversion refused" });
+    return;
+  }
+  // Only ordinary HTMLMediaElement HEVC copy (not AVC, AV1, encoding or
+  // experimental MSE) may continue an already admitted identical stream.
+  // All preflight, seek and cache identity checks still use the latest probe.
+  const commitHevcCopyOwner = () => {
+    if (explicitCopy && plan.video.mode === "copy" && plan.video.sourceCodec === "hevc" && !truthyParam("mse")) {
+      const owner = createActiveNativeHevcCopyOwner(session,fileIndex,media);
+      // Missing continuity evidence retains the old strict generation fence.
+      if (owner) activeHevcCopyOwner = owner;
+    }
+  };
   let effectiveStartSeconds = startSeconds;
   if (startSeconds > 0 && plan.video.mode === "copy") {
     const controller = new AbortController();
@@ -213,11 +261,12 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     req.once("aborted", cancel);
     res.once("close", cancel);
     try {
-      const origin = await copiedSeekOrigin(session, fileIndex, startSeconds, controller.signal);
+      const origin = await copiedSeekOrigin(session, fileIndex, startSeconds, controller.signal, explicitCopy ? media : null);
       effectiveStartSeconds = origin.effectiveStartSeconds;
     } catch (error) {
       if (!controller.signal.aborted && !res.destroyed && !res.writableEnded)
         json(res, error.statusCode && error.statusCode !== 499 ? error.statusCode : 422,
+          av1SeekPublicFailure(error) ||
           { error: "Copied-video source clock could not be verified; video was not downgraded" });
       return;
     } finally {
@@ -229,6 +278,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   // streams. -t must cover that preroll, or audio gets cut before the final
   // video frames near EOF. Keep -ss at the requested time: changing it to the
   // keyframe origin alters FFmpeg's seek and breaks verified A/V alignment.
+  if (refuseRetiredCopy()) return;
   const durationOrigin = plan.video.mode === "copy" ? effectiveStartSeconds : startSeconds;
   const remainingDuration = media?.durationSeconds ? Math.max(0.25, Number(media.durationSeconds) - durationOrigin) : null;
   const videoFilter = transcodeVideoFilter(plan);
@@ -238,18 +288,37 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     json(res, 422, { error: "HDR conversion requires tone mapping, unavailable in this Android build" });
     return;
   }
+  // Refuse before FFmpeg starts when the probed source codec has no decoder
+  // in this build (Android has none for AV1, VC-1 or WMV). Starting anyway
+  // fails after the response begins and is blamed on the encoder.
+  const missingDecoder = plan.video.mode === "h264" && media?.video?.codec
+    ? conversionDecoderMissing(ffmpegPath, media.video.codec) : false;
   const videoEncoder = plan.video.mode === "copy" ? "copy" : await videoTranscodeEncoder();
   if (res.destroyed || res.writableEnded) return;
+  if (await missingDecoder) {
+    if (!res.destroyed && !res.writableEnded)
+      json(res, 422, { error: conversionDecoderMissingMessage(media.video.codec) });
+    return;
+  }
   if (!videoEncoder) {
     json(res, 422, { error: "H.264 conversion is unavailable on this Android device" });
     return;
   }
+  // Explicit diagnostic only, AFTER existing copy/codec/audio/origin gates.
+  // No client string authorizes this copy, no new producer or second probe.
+  const hevcDiagnostic=explicitCopy && plan.video.mode==="copy" && plan.video.sourceCodec==="hevc"
+    && plan.video.tag==="hvc1" && plan.audio.outputCodec==="aac"
+    && requestUrl?.searchParams?.getAll?.("hevcConfig")?.length===1
+    && requestUrl.searchParams.get("hevcConfig")==="diagnostic-v1";
+  let hevcSourceProof=null,hevcInitObservation=null,hevcDiagnosticConsumed=false,hevcCompleteHit=false;
   // Fragment caches are strictly bound to their exact validated movie clock,
   // source, audio track and FFmpeg plan. Only an EOF-verified complete fMP4 is
   // safe for a native HTMLMediaElement replay. Partial moofs stay internal.
   let remuxIdentity = plan.video.mode === "copy" ? {
     sessionId: session.id, sourceIdentity: session.infoHash, fileIndex,
     sourceLength: Number(file.length), startSeconds, effectiveStartSeconds,
+    ...(explicitCopy ? {copyProbeGeneration,videoStreamIndex:media.video.streamIndex,
+      audioStreamIndex:media.audioTracks[audioTrackOrder]?.streamIndex ?? null} : {}),
     remainingDuration, videoMode: plan.video.mode,
     videoCodec: plan.video.sourceCodec || "unknown", videoTag: plan.video.tag || null,
     audioTrack: audioTrackOrder, audioMode: plan.audio.mode,
@@ -370,20 +439,31 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
       else res.destroy();
       return;
     }
+    if (refuseRetiredCopy()) { await complete?.release(); return; }
     if (complete) {
+      if(hevcDiagnostic)hevcCompleteHit=true;
       let cacheStream = null;
       try {
         if (res.destroyed || res.writableEnded) { await complete.release(); return; }
         cacheStream = complete.handle.createReadStream({ start: 0,
           end: complete.bytes - 1, autoClose: false });
+        if (req.aborted || res.destroyed || res.writableEnded || (explicitCopy && !copyOwnerCurrent())) {
+          cacheStream.destroy();
+          await complete.release();
+          if (!req.aborted && !res.destroyed && !res.writableEnded) refuseRetiredCopy();
+          return;
+        }
         res.writeHead(200, { ...outputHeaders(), "Content-Length": String(complete.bytes),
-          "X-LVL-Remux-Cache": "complete-hit" });
+          "X-LVL-Remux-Cache": "complete-hit",
+          ...(hevcDiagnostic?hevcOutputDiagnosticHeaders({status:"complete-cache-unobserved"}):{}) });
+        commitHevcCopyOwner();
         trackOpenStream(session, res, fileIndex);
         // Closing the HTTP response also destroys a paused disk source.
         res.once("close", () => cacheStream.destroy());
-        void pipeline(cacheStream,res).catch(() => {
+        const cachePipe = explicitCopy ? pipeOwnedMediaResponse(cacheStream,req,res,copyOwnerCurrent) : pipeline(cacheStream,res);
+        void cachePipe.catch(() => {
           if (!res.destroyed) res.destroy();
-        }).finally(() => complete.release());
+        }).finally(() => complete.release()).catch(() => { if (!res.destroyed) res.destroy(); });
         return;
       } catch {
         if (cacheStream)cacheStream.destroy();
@@ -401,6 +481,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     else res.destroy();
     return;
   }
+  if (refuseRetiredCopy()) return;
   // Encoder detection is asynchronous. Two other requests can have claimed
   // slots while this request awaited it; re-check immediately before spawn.
   // A dead encoder can remain in this Set if Windows never completes its
@@ -413,6 +494,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   pendingForegroundAdmissions += 1;
   let tagged;
   let ffmpeg;
+  let retirement;
   try {
   pruneExitedTranscodes(activeTranscodes);
   // Foreground seeks outrank offline encoding, but don't throw away a
@@ -432,6 +514,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     json(res, 429, { error: "Too many videos are being transcoded right now" });
     return;
   }
+  if (refuseRetiredCopy()) return;
   tagged = typeof internalTorrentSource === "function"
     ? internalTorrentSource(session, fileIndex, "conversion") : null;
   if (tagged) sourceUrl = tagged.url;
@@ -451,15 +534,17 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     ...(startSeconds > 0 && plan.video.mode === "copy" ? ["-noaccurate_seek"] : []),
     ...(startSeconds > 0 ? ["-ss", String(startSeconds)] : []),
     "-i", sourceUrl,
-    "-map", "0:v:0",
-    "-map", `0:a:${audioTrackOrder}?`,
-    ...(plan.video.mode === "copy" ? ["-c:v", "copy"] : hardwareVideoEncodingArgs(videoEncoder, media?.video?.height)),
+    "-map", explicitCopy ? `0:${media.video.streamIndex}` : "0:v:0",
+    ...(explicitCopy && !audioTracks.length ? ["-an"] : ["-map", explicitCopy ? `0:${audioTracks[audioTrackOrder].streamIndex}` : `0:a:${audioTrackOrder}?`]),
+    ...(plan.video.mode === "copy" ? ["-c:v", "copy"] : hardwareVideoEncodingArgs(videoEncoder, media?.video?.height, media?.video?.frameRate)),
     ...(plan.video.mode === "copy"
       ? (plan.video.tag ? ["-tag:v", plan.video.tag] : [])
       : [
         "-pix_fmt", "yuv420p",
         ...(videoFilter ? ["-vf", videoFilter] : []),
-        ...(encodedAdmission ? ["-force_key_frames", "expr:gte(t,n_forced*2)"] : []),
+        // Two-second keyframes also bound the first fragment of an uncached
+        // libx264 conversion; hardware encoders get the same GOP from -g.
+        ...(encodedAdmission || videoEncoder === "libx264" ? ["-force_key_frames", "expr:gte(t,n_forced*2)"] : []),
         ...(plan.video.toneMapToSdr ? ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"] : []),
       ]),
     "-c:a", plan.audio.codec,
@@ -476,7 +561,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     // Second output: the same audio as 16 kHz mono speech band, kept as loudness per 10 ms for
     // subtitle sync (no extra download or decode).
     ...(audioTracks.length ? [
-      "-map", `0:a:${audioTrackOrder}`,
+      "-map", explicitCopy ? `0:${audioTracks[audioTrackOrder].streamIndex}` : `0:a:${audioTrackOrder}`,
       "-vn", "-sn", "-dn",
       "-ac", "1", "-ar", String(SPEECH_SAMPLE_RATE),
       "-af", "aresample=async=1:first_pts=0,highpass=f=120,lowpass=f=4000",
@@ -484,6 +569,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     ] : []),
   ];
 
+  if (refuseRetiredCopy()) { tagged?.release(); return; }
   try {
     ffmpeg = spawn(ffmpegPath, args, {
       windowsHide: true,
@@ -495,17 +581,25 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     return;
   }
   activeTranscodes.add(ffmpeg);
+  if (androidVideoEncoder) retirement = trackTorrentProducerRetirement(session);
   } finally {
     pendingForegroundAdmissions -= 1;
   }
-  scheduleSessionExpiry(session);
-  trackOpenStream(session, res, fileIndex);
+  let setupRecorder = null, setupFirstMedia = null, setupOutputGate = null;
+  let recorderCreationStarted = false, recorderCreationFinished = false;
   let tapeEnded = false;
   let endTape = () => {};
+  try {
+  scheduleSessionExpiry(session);
+  trackOpenStream(session, res, fileIndex);
   if (audioTracks.length && ffmpeg.stdio[3]) {
     const tape = speechTapeWriter(session.id, fileIndex, audioTrackOrder, startSeconds);
-    ffmpeg.stdio[3].on("data", (chunk) => tape.push(chunk));
     endTape = () => { if (!tapeEnded) { tapeEnded = true; tape.end(); } };
+    ffmpeg.stdio[3].on("data", (chunk) => {
+      if (tapeEnded) return;
+      if (!strictCopyOwnerCurrent()) { endTape(); return; }
+      tape.push(chunk);
+    });
     ffmpeg.stdio[3].once("end", endTape);
     ffmpeg.stdio[3].once("close", endTape);
     ffmpeg.stdio[3].on("error", endTape);
@@ -523,9 +617,12 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     if (stderr.length < 8192) stderr += chunk.toString("utf8");
   });
 
+  recorderCreationStarted = true;
   const remuxRecorder = remuxIdentity && typeof remuxSegmentCache !== "undefined"
     ? remuxSegmentCache.begin(remuxIdentity,
       encodedAdmission ? { maxEntryBytes: encodedAdmission.maxOutputBytes } : undefined) : null;
+  setupRecorder = remuxRecorder;
+  recorderCreationFinished = true;
   // Only verified, already fully downloaded local pieces may run independently
   // of browser HTTP backpressure. This is SAME-FFmpeg, SAME-producer-token
   // buffering, not a second torrent reader or a new conversion job. A client
@@ -535,6 +632,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     && plan.audio.outputCodec === "aac" && !plan.video.hdrKind
     && isTorrentFileFullyVerified(session.torrent, fileIndex));
   let cancelledByClient = false;
+  let startupOutputFailed = false;
   let childClosed = false;
   let stopEscalation = null;
   let postExitDrain = null;
@@ -554,22 +652,96 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     }, 2_000);
     stopEscalation.unref?.();
   };
-  res.writeHead(200,{...outputHeaders(),
-    ...(remuxRecorder?{"X-LVL-Remux-Producer":remuxRecorder.producerToken}:{}),
-    ...(runAheadEligible?{"X-LVL-Remux-Run-Ahead":"verified-local-bounded"}:{})});
-  res.flushHeaders?.();
-  ffmpeg.stdout.on("error", () => res.destroy());
+  // Never send 200 video/mp4 for an FFmpeg child that emits zero bytes, an
+  // empty_moov only, or a missing first media prefix. The gate retains a
+  // bounded prefix, then forwards the ORIGINAL bytes and normal backpressure.
+  const firstMedia = createTranscodeMp4StartupGate(() => {
+    if (cancelledByClient || req.aborted || res.destroyed || res.writableEnded || !copyOwnerCurrent())
+      throw new Error("Transcode response was retired before first media");
+    res.writeHead(200, { ...outputHeaders(),
+      ...(hevcDiagnostic?hevcOutputDiagnosticHeaders(hevcInitObservation):{}),
+      ...(remuxRecorder ? { "X-LVL-Remux-Producer": remuxRecorder.producerToken } : {}),
+      ...(runAheadEligible ? { "X-LVL-Remux-Run-Ahead": "verified-local-bounded" } : {}) });
+    commitHevcCopyOwner();
+    res.flushHeaders?.();
+  }, {isCurrent:explicitCopy ? copyOwnerCurrent : null,
+    observePrefix:hevcDiagnostic ? prefix=>{
+      // Never await, retry or promote a result that arrives after this gate.
+      // Keep owner proof current during inspection; retire in finally even
+      // when the optional observer throws. Existing first-media gate decides.
+      try {
+        if(!hevcDiagnosticConsumed)hevcInitObservation=observeHevcOutputConfig(prefix,hevcSourceProof,{
+          probeGeneration:copyProbeGeneration,videoStreamIndex:media.video.streamIndex,
+          audioStreamIndex:media.audioTracks[audioTrackOrder]?.streamIndex??null,
+          sampleEntry:plan.video.tag,width:media.video.width,height:media.video.height,
+          startSeconds,effectiveStartSeconds,
+        });
+      } finally {
+        hevcDiagnosticConsumed=true;
+        hevcSourceProof=null;
+      }
+    } : null});
+  setupFirstMedia = firstMedia;
+  let recorderOutputGate = null;
+  const failStartupOutput = (error) => {
+    if (startupOutputFailed || cancelledByClient) return;
+    startupOutputFailed = true;
+    // The source lease and active slot remain owned by the exact FFmpeg child
+    // until its actual close (or confirmed exit+drained pipes).
+    cancelledByClient = true;
+    signalRunningChild("SIGTERM");
+    escalateUnclosedChild();
+    ffmpeg.stdout.unpipe(firstMedia);
+    ffmpeg.stdout.destroy();
+    firstMedia.destroy();
+    ffmpeg.stdio[3]?.destroy();
+    endTape();
+    if (!res.destroyed && !res.writableEnded && !res.headersSent) {
+      // A recorder's optional run-ahead pipeline can otherwise destroy the
+      // response before the 502 JSON body is flushed. It owns no video bytes
+      // in this branch; retire that pipeline after HTTP finishes or closes.
+      if (remuxRecorder) {
+        let retired = false;
+        const retireOutput = () => {
+          if (retired) return;
+          retired = true;
+          remuxRecorder.transform.destroy();
+          recorderOutputGate?.destroy();
+        };
+        res.once("finish", retireOutput);
+        res.once("close", retireOutput);
+      }
+      if (error?.statusCode === 409) json(res, 409, {error:"Original media response owner retired"});
+      else json(res, 502, { error: "Transcode produced no playable MP4 media bytes" });
+    } else {
+      remuxRecorder?.transform.destroy();
+      recorderOutputGate?.destroy();
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+    }
+  };
+  firstMedia.on("error", failStartupOutput);
+  ffmpeg.stdout.on("error", failStartupOutput);
+  // Recheck at the final recorded-output boundary, not just FFmpeg stdout.
+  // A slow recorder/HTTP consumer may hold bytes after the upstream gate.
+  recorderOutputGate = explicitCopy && remuxRecorder ? createOwnedMediaByteGate(copyOwnerCurrent) : null;
+  setupOutputGate = recorderOutputGate;
+  const pipeRecorded = () => {
+    const recorded = ffmpeg.stdout.pipe(firstMedia).pipe(remuxRecorder.transform);
+    if (recorderOutputGate) recorded.pipe(recorderOutputGate).pipe(res);
+    else recorded.pipe(res);
+  };
   if (remuxRecorder) {
-    remuxRecorder.transform.on("error", () => res.destroy());
+    remuxRecorder.transform.on("error", failStartupOutput);
+    recorderOutputGate?.on("error", failStartupOutput);
     if (runAheadEligible) {
       // The recorder sees verified fragments beyond the browser's +45s MSE
       // read limit. The hard cap is 24 MiB on Android or 96 MiB on desktop;
       // once full, normal backpressure pauses this FFmpeg and cache writer.
       const generation = remuxRecorder.producerToken;
       const current = () => torrentSessions.get(session.id) === session
-        && session.torrent?.files?.[fileIndex] === file;
+        && session.torrent?.files?.[fileIndex] === file && copyOwnerCurrent();
       const ahead = pipeRemuxAhead({
-        source:remuxRecorder.transform, response:res,sourceGeneration:generation,
+        source:remuxRecorder.transform, response:res, outputGate:recorderOutputGate,sourceGeneration:generation,
         getCurrentGeneration:()=>current()?generation:null,
         isVerifiedComplete:()=>current() && file.done === true && Number(file.downloaded) === Number(file.length),
         maxBufferedBytes:(androidVideoEncoder ? 24 : 96)*1024*1024,
@@ -579,16 +751,17 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
         },
       });
       if (ahead.started) {
-        ffmpeg.stdout.pipe(remuxRecorder.transform);
+        ffmpeg.stdout.pipe(firstMedia).pipe(remuxRecorder.transform);
         void ahead.done.then((result)=>{
           if(!result.completed && !res.destroyed)res.destroy();
         });
-      } else ffmpeg.stdout.pipe(remuxRecorder.transform).pipe(res);
-    } else ffmpeg.stdout.pipe(remuxRecorder.transform).pipe(res);
-  } else ffmpeg.stdout.pipe(res);
+      } else pipeRecorded();
+    } else pipeRecorded();
+  } else ffmpeg.stdout.pipe(firstMedia).pipe(res);
 
   let readerReleased = false;
   let recorderSettled = false;
+  if (!remuxRecorder) retirement?.recorderDone(true);
   const releaseReader = () => {
     if (readerReleased) return;
     readerReleased = true;
@@ -597,7 +770,11 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   const settleRecorder = (success) => {
     if (recorderSettled || !remuxRecorder) return;
     recorderSettled = true;
-    void remuxRecorder.finish({ success });
+    // Delivery continuity cannot publish an obsolete-generation cache record.
+    const finish = () => remuxRecorder.finish({ success: success && strictCopyOwnerCurrent() });
+    if (!retirement) { void finish(); return; }
+    Promise.resolve().then(finish)
+      .then(() => retirement.recorderDone(true), () => retirement.recorderDone(false));
   };
   const releaseExited = () => {
     if (childClosed) return;
@@ -607,6 +784,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     ffmpeg.closeConfirmed = true;
     activeTranscodes.delete(ffmpeg);
     releaseReader();
+    retirement?.childDone();
     // Exit proves the process is gone; the secondary speech pipe may never
     // emit close, so finish a pending tape after a bounded drain opportunity.
     if (!tapeEnded) {
@@ -652,7 +830,10 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     escalateUnclosedChild();
     ffmpeg.stdout.unpipe();
     ffmpeg.stdout.destroy();
+    firstMedia.destroy();
     remuxRecorder?.transform.destroy();
+    recorderOutputGate?.destroy();
+    if (retirement) settleRecorder(false);
     // The optional speech side-channel is another ChildProcess stdio pipe.
     // Once the movie response is cancelled its output must not pin close.
     ffmpeg.stdio[3]?.destroy();
@@ -682,20 +863,25 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   });
   ffmpeg.once("close", (code) => {
     releaseExited();
+    // A failed child can close without stdout EOF (for example a broken pipe).
+    // The first-media gate may never receive _flush in that case.
+    if (!cancelledByClient && !firstMedia.mediaReady) failStartupOutput();
     if (remuxRecorder) {
       // ChildProcess close does not mean the optional Transform has finished
       // draining FFmpeg's stdout. Finalizing now can drop its final MP4 atom.
       // The recorder is optional, so never let it end the browser's response.
       const finalize = () => settleRecorder(code === 0 && !cancelledByClient
           && ffmpeg.stdout.readableEnded && remuxRecorder.transform.writableFinished);
-      if (remuxRecorder.transform.writableFinished || !ffmpeg.stdout.readableEnded)
+      if (remuxRecorder.transform.writableFinished || (retirement && remuxRecorder.transform.destroyed)
+          || !ffmpeg.stdout.readableEnded)
         finalize();
       else {
         remuxRecorder.transform.once("finish", finalize);
         remuxRecorder.transform.once("close", finalize);
       }
     }
-    if (code && videoEncoder !== "copy" && videoEncoder !== "libx264" && !cancelledByClient) {
+    if (code && videoEncoder !== "copy" && videoEncoder !== "libx264" && !cancelledByClient
+      && classifyFfmpegFailure(stderr, videoEncoder) !== "input") {
       failedHardwareEncoder = videoEncoder;
       failedHardwareEncoderAt = Date.now();
       hardwareProbeRetryAt = failedHardwareEncoderAt + FAILED_ENCODER_RETRY_MS;
@@ -710,4 +896,60 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     // must own end-of-response. Calling res.end() at child close truncates
     // buffered fMP4 output for a slow consumer and causes media decode errors.
   });
+  if (explicitCopy) watchOriginalMediaOwner({ req, res, isCurrent:copyOwnerCurrent,
+    onRetired:()=>failStartupOutput(Object.assign(new Error("Original media response owner retired"), {statusCode:409})) });
+  // Begin only AFTER the existing cold path reserved/spawned, published its
+  // recorder, connected pipes and installed retirement handlers. No async
+  // boundary in the cache-miss-to-spawn path; default and complete hits do
+  // not schedule even a diagnostic microtask. A failed complete-hit fallback
+  // also remains unobserved rather than doing extra source I/O.
+  if(hevcDiagnostic&&!hevcCompleteHit){
+    const diagnosticRequestCurrent=()=>!hevcDiagnosticConsumed&&!firstMedia.mediaReady
+      &&!cancelledByClient&&!childClosed&&!req.aborted&&!res.destroyed&&!res.writableEnded
+      &&!res.headersSent&&strictCopyOwnerCurrent();
+    void Promise.resolve().then(()=>{
+      if(!diagnosticRequestCurrent())return null;
+      return acquireCurrentHevcSourceConfig(session,fileIndex,media,{
+        leaseToken:requestUrl.searchParams.getAll("lease").length===1?requestUrl.searchParams.get("lease"):null,
+        incarnation:requestUrl.searchParams.getAll("incarnation").length===1?requestUrl.searchParams.get("incarnation"):null,
+        isRequestCurrent:diagnosticRequestCurrent,
+      });
+    }).then(proof=>{
+      if(diagnosticRequestCurrent()&&proof?.current())hevcSourceProof=proof;
+    }).catch(()=>{}); // diagnostic failure never affects response or producer
+  }
+  } catch (error) {
+    if (!retirement) throw error;
+    // Synchronous setup failure after spawn must not strand an unobserved
+    // child, recorder, or role. The exact child remains owned until close.
+    let acknowledged = false;
+    const acknowledge = () => {
+      if (acknowledged) return;
+      acknowledged = true;
+      ffmpeg.closeConfirmed = true;
+      activeTranscodes.delete(ffmpeg);
+      try { tagged?.release(); } finally { retirement.childDone(); }
+    };
+    ffmpeg.once("close", acknowledge);
+    ffmpeg.on("error", () => {
+      if (!Number.isSafeInteger(ffmpeg.pid) || ffmpeg.pid <= 0) {
+        ffmpeg.spawnFailure = true;
+        for (const pipe of [ffmpeg.stdout, ffmpeg.stderr, ffmpeg.stdio?.[3]]) {
+          try { pipe?.destroy(); } catch {}
+        }
+        acknowledge();
+      }
+    });
+    for (const stream of [setupFirstMedia, setupRecorder?.transform, setupOutputGate]) {
+      try { stream?.destroy(); } catch {}
+    }
+    try { endTape(); } catch {}
+    if (setupRecorder) {
+      Promise.resolve().then(() => setupRecorder.finish({ success: false }))
+        .then(() => retirement.recorderDone(true), () => retirement.recorderDone(false));
+    } else retirement.recorderDone(!recorderCreationStarted || recorderCreationFinished);
+    if (res.headersSent && !res.destroyed) res.destroy();
+    if (await stopRegisteredMediaChild(ffmpeg)) acknowledge();
+    throw error;
+  }
 }

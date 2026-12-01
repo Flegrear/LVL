@@ -933,6 +933,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       const shown = reloadNeeded;
       return {
         step: step(), appReady: Boolean(app.clientId), installUrl: app.slug ? `https://github.com/apps/${app.slug}/installations/new` : "",
+        repoName,
         newRepoUrl: `https://github.com/new?name=${encodeURIComponent(repoName)}&visibility=private&description=LVL%20sync`,
         login: settings.login || "", renew: Boolean(settings.renew), mode: settings.mode || "app",
         repo: settings.repo ? `${settings.repo.owner}/${settings.repo.name}` : "", joining: Boolean(settings.joining), encrypted: Boolean(settings.encrypted),

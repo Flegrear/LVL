@@ -1,13 +1,17 @@
 // What a torrent's video file holds (ffprobe), with a cache.
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { inspectMediaCompatibility } from "../../shared/media/media-compat.js";
+import { originalSourceStreamEvidence, originalDirectContainerEvidence, strictVideoEvidence } from "../../shared/media/source-video-evidence.js";
+import { readVerifiedWebmHeader } from "./native-direct-header.js";
+import { acquireVerifiedMatroskaHevcSourceConfig } from "./verified-local-hevc-config.js";
 import { dolbyVisionFromProbe } from "../../shared/media/video-profile.js";
 import { normalizeEmbeddedChapterMarkers } from "../../shared/media/embedded-chapter-markers.js";
 import { isTorrentFileFullyVerified } from "./verified-torrent-file.js";
 import { ffprobePath, MAX_TORRENT_VIDEO_BYTES, mediaProbeCache, port, torrentRoot, torrentSessions, VIDEO_EXTENSIONS } from "../../server.js";
-import { internalTorrentSource } from "../torrents/torrent-sessions.js";
+import { internalTorrentSource, renewTorrentLeaseAfterMediaProgress } from "../torrents/torrent-sessions.js";
 import { mediaAdmissionsClosed, registerMediaShutdownChild } from "./media-shutdown.js";
 
 const MAX_PROBE_JOBS = 2;
@@ -21,6 +25,182 @@ const probeChapterScan = new WeakMap();
 // Legacy v1/v2 metadata may be useful temporarily, but only a fresh FFprobe
 // can establish a canonical container stream index for the current source.
 const legacySavedProbeValues = new WeakSet();
+// Only native FFprobe results issued against the exact current torrent/file
+// are authority for explicit video copy. Persisted metadata is still useful
+// for ordinary browsing but does not certify a fresh copy request.
+const nativeProbeOwners = new WeakMap();
+// The latest published probe wins for an exact file object. Older borrowers
+// cannot re-admit obsolete stream metadata after a successful refresh.
+const latestNativeProbeByFile = new WeakMap();
+let nativeProbeSequence = 0;
+// A direct range URL carries an opaque source-owner admission, not a secret
+// or proof of decoded/displayed media. Weak file keys bound its lifetime.
+const nativeDirectOwners = new WeakMap();
+function nativeProbeOwner(session, fileIndex) {
+  const torrent=session.torrent, file=torrent?.files?.[fileIndex];
+  return {session, torrent, file, incarnation:session.incarnation, infoHash:session.infoHash, name:file?.name,
+    path:file?.path, length:Number(file?.length), offset:file?.offset, fileIndex};
+}
+function nativeProbeOwnerMatches(owner, session, fileIndex) {
+  const current=nativeProbeOwner(session,fileIndex);
+  return Boolean(owner && current.file && session.state==="ready" && !session.closing
+    && !current.torrent.destroyed && !mediaAdmissionsClosed()
+    && torrentSessions.get(session.id)===session
+    && Object.keys(current).every(key=>current[key]===owner[key]));
+}
+export function isCurrentNativeMediaProbe(session,fileIndex,value) {
+  const owner=value && nativeProbeOwners.get(value);
+  if (!nativeProbeOwnerMatches(owner,session,fileIndex) || latestNativeProbeByFile.get(owner.file)!==value) return false;
+  try { return owner.signature===directMetadataSignature(value); } catch { return false; }
+}
+export function nativeCopyProbeGeneration(session,fileIndex,value) {
+  return isCurrentNativeMediaProbe(session,fileIndex,value) ? nativeProbeOwners.get(value).generation : null;
+}
+function directMetadataSignature(value) {
+  return JSON.stringify({video:value.video,videoStreamCount:value.videoStreamCount,
+    nativeFormat:value.nativeFormat,audioTracks:value.audioTracks});
+}
+// Active native HEVC delivery may outlive a chapter/TTL metadata refresh.
+// Never admit an old generation: continuation tokens are created only at
+// a fresh successful HTTP commit, and cannot survive a changed signature.
+function nativeHevcDeliverySignature(value) {
+  if (value?.video?.codec !== "hevc") return null;
+  const evidence = strictVideoEvidence(value);
+  if (evidence.codec !== "hevc" || !evidence.mp4Copy || !originalSourceStreamEvidence(value)
+    || !Number.isFinite(value.durationSeconds) || value.durationSeconds <= 0
+    || !Number.isSafeInteger(value.durationMs) || value.durationMs <= 0) return null;
+  return JSON.stringify([directMetadataSignature(value), value.durationSeconds, value.durationMs, evidence]);
+}
+function publishNativeMediaProbe(owner, value) {
+  const signature = directMetadataSignature(value);
+  const previous = latestNativeProbeByFile.get(owner.file);
+  const prior = previous && nativeProbeOwners.get(previous);
+  const hevcDeliverySignature = nativeHevcDeliverySignature(value);
+  const hevcDeliveryEpoch = hevcDeliverySignature !== null
+    ? (prior?.hevcDeliveryEpoch && prior.hevcDeliverySignature === hevcDeliverySignature
+      && isCurrentNativeMediaProbe(owner.session, owner.fileIndex, previous)
+      && nativeHevcDeliverySignature(previous) === hevcDeliverySignature
+      ? prior.hevcDeliveryEpoch : {}) : null;
+  nativeProbeOwners.set(value, {...owner, generation: ++nativeProbeSequence, signature,
+    hevcDeliverySignature, hevcDeliveryEpoch});
+  latestNativeProbeByFile.set(owner.file, value);
+  return signature;
+}
+export function createActiveNativeHevcCopyOwner(session, fileIndex, value) {
+  if (!isCurrentNativeMediaProbe(session, fileIndex, value)) return null;
+  const owner = nativeProbeOwners.get(value);
+  const epoch = owner.hevcDeliveryEpoch;
+  const signature = owner.hevcDeliverySignature;
+  if (!epoch || !signature || nativeHevcDeliverySignature(value) !== signature) return null;
+  let retired = false;
+  return () => {
+    if (retired) return false;
+    try {
+      const latest = latestNativeProbeByFile.get(owner.file);
+      if (latest === value) {
+        // The full delivery signature includes duration and compatibility
+        // evidence absent from the direct-admission metadata signature.
+        retired = !nativeProbeOwnerMatches(owner, session, fileIndex)
+          || nativeHevcDeliverySignature(value) !== signature;
+        return !retired;
+      }
+      const latestOwner = latest && nativeProbeOwners.get(latest);
+      // The old metadata remains immutable authority for this already
+      // committed producer; the newest probe must independently agree.
+      retired = !nativeProbeOwnerMatches(owner, session, fileIndex)
+        || !isCurrentNativeMediaProbe(session, fileIndex, latest)
+        || latestOwner?.hevcDeliveryEpoch !== epoch
+        || nativeHevcDeliverySignature(value) !== signature
+        || nativeHevcDeliverySignature(latest) !== signature;
+    } catch { retired = true; }
+    return !retired;
+  };
+}
+function directLeaseCurrent(session, leaseToken, incarnation) {
+  const expiresAt = session.leases?.get(leaseToken);
+  return !session.closing && typeof leaseToken === "string" && leaseToken.length === 36
+    && typeof incarnation === "string" && incarnation === session.incarnation
+    && Number.isFinite(expiresAt) && expiresAt > Date.now();
+}
+// Diagnostic only: consume an already-current native probe. Never start a
+// second probe, refresh a saved result, mutate metadata or mint a route token.
+export async function acquireCurrentHevcSourceConfig(session,fileIndex,media,{
+  leaseToken,incarnation,isRequestCurrent
+}={}) {
+  try {
+    const owner=nativeProbeOwner(session,fileIndex);
+    if(typeof isRequestCurrent!=="function" || !isRequestCurrent()
+      || !nativeProbeOwnerMatches(owner,session,fileIndex)
+      || !directLeaseCurrent(session,leaseToken,incarnation)
+      || !isCurrentNativeMediaProbe(session,fileIndex,media)) return null;
+    const proof=await acquireVerifiedMatroskaHevcSourceConfig({
+      session,fileIndex,media,leaseToken,incarnation,
+      isSessionCurrent: candidate=>candidate===session && isRequestCurrent()===true
+        && nativeProbeOwnerMatches(owner,session,fileIndex),
+      getNativeProbeGeneration:nativeCopyProbeGeneration,
+    });
+    return proof?.current() ? proof : null;
+  } catch { return null; }
+}
+
+function directMetadataEligible(file, value) {
+  if (!originalSourceStreamEvidence(value) || value.audioTracks.length > 1
+    || !originalDirectContainerEvidence(file, value)) return false;
+  const evidence = strictVideoEvidence(value);
+  return /\.webm$/i.test(file.name) ? evidence.webmDirect : evidence.mp4Copy;
+}
+export async function admitNativeDirectSource(session,fileIndex,value,{leaseToken,incarnation} = {}) {
+  const owner=nativeProbeOwner(session,fileIndex);
+  const sourceCurrent=()=>nativeProbeOwnerMatches(owner,session,fileIndex)
+    && directLeaseCurrent(session,leaseToken,incarnation);
+  const current=()=>sourceCurrent() && isCurrentNativeMediaProbe(session,fileIndex,value);
+  if (!current() || !directMetadataEligible(owner.file,value)) return null;
+  const signature=directMetadataSignature(value);
+  const previous=Array.from(nativeDirectOwners.get(owner.file)?.values() || []).find(record=>record.leaseToken===leaseToken);
+  if (previous && previous.signature===signature
+    && isCurrentNativeDirectSource(session,fileIndex,previous.token)) return previous.token;
+  const header=/\.webm$/i.test(owner.name)
+    ? await readVerifiedWebmHeader(owner.torrent,fileIndex,sourceCurrent) : null;
+  if (!current() || (/\.webm$/i.test(owner.name) && !header?.current())) return null;
+  let admissions=nativeDirectOwners.get(owner.file);
+  if (!admissions) nativeDirectOwners.set(owner.file,admissions=new Map());
+  // Independent borrowers of the same file must never replace each other's
+  // valid token. Bound this map by the existing 256-lease admission limit.
+  for (const [key, record] of admissions)
+    if (!directLeaseCurrent(session,record.leaseToken,record.owner.incarnation)) admissions.delete(key);
+  const existing=Array.from(admissions.values()).find(record=>record.leaseToken===leaseToken);
+  if (existing && existing.signature===signature
+    && isCurrentNativeDirectSource(session,fileIndex,existing.token)) return existing.token;
+  if (existing) admissions.delete(existing.token);
+  if (admissions.size>=256) return null;
+  const token=randomUUID();
+  admissions.set(token,{owner,signature,token,leaseToken,header});
+  return token;
+}
+export function isCurrentNativeDirectSource(session,fileIndex,token) {
+  const file=session.torrent?.files?.[fileIndex];
+  const admissions=file && nativeDirectOwners.get(file);
+  const admission=typeof token==="string" && admissions?.get(token);
+  const latest=file && latestNativeProbeByFile.get(file);
+  return Boolean(admission && typeof token==="string" && token===admission.token
+    && nativeProbeOwnerMatches(admission.owner,session,fileIndex)
+    && directLeaseCurrent(session,admission.leaseToken,admission.owner.incarnation)
+    && isCurrentNativeMediaProbe(session,fileIndex,latest)
+    && admission.signature===nativeProbeOwners.get(latest).signature
+    && (!admission.header || admission.header.current()));
+}
+export function noteNativeDirectMediaProgress(session,fileIndex,token,bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0
+    || !isCurrentNativeDirectSource(session,fileIndex,token)) return false;
+  const admission=nativeDirectOwners.get(session.torrent.files[fileIndex]).get(token);
+  return renewTorrentLeaseAfterMediaProgress(session,fileIndex,admission.leaseToken,admission.owner.incarnation);
+}
+function requireNativeProbe(session,fileIndex,value) {
+  if (isCurrentNativeMediaProbe(session,fileIndex,value) && originalSourceStreamEvidence(value)) return value;
+  const error=new Error("Fresh source-bound video metadata is unavailable");
+  error.statusCode=422;
+  throw error;
+}
 
 let activeProbeJobs = 0;
 // A timed-out request may settle before Windows reports the child's actual
@@ -57,11 +237,23 @@ function readSavedMediaProbe(session, fileIndex, file, includeChapters) {
       // completed file, where the source can no longer gain missing pieces.
       return null;
     }
-    if (saved.version === 3) return saved.value;
+    // Older v3 probes retain exact stream indices, but not HEVC sample-entry
+    // evidence. Migrate only a known MP4 HEVC record, through the existing
+    // owner-bound bounded legacy refresh. Its fallback may remux, not direct.
+    const rawValue = saved.value;
+    const needsHevcEntry = rawValue.video?.codec === "hevc"
+      && /\.(?:mp4|m4v)$/i.test(file.name)
+      && String(rawValue.nativeFormat || rawValue.format || "").split(",").some(name => ["mov", "mp4"].includes(name))
+      && !Object.hasOwn(rawValue.video, "hevcSampleEntry");
+    const value = needsHevcEntry
+      ? { ...rawValue, video: { ...rawValue.video, hevcSampleEntry: null } } : rawValue;
+    if (saved.version === 3) {
+      if (needsHevcEntry) legacySavedProbeValues.add(value);
+      return value;
+    }
     // A pre-fix cache has no raw FFprobe index proof: the older Number()
     // conversion could fabricate zero or duplicate a different stream.
     // Keep duration/codec metadata without elevating legacy IDs to authority.
-    const value = saved.value;
     const unknownIdentity = {
       ...value,
       ...(Array.isArray(value.audioTracks) ? { audioTracks: value.audioTracks.map(
@@ -114,7 +306,12 @@ export function getCachedMediaProbe(sessionId, fileIndex) {
   if (!entry || entry.promise) return null;
   // A stable download ID may be recreated with another torrent/session
   // incarnation. Old completed metadata belongs to its original object.
-  if (!entry.session || torrentSessions.get(sessionId) !== entry.session) {
+  if (!entry.session || torrentSessions.get(sessionId) !== entry.session
+    || (entry.owner && !nativeProbeOwnerMatches(entry.owner,entry.session,fileIndex))) {
+    mediaProbeCache.delete(key);
+    return null;
+  }
+  if (nativeProbeOwners.has(entry.value) && !isCurrentNativeMediaProbe(entry.session,fileIndex,entry.value)) {
     mediaProbeCache.delete(key);
     return null;
   }
@@ -186,7 +383,7 @@ function uniqueFfprobeStreamIndex(stream, counts) {
   return index !== null && counts.get(index) === 1 ? index : null;
 }
 
-function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
+function runFfprobe(sourceUrl, file, { includeChapters = false, seekable = true, retirements = [] } = {}) {
   if (!ffprobePath) {
     const error = new Error("Bundled FFprobe binary is unavailable");
     error.statusCode = 503;
@@ -199,14 +396,14 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
     // The torrent stream endpoint supports byte ranges. Let FFprobe seek so
     // MP4/MOV files with metadata near the end can expose their real duration
     // without reading the movie sequentially from byte zero.
-    "-seekable", "1",
+    "-seekable", seekable ? "1" : "0",
     "-probesize", "2097152",
     "-analyzeduration", "3000000",
     // Chapter enumeration is OPTIONAL and may seek into the missing tail of
     // an unfinished MKV. Never make cold-swarm *playback metadata* depend on
     // this optional chapter lookup; inspect chapters only for hash-verified files.
     ...(includeChapters ? ["-show_chapters"] : []),
-    "-show_entries", "format=duration,format_name,bit_rate:stream=index,codec_type,codec_name,profile,pix_fmt,bits_per_raw_sample,width,height,avg_frame_rate,r_frame_rate,duration,channels,channel_layout,sample_rate,bit_rate,color_range,color_space,color_transfer,color_primaries:stream_disposition=default,forced:stream_side_data_list=side_data_type,dv_profile,dv_bl_signal_compatibility_id:stream_tags=language,title"
+    "-show_entries", "format=duration,format_name,bit_rate:stream=index,codec_type,codec_name,codec_tag_string,profile,pix_fmt,bits_per_raw_sample,width,height,avg_frame_rate,r_frame_rate,duration,channels,channel_layout,sample_rate,bit_rate,color_range,color_space,color_transfer,color_primaries:stream_disposition=default,forced,attached_pic:stream_side_data_list=side_data_type,dv_profile,dv_bl_signal_compatibility_id:stream_tags=language,title"
       + (includeChapters ? ":chapter=start_time,end_time:chapter_tags=title" : ""),
     "-of", "json",
     sourceUrl,
@@ -224,12 +421,10 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    if (!registerMediaShutdownChild(probe)) {
-      const error = new Error("Media server is shutting down");
-      error.statusCode = 503;
-      reject(error);
-      return;
-    }
+    let retire;
+    const retired = new Promise(resolveRetired => { retire = resolveRetired; });
+    retirements.push(retired);
+    const accepted = registerMediaShutdownChild(probe, retire);
     activeProbeChildren.add(probe);
     let escalationTimer = null;
     let exitedDrainTimer = null;
@@ -243,12 +438,12 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
       exitedDrainTimer = setTimeout(() => {
         // An exited FFprobe cannot write further metadata. Destroy only its
         // own undrained pipes; never signal a PID that may already be reused.
-        for (const pipe of pipes) {
-          if (!pipe.readableEnded && !pipe.destroyed) try { pipe.destroy?.(); } catch {}
-        }
         const error = new Error("FFprobe exited without draining metadata pipes");
         error.statusCode = 502;
         finish(error);
+        for (const pipe of pipes) {
+          if (!pipe.readableEnded && !pipe.destroyed) try { pipe.destroy?.(); } catch {}
+        }
       }, 2000);
       exitedDrainTimer.unref?.();
     };
@@ -290,7 +485,7 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
         activeProbeChildren.delete(probe);
       } else stopProbe();
     });
-    let stdout = "";
+    const stdout = [];
     let stderr = "";
     let outputBytes = 0;
     let settled = false;
@@ -299,15 +494,16 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (error) reject(error);
+      if (error) reject(Object.assign(error, { probeRetired: retired }));
       else resolve(value);
     };
 
     const timer = setTimeout(() => {
-      stopProbe();
       const error = new Error("Timed out probing media metadata");
       error.statusCode = 504;
+      error.probeFailure = "timeout";
       finish(error);
+      stopProbe();
     }, MEDIA_PROBE_TIMEOUT_MS);
     timer.unref?.();
 
@@ -315,17 +511,17 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
       if (settled) return;
       outputBytes += chunk.length;
       if (outputBytes > MAX_PROBE_OUTPUT_BYTES) {
-        stopProbe();
         const error = new Error("Media probe returned too much metadata");
         error.statusCode = 502;
         finish(error);
+        stopProbe();
         return;
       }
-      stdout += chunk.toString("utf8");
+      stdout.push(Buffer.from(chunk));
     });
     probe.stderr.on("data", (chunk) => {
       if (settled) return;
-      if (stderr.length < 16 * 1024) stderr += chunk.toString("utf8");
+      if (stderr.length < 16 * 1024) stderr += chunk.toString("utf8").slice(0, 16 * 1024 - stderr.length);
     });
     probe.once("error", (error) => {
       stopProbe();
@@ -334,7 +530,17 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
     probe.once("close", (code) => {
       if (settled) return;
       if (code !== 0) {
-        const error = new Error(stderr.trim().slice(-1200) || `FFprobe exited with code ${code}`);
+        // Retain the real exit verdict and read strategy, but never expose an
+        // internal reader tag in logs or the HTTP error body.
+        const detail = stderr.replace(/lvl_reader=[^\s&]+/gi, "lvl_reader=[redacted]").trim().slice(-1000);
+        const error = new Error(`FFprobe exited with code ${code} (${seekable ? "seekable" : "sequential"})${detail ? ": " + detail : ""}`);
+        error.statusCode = 502;
+        error.probeFailure = "exit";
+        finish(error);
+        return;
+      }
+      if (pipes.some(pipe => !pipe.readableEnded)) {
+        const error = new Error("FFprobe metadata pipes did not reach EOF");
         error.statusCode = 502;
         finish(error);
         return;
@@ -342,7 +548,11 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
 
       let payload;
       try {
-        payload = JSON.parse(stdout);
+        payload = JSON.parse(Buffer.concat(stdout, outputBytes).toString("utf8"));
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)
+          || !Array.isArray(payload.streams)
+          || payload.streams.some(stream => !stream || typeof stream !== "object" || Array.isArray(stream)))
+          throw new Error("Invalid FFprobe metadata shape");
       } catch {
         const error = new Error("FFprobe returned invalid metadata");
         error.statusCode = 502;
@@ -359,7 +569,8 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
         if (index !== null)
           streamIndexCounts.set(index, (streamIndexCounts.get(index) || 0) + 1);
       }
-      const video = streams.find((stream) => stream.codec_type === "video") || null;
+      const videoStreams = streams.filter((stream) => stream.codec_type === "video");
+      const video = videoStreams[0] || null;
       const audioStreams = streams.filter((stream) => stream.codec_type === "audio");
       const subtitleStreams = streams.filter((stream) => stream.codec_type === "subtitle");
       const audio = audioStreams[0] || null;
@@ -382,9 +593,18 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
         // Never expose arbitrary embedded titles or guess missing cut markers.
         embeddedSkipMarkers: normalizeEmbeddedChapterMarkers(payload.chapters, durationSeconds),
         format: payload.format?.format_name || path.extname(file.name).slice(1).toLowerCase() || null,
+        nativeFormat: typeof payload.format?.format_name === "string" ? payload.format.format_name : null,
+        videoStreamCount: videoStreams.length,
         bitRate: Number.isFinite(Number(payload.format?.bit_rate)) ? Number(payload.format.bit_rate) : null,
         video: video ? {
+          streamIndex: uniqueFfprobeStreamIndex(video, streamIndexCounts),
+          attachedPic: video.disposition?.attached_pic === 0 || video.disposition?.attached_pic === 1 ? video.disposition.attached_pic : null,
           codec: video.codec_name || null,
+          // Keep the actual HEVC MP4 sample entry separate from codec_name.
+          // A copied/remuxed output uses hvc1; direct input may be hev1.
+          ...(video.codec_name === "hevc"
+            && String(payload.format?.format_name || "").split(",").some(name => ["mov", "mp4"].includes(name))
+            ? { hevcSampleEntry: ["hvc1", "hev1"].includes(video.codec_tag_string) ? video.codec_tag_string : null } : {}),
           profile: video.profile || null,
           pixelFormat: video.pix_fmt || null,
           bitsPerRawSample: Number.isFinite(Number(video.bits_per_raw_sample)) && Number(video.bits_per_raw_sample) > 0 ? Number(video.bits_per_raw_sample) : null,
@@ -440,25 +660,49 @@ function runFfprobe(sourceUrl, file, { includeChapters = false } = {}) {
       media.compatibility = inspectMediaCompatibility(media, { fileName: file.name });
       finish(null, media);
     });
+    if (!accepted) {
+      stopProbe();
+      finish(Object.assign(new Error("Media server is shutting down"), { statusCode: 503 }));
+    }
   });
 }
 
-async function runFfprobeWithRetry(sourceUrl, file, { includeChapters = false } = {}) {
+async function runFfprobeWithRetry(sourceUrl, file, { includeChapters = false, sourceCurrent, retirements = [] } = {}) {
+  const assertCurrent = () => {
+    if (!sourceCurrent()) throw Object.assign(new Error("Torrent source changed during media probe"), { statusCode: 409 });
+  };
+  assertCurrent();
   try {
-    const value = await runFfprobe(sourceUrl, file, { includeChapters });
+    const value = await runFfprobe(sourceUrl, file, { includeChapters, retirements });
     probeChapterScan.set(value, includeChapters);
     return value;
   } catch (error) {
     if (error.statusCode !== 502 && error.statusCode !== 504) throw error;
+    assertCurrent();
+    // The first attempt must physically retire before the second can select
+    // pieces. Keep the old two-attempt bound and allow at most 2s of drain.
+    let drainTimer;
+    const drained = await Promise.race([
+      (error.probeRetired || Promise.resolve()).then(() => true),
+      new Promise(resolve => { drainTimer = setTimeout(() => resolve(false), 2000); }),
+    ]).finally(() => clearTimeout(drainTimer));
+    if (!drained) throw error;
     await new Promise((resolve) => setTimeout(resolve, 250));
+    assertCurrent();
     // A failed optional chapter scan must not be repeated during startup.
-    const value = await runFfprobe(sourceUrl, file, { includeChapters: false });
+    // Cold Matroska has its Tracks near the header; avoid another range-seek
+    // attempt after a transport/timeout failure. MP4 must retain tail seeks.
+    const sequential = !includeChapters && /\.mkv$/i.test(file.name)
+      && ["exit", "timeout"].includes(error.probeFailure);
+    const value = await runFfprobe(sourceUrl, file, { includeChapters: false, seekable: !sequential, retirements });
+    if (sequential && !String(value.nativeFormat || "").split(",").includes("matroska"))
+      throw Object.assign(new Error("Sequential probe did not identify a Matroska source"), { statusCode: 422 });
     probeChapterScan.set(value, false);
     return value;
   }
 }
 
-export async function probeTorrentFile(session, fileIndex) {
+export async function probeTorrentFile(session, fileIndex, { requireNative = false } = {}) {
   if (mediaAdmissionsClosed()) {
     const error = new Error("Media server is shutting down");
     error.statusCode = 503;
@@ -486,16 +730,26 @@ export async function probeTorrentFile(session, fileIndex) {
     throw error;
   }
 
+  const nativeOwner = nativeProbeOwner(session,fileIndex);
+  const sourceCurrent = () => nativeProbeOwnerMatches(nativeOwner,session,fileIndex);
+  if (!sourceCurrent())
+    throw Object.assign(new Error("Torrent source changed before media probe"), { statusCode: 409 });
   const key = probeCacheKey(session.id, fileIndex);
   const cached = getCachedMediaProbe(session.id, fileIndex);
-  if (cached) return cached;
+  if (cached && !requireNative) return cached;
+  if (cached && isCurrentNativeMediaProbe(session,fileIndex,cached)) return requireNativeProbe(session,fileIndex,cached);
+  if (cached && requireNative) {
+    if (mediaProbeCache.get(key)?.legacyFallback) return requireNativeProbe(session,fileIndex,cached);
+    mediaProbeCache.delete(key);
+  }
   const previous = mediaProbeCache.get(key);
-  if (previous && previous.session !== session) mediaProbeCache.delete(key);
+  if (previous && (previous.session !== session
+    || (previous.owner && !nativeProbeOwnerMatches(previous.owner,session,fileIndex)))) mediaProbeCache.delete(key);
   const pending = mediaProbeCache.get(key)?.promise;
-  if (pending) return pending;
+  if (pending) return requireNative ? requireNativeProbe(session,fileIndex,await pending) : pending;
 
   const verified = isTorrentFileFullyVerified(session.torrent, fileIndex);
-  const saved = readSavedMediaProbe(session, fileIndex, file, verified);
+  const saved = requireNative ? null : readSavedMediaProbe(session, fileIndex, file, verified);
   const legacySaved = saved !== null && legacySavedProbeValues.has(saved);
   if (saved && !legacySaved) {
     // A valid saved v3 record needs no native probe. Never exceed the bounded
@@ -503,7 +757,7 @@ export async function probeTorrentFile(session, fileIndex) {
     pruneMediaProbeCache();
     if (mediaProbeCache.size < MAX_PROBE_CACHE_ENTRIES) {
       mediaProbeCache.set(key, {
-        value: saved, promise: null, session,
+        value: saved, promise: null, session, owner: nativeOwner,
         verifiedAtProbe: verified,
         chaptersScanned: verified,
         expiresAt: Date.now() + MEDIA_PROBE_CACHE_TTL_MS,
@@ -521,7 +775,7 @@ export async function probeTorrentFile(session, fileIndex) {
     downloaded: Number(file.downloaded),
   } : null;
   const sameLegacySource = () => !legacySaved || (
-    session.state === "ready" && !mediaAdmissionsClosed()
+    sourceCurrent()
     && torrentSessions.get(session.id) === session
     && session.torrent === legacySource.torrent && !session.torrent.destroyed
     && session.torrent.files[fileIndex] === legacySource.file
@@ -534,7 +788,7 @@ export async function probeTorrentFile(session, fileIndex) {
     if (!legacySaved || !sameLegacySource()) return null;
     const now = Date.now();
     mediaProbeCache.set(key, {
-      value: saved, promise: null, session, legacyFallback: true, legacySource,
+      value: saved, promise: null, session, owner: nativeOwner, legacyFallback: true, legacySource,
       legacyRetryAfter: now + delayMs,
       verifiedAtProbe: verified, chaptersScanned: verified,
       expiresAt: now + MEDIA_PROBE_CACHE_TTL_MS, lastAccess: now,
@@ -564,8 +818,13 @@ export async function probeTorrentFile(session, fileIndex) {
   // chapter scan; the ordinary codec probe remains the original short path.
   const includeChapters = verified;
   const downloadedAtProbeStart = Number(file.downloaded);
-  const promise = runFfprobeWithRetry(sourceUrl, file, { includeChapters })
+  const retirements = [];
+  const promise = runFfprobeWithRetry(sourceUrl, file, { includeChapters, sourceCurrent, retirements })
     .then((value) => {
+      // Ordinary metadata also drives producer choice. Refuse it if the exact
+      // source or pending owner changed, not merely native-copy admission.
+      if (!sourceCurrent() || mediaProbeCache.get(key)?.promise !== promise)
+        throw Object.assign(new Error("Torrent source changed during media probe"), { statusCode: 409 });
       if (legacySaved && (!sameLegacySource()
           || mediaProbeCache.get(key)?.promise !== promise)) {
         const error = new Error("Torrent source changed during legacy stream identity upgrade");
@@ -576,9 +835,18 @@ export async function probeTorrentFile(session, fileIndex) {
       // exiting. Only the current session may publish into that shared key.
       if (torrentSessions.get(session.id) === session && !session.torrent.destroyed
         && mediaProbeCache.get(key)?.promise === promise) {
+        if (nativeProbeOwnerMatches(nativeOwner,session,fileIndex)) {
+          const signature=publishNativeMediaProbe(nativeOwner,value);
+          const direct=nativeDirectOwners.get(file);
+          if (direct) {
+            for (const [key,record] of direct)
+              if (!directMetadataEligible(file,value) || record.signature!==signature) direct.delete(key);
+            if (!direct.size) nativeDirectOwners.delete(file);
+          }
+        }
         mediaProbeCache.set(key, {
           value,
-          promise: null, session,
+          promise: null, session, owner: nativeOwner,
           verifiedAtProbe: verified,
           chaptersScanned: !verified || probeChapterScan.get(value) === true,
           chapterRetryAfter: Date.now() + 5 * 60_000,
@@ -602,14 +870,16 @@ export async function probeTorrentFile(session, fileIndex) {
       throw error;
     })
     .finally(() => {
-      tagged?.release();
+      // A timed-out HTTP probe may still own a child reading with this tag.
+      // Keep the tag until physical close (or failed spawn without a PID).
+      void Promise.all(retirements).then(() => tagged?.release()).catch(() => {});
       activeProbeJobs -= 1;
     });
   mediaProbeCache.set(key, {
-    value: null, session,
+    value: null, session, owner: nativeOwner,
     promise,
     expiresAt: Date.now() + MEDIA_PROBE_CACHE_TTL_MS,
     lastAccess: Date.now(),
   });
-  return promise;
+  return requireNative ? requireNativeProbe(session,fileIndex,await promise) : promise;
 }

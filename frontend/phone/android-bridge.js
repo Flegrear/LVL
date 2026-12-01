@@ -12,6 +12,19 @@ import * as sharedOverlayHost from "../ui/overlay-host.js";
 
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const activeBridges = new WeakMap();
+const settingsBackHandlers = new WeakMap();
+
+export function registerAndroidSettingsBackHandler(win, handler) {
+  if (typeof handler === "function") settingsBackHandlers.set(win, handler);
+  else settingsBackHandlers.delete(win);
+}
+
+export function handleAndroidBack(win, doc, options) {
+  // The old native shell already consumes a literal true from this callback.
+  // Preserve fullscreen/dialog/menu precedence; only then ask the router.
+  if (closeTopmost(doc, options)) return true;
+  return settingsBackHandlers.get(win)?.() === true;
+}
 const PLAYBACK_EVENTS = ["play", "playing", "pause", "ended", "emptied", "loadedmetadata", "seeked", "ratechange", "durationchange", "waiting"];
 // A phone held either way (tablets keep the page around the player).
 export const AUTO_FULLSCREEN_QUERY = "(hover: none) and (pointer: coarse) and (max-width: 680px), (hover: none) and (pointer: coarse) and (max-height: 680px)";
@@ -53,7 +66,7 @@ export function closeTopmost(doc, { registry = sharedOverlayHost } = {}) {
       ? registry.listOverlayOwners(doc).map(owner => owner?.element || owner?.node)
       : [];
     if (!registered || modals.some(modal => !known.includes(modal)))
-      return false;
+      return true; // The modal stack owns Back even when its order is unresolved.
   }
   // Typed shared ownership has priority when installed. Never dismiss a
   // background menu behind an active native top-layer dialog; its native Back
@@ -79,7 +92,7 @@ export function closeTopmost(doc, { registry = sharedOverlayHost } = {}) {
     ? registeredNode
     : dialogs.includes(focusedDialog) ? focusedDialog
       : dialogs.length === 1 ? dialogs[0] : null;
-  if (dialogs.length && !dialog) return false;
+  if (dialogs.length && !dialog) return true; // Never leave the page behind an unresolved dialog.
   if (dialog) {
     const close = dialog.querySelector(":scope > .dialog-close, [data-close-dialog]");
     if (close) close.click();
@@ -92,6 +105,16 @@ export function closeTopmost(doc, { registry = sharedOverlayHost } = {}) {
     return true;
   }
   return false;
+}
+
+// Native has already proved that the preceding history entry is local.
+// Recheck the current document route before the second JS dispatch; a
+// different route means the user's newer navigation superseded this Back.
+export function navigateAndroidBack(win, expectedHref) {
+  if (!win?.location || win.location.href !== expectedHref ||
+      typeof win.history?.back !== "function") return false;
+  win.history.back();
+  return true;
 }
 
 export function playbackSnapshot(doc) {
@@ -118,10 +141,16 @@ export function runMediaCommand(doc, command, value) {
   if (!video) return false;
   const click = (id, fallback) => { const button = doc.getElementById(id); if (button) button.click(); else fallback?.(); };
   const toggle = () => click("compat-play", () => (video.paused ? video.play().catch(() => {}) : video.pause()));
+  // During a transcode seek, the old decoder can be paused while the control
+  // still represents the user's latest intent (or playing during muted preroll).
+  // Direct/local media and a missing control retain the native paused fallback.
+  const wantsPlay = () => video.dataset?.mode && video.dataset.mode !== "transcode"
+    ? !video.paused
+    : (doc.getElementById("compat-play")?.classList?.contains?.("is-playing") ?? !video.paused);
   switch (command) {
     case "toggle": toggle(); return true;
-    case "play": if (video.paused) toggle(); return true;
-    case "pause": if (!video.paused) toggle(); return true;
+    case "play": if (!wantsPlay()) toggle(); return true;
+    case "pause": if (wantsPlay()) toggle(); return true;
     case "forward": {
       // The existing button owns seekPlayerBy() on the absolute movie clock.
       // Without its owner, changing decoder currentTime would seek within a
@@ -222,8 +251,15 @@ export function startAndroidBridge(win = globalThis.window) {
   // player is left.
   const phone = win.matchMedia?.(AUTO_FULLSCREEN_QUERY);
   const watch = doc.getElementById("view-watch");
+  const settings = doc.getElementById("view-settings");
   const frame = doc.getElementById("video-frame");
   let fullscreenOffered = null;
+  const sameWatchSettingsOwner = () => {
+    const history = win.history?.state;
+    return settings?.classList.contains("is-active") && history?.view === "settings"
+      && Number.isSafeInteger(history.lvlAndroidSettingsBack) && history.lvlAndroidSettingsBack > 0
+      && Boolean(video?.__lvlSourceOwner) && video.__lvlSourceOwner === fullscreenOffered;
+  };
   video?.addEventListener("play", () => {
     // New player loads publish a stable file owner. The fallback retains the
     // legacy bridge contract for pages without that source-owner integration.
@@ -236,11 +272,14 @@ export function startAndroidBridge(win = globalThis.window) {
   });
   const observe = (element) => {
     if (element && win.MutationObserver) new win.MutationObserver(() => {
-      if (watch && !watch.classList.contains("is-active")) fullscreenOffered = null;
+      // The router suspends an owned Watch player during its Settings detour.
+      // Keep the prior offer so resuming that same file does not rotate again.
+      if (watch && !watch.classList.contains("is-active") && !sameWatchSettingsOwner()) fullscreenOffered = null;
       report();
     }).observe(element, { attributes: true, attributeFilter: ["class"] });
   };
   observe(watch);
+  observe(settings); // Also retire an offer when leaving Settings for a non-Watch view.
   observe(frame);
   // The player's fullscreen button toggles the app's fullscreen.
   doc.addEventListener("click", (event) => {
@@ -288,7 +327,8 @@ export function startAndroidBridge(win = globalThis.window) {
   };
 
   win.lvlAndroid = Object.freeze({
-    back: () => closeTopmost(doc),
+    back: () => handleAndroidBack(win, doc),
+    navigateBack: (expectedHref) => navigateAndroidBack(win, expectedHref),
     pip: (on) => { root.classList.toggle("android-pip", Boolean(on)); report(); },
     fullscreen: (on) => { root.classList.toggle("android-fullscreen", Boolean(on)); report(); },
     requestReaderImmersive: (on) => requestReaderImmersive(win, on),
