@@ -3432,7 +3432,7 @@ textarea.ui-input.magnet-input { min-height:84px; font:500 12px/1.5 var(--font-m
 .vc-picker__list { position:absolute; z-index:60; left:0; bottom:calc(100% + 8px); width:min(320px,80vw); max-height:300px; overflow:auto; padding:6px; border:1px solid var(--ui-line-strong); border-radius:var(--ui-radius-md); background:var(--ui-surface); box-shadow:var(--ui-shadow-2); }
 .vc-picker__row { display:flex; align-items:center; gap:4px; border-radius:var(--ui-radius-sm); }
 .vc-picker__row:hover { background:var(--ui-surface-3); }
-.vc-picker__row.is-selected { background:var(--ui-surface-3); box-shadow:inset 2px 0 0 var(--ui-text); }
+.vc-picker__row.is-selected { background:var(--ui-surface-3); }
 .vc-picker__pick { display:grid; flex:1; gap:3px; min-width:0; padding:8px 10px; border:0; background:none; color:var(--ui-text-2); text-align:left; cursor:pointer; }
 .vc-picker__pick strong { overflow:hidden; color:var(--ui-text); font:500 13px/1.25 var(--font-sans); text-overflow:ellipsis; white-space:nowrap; }
 .vc-picker__pick small { color:var(--ui-muted); font:500 12px/1.2 var(--font-sans); }
