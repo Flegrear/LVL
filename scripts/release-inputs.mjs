@@ -90,6 +90,11 @@ export function isRunnerReleaseSourceFile(relativePath) {
   return runnerBuildEntries.has(relativePath) ||
     /^ext-runner\/src\/main\/(?:kotlin|java|resources)\/[\w./-]+$/.test(relativePath);
 }
+// Gradle's test source sets are not part of the shipped runner JAR.
+export function isRunnerTestSourceFile(relativePath) {
+  return typeof relativePath === 'string' &&
+    /^ext-runner\/src\/test\/(?:java\/(?:[\w-]+\/)*[\w-]+\.java|kotlin\/(?:[\w-]+\/)*[\w-]+\.kt)$/.test(relativePath);
+}
 export const requiredRunnerBuildEntries = Object.freeze([...runnerBuildEntries]);
 
 export function isSetupSourceFile(relativePath) {

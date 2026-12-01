@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import AdmZip from "adm-zip";
-import { isRetiredSetupSourceFile, isRunnerReleaseSourceFile, isSetupSourceFile } from "./release-inputs.mjs";
+import { isRetiredSetupSourceFile, isRunnerReleaseSourceFile, isRunnerTestSourceFile, isSetupSourceFile } from "./release-inputs.mjs";
 
 const DEFAULT_ROOT = path.resolve(fileURLToPath(new URL("../", import.meta.url)));
 const VERSION = /^(?:v)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -45,7 +45,7 @@ const notInstalled = /^(?:README(?:\.[^/]*)?|LICENSE(?:\.[^/]*)?|\.gitignore|\.g
 // arbitrary android/* files: only reviewed Android source/build paths qualify.
 // Never extend this exception to launcher/, installer/, runtime/ or dependencies.
 const androidBuildOnly = /^android\/(?:RELEASE-NOTICE\.txt|app-version\.json|build\.gradle\.kts|gradle\.properties|server-preload\.cjs|settings\.gradle\.kts|stage-app\.mjs|update-apply\.mjs|app\/(?:build\.gradle\.kts|src\/main\/(?:AndroidManifest\.xml|kotlin\/[\w./-]+\.kt|res\/[\w./-]+\.xml))|native\/(?:Dockerfile|build-(?:node|ffmpeg)\.sh|docker-build\.ps1)|tools\/(?:build-release\.ps1|native-artifact\.mjs|release-assets\.mjs|release-check\.mjs))$/;
-const windowsNotInstalled = (relative) => notInstalled.test(relative) || androidBuildOnly.test(relative);
+const windowsNotInstalled = (relative) => notInstalled.test(relative) || androidBuildOnly.test(relative) || isRunnerTestSourceFile(relative);
 const windowsReserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 function versionParts(value) {
