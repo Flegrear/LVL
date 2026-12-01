@@ -66,25 +66,38 @@ export function webmDocTypeHeaderLength(bytes) {
 // after a verified bitfield check. Unlike FileIterator, this calls no select,
 // critical, file stream or other peer-demand API. A timed-out physical read
 // retains its slot until its callback actually arrives.
-function readSlice(store, piece, offset, length, deadline) {
-  const remaining = deadline - Date.now();
-  if (activeReads >= MAX_HEADER_READS || remaining <= 0) return Promise.resolve(null);
+function readSlice(store, piece, offset, length, deadline, physicalDone = null) {
+  const remaining = physicalDone === null ? deadline - Date.now() : deadline;
+  if (activeReads >= MAX_HEADER_READS || remaining <= 0) { physicalDone?.(); return Promise.resolve(null); }
   activeReads++;
   return new Promise(resolve => {
     let returned = false, expired = false;
     const timer = setTimeout(() => { expired = true; resolve(null); }, remaining);
-    timer.unref?.();
+    if (physicalDone === null) timer.unref?.();
     const finish = (error, bytes) => {
       if (returned) return;
       returned = true;
       activeReads--;
       clearTimeout(timer);
+      physicalDone?.();
       if (!expired) resolve(!error && bytes instanceof Uint8Array && bytes.length === length
         ? Uint8Array.from(bytes) : null);
     };
     try { store.get(piece, { offset, length }, finish); }
     catch (error) { finish(error); }
   });
+}
+
+// Same existing physical slot pool. HEVC caller owns range/lease/generation
+// before and after this bounded slice; this helper grants no media authority.
+export function readVerifiedHevcHeaderSlice(store,piece,offset,length,remaining,physicalDone) {
+  if (typeof physicalDone !== "function") throw new TypeError("Missing physical close callback");
+  if (!Number.isSafeInteger(piece)||piece<0||!Number.isSafeInteger(offset)||offset<0
+      ||!Number.isSafeInteger(length)||length<1||length>MAX_HEADER_BYTES
+      ||!Number.isFinite(remaining)||remaining<=0||remaining>HEADER_TIMEOUT_MS) {
+    physicalDone(); return Promise.resolve(null);
+  }
+  return readSlice(store,piece,offset,length,remaining,physicalDone);
 }
 
 // Proof is a bounded, file-relative header read from the exact live store.

@@ -16,7 +16,7 @@ import {
   streamTorrentFile,
 } from "../streaming/torrent-stream.js";
 import { isVideoConversionAvailable, transcodeTorrentFile } from "../streaming/transcode.js";
-import { getCachedMediaProbe, probeTorrentFile, isCurrentNativeMediaProbe, admitNativeDirectSource } from "../media/torrent-probe.js";
+import { getCachedMediaProbe, probeTorrentFile, isCurrentNativeMediaProbe, admitNativeDirectSource, acquireCurrentHevcSourceConfig } from "../media/torrent-probe.js";
 import { originalSourceStreamEvidence } from "../../shared/media/source-video-evidence.js";
 import { speechActivityWindow } from "../media/speech-activity.js";
 import { extractTorrentSubtitle } from "../subtitles/embedded-subtitles.js";
@@ -174,9 +174,29 @@ async function torrentEndpoint(req, res, url, torrentMatch) {
         if (original && !isCurrentNativeMediaProbe(session,Number(fileIndex),media)) {
           json(res,409,{error:"Original source owner retired"}); return true;
         }
+        // Opt-in evidence only. Default metadata remains byte-for-byte the same;
+        // saved/retired probes cannot mint proof or cause another FFprobe.
+        const hevcConfigDiagnostic=url.searchParams.getAll("hevcConfig").length===1
+          && url.searchParams.get("hevcConfig")==="diagnostic-v1";
+        let sourceConfig=null;
+        if(hevcConfigDiagnostic) {
+          const proof=await acquireCurrentHevcSourceConfig(session,Number(fileIndex),media,{
+            leaseToken:url.searchParams.getAll("lease").length===1?url.searchParams.get("lease"):null,
+            incarnation:url.searchParams.getAll("incarnation").length===1?url.searchParams.get("incarnation"):null,
+            isRequestCurrent:()=>!req.aborted&&!res.destroyed&&!res.writableEnded,
+          });
+          if(req.aborted||res.destroyed||res.writableEnded)return true;
+          if(original&&!isCurrentNativeMediaProbe(session,Number(fileIndex),media)){
+            json(res,409,{error:"Original source owner retired"});return true;
+          }
+          if(proof?.current()){
+            const {current,...record}=proof;sourceConfig=record;
+          }
+        }
         // A null direct token does not invalidate the native metadata required
         // by an independently admitted, exact mapped MP4 copy/remux.
-        json(res, 200, original ? {...media,originalDirectAdmission:directAdmission} : media, { "Cache-Control":"no-store", ...(media?.durationSeconds ? { "X-Media-Duration-Seconds": String(media.durationSeconds) } : {}) });
+        const response=original ? {...media,originalDirectAdmission:directAdmission} : media;
+        json(res, 200, hevcConfigDiagnostic?{...response,hevcSourceConfigDiagnostic:sourceConfig}:response, { "Cache-Control":"no-store", ...(media?.durationSeconds ? { "X-Media-Duration-Seconds": String(media.durationSeconds) } : {}) });
       }
       return true;
     }

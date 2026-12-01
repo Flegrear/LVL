@@ -42,7 +42,7 @@ import { loadMoreEmbeddedSubtitles } from "./embedded-subtitles.js";
 import { decodeBase64Bytes, scheduleAudioSync } from "./audio-sync.js";
 import { episodeTimelineRanges, refreshEpisodeSkipOptions, renderEpisodeTimelineSegments } from "./episode-skips.js";
 import { floatingDesktopPending, floatingDesktopWindow } from "./floating-player.js";
-import { playbackLoadRequestId, playLibraryEpisode, watchPendingSelection, currentTorrentRetry } from "./torrent-playback.js";
+import { playbackLoadRequestId, playLibraryEpisode, watchPendingSelection, currentTorrentRetry, currentWatchRetry, automaticRecoverySources } from "./torrent-playback.js";
 import { updateChapterButtons, watchCatalogIdFor } from "../watch/watch-page.js";
 import { recordWatchProgress } from "../watch/watched-status.js";
 import { autoNextInterval, catalogChapterLists, clearAutoNext, movieArtRecords } from "../watch/episode-navigation.js";
@@ -1442,7 +1442,7 @@ export async function recoverPlayback(reason = "error") {
     && !floatingDesktopWindow && !floatingDesktopPending
     && document.pictureInPictureElement !== video && !window.documentPictureInPicture?.window) return;
   const key = currentRecoveryKey();
-  const alternatives = currentChapterSources().map(({ entry, episode }) => ({
+  const alternatives = automaticRecoverySources(recoverySource, currentChapterSources()).map(({ entry, episode }) => ({
     key: playbackRecoverySourceKey(entry.id, episode.fileIndex), entry, episode,
   }));
   const next = requestPlaybackRecovery(playbackRecovery, {
@@ -2698,14 +2698,17 @@ function reconnectExpiredTorrentPlayback(error, { source, target, isCurrent, was
     || !wasPlaying || onPreflightFailure
     || source?.kind !== "torrent" || !Number.isInteger(Number(source.fileIndex))
     || !libraryEntryById(source.libraryId)?.magnet) return false;
-  cancelTranscodeStart();
-  recoveryPlaybackRequested = true;
-  setPlayerLoading(18, "Reconnecting playback");
-  // playLibraryEpisode always starts a NEW load generation and obtains a
-  // current session from the saved magnet. Its own bounded error UI handles
-  // genuine lack of peers without looping through the expired ID again.
-  void playLibraryEpisode(source.libraryId, Number(source.fileIndex), { resumeAtSeconds: target, qualityIntent: sourceVideoQuality(source) });
-  return true;
+  // Validate the immutable saved row before retiring the old seek or
+  // changing recovery state. The existing owned floating route may be hidden.
+  const retry = currentTorrentRetry(source, target, sourceVideoQuality(source), {
+    allowHidden: true,
+    beforeRetry: () => {
+      cancelTranscodeStart();
+      recoveryPlaybackRequested = true;
+      setPlayerLoading(18, "Reconnecting playback");
+    },
+  });
+  return retry() !== false;
 }
 
 function seekInsideRemuxMse(target) {
@@ -2842,6 +2845,18 @@ export function cancelTranscodeStart({ preservePending = false, preserveDecoderH
         loadId: playbackLoadRequestId, generation: video.__lvlLoadGeneration, retired: true };
       video.style.visibility = "hidden";
       frame.classList.add("source-transition");
+      // An unaccepted native HEVC copy has no rollback authority. Hiding it
+      // does not cancel its HTML media request or release the old producer.
+      // Detach only this exact abandoned native window before the next probe;
+      // keep concealment and the user's preserved seek intent.
+      if (attempt.nativeHevcCopy === true && video.dataset.mode === "transcode"
+        && !video.dataset.objectUrl) {
+        video.__lvlLoadGeneration = (Number(video.__lvlLoadGeneration) || 0) + 1;
+        video.removeAttribute("src");
+        sourceFrameGate.src = video.src;
+        sourceFrameGate.generation = video.__lvlLoadGeneration;
+        video.load();
+      }
     }
     frame.classList.remove("is-sync-preroll");
     if (attempt.overlay) {
@@ -3152,7 +3167,12 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
   if (!initialize && typeof preserveCurrentFrameForTranscodeSeek === "function")
     preserveCurrentFrameForTranscodeSeek();
   if (typeof clearWaitingTorrentSeek === "function") clearWaitingTorrentSeek();
-  cancelTranscodeStart();
+  // Direct retry/reopen can supersede an installed, unaccepted native HEVC
+  // window without going through the seek queue. Use the same exact-owner
+  // retirement before capturing the new preflight's URL and generation.
+  if (transcodeStartAttempt?.nativeHevcCopy === true)
+    cancelTranscodeStart({ concealSupersededFrame: true });
+  else cancelTranscodeStart();
   transcodePauseSnapshot = null;
   const serial = transcodeStartSerial;
   const source = state.currentSource;
@@ -3491,6 +3511,8 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
   // Compare the normalized installed value, not the original query string.
   attempt.installedSrc = video.src;
   attempt.installedGeneration = video.__lvlLoadGeneration;
+  attempt.nativeHevcCopy = !mse && query.get("video") === "copy"
+    && query.get("hevc") === "1" && state.currentMediaProbe?.video?.codec === "hevc";
   if (!current()) return false;
   // Reopening an FFmpeg seek replaces the decoder URL without calling
   // setMediaSource or emitting a native seeking event. Advance opt-in trace
@@ -4714,12 +4736,12 @@ export function wirePlayerSourceButtons() {
       else clearFailedCopySeekAdvisory();
       return;
     }
-    const source = state.currentSource;
-    if (source?.kind !== "torrent") return;
-    const at = absolutePlaybackSeconds();
+    const retry = currentWatchRetry(absolutePlaybackSeconds());
     resetRecoveryDisplay();
     playbackRecovery = createPlaybackRecoveryState();
-    void playLibraryEpisode(source.libraryId, Number(source.fileIndex), { resumeAtSeconds: at, qualityIntent: sourceVideoQuality(source) });
+    const accepted = retry();
+    if (accepted === false)
+      setPlayerLoading(100, "Couldn't retry this source", "The saved selection changed. Choose it again in Library.", { error: true });
   });
   $("#player-dismiss-seek-failure")?.addEventListener("click", () => {
     if (failedCopySeekAdvisory && video.error) {

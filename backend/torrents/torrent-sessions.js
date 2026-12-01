@@ -4,6 +4,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import FSChunkStore from "fs-chunk-store";
 import { createStorageGuardedStore } from "./storage-guarded-store.js";
+import { maybeTrackWholeSourceStoreClass } from "../media/whole-source-backing.js";
+import { createTorrentSourceRetirementFence } from "./source-retirement-fence.js";
 import { dropSpeechTapes } from "../media/speech-tape.js";
 import { attachPeerManager } from "../media/peer-manager.js";
 import {
@@ -37,6 +39,32 @@ const pendingDirectoryDisposals = new Set();
 const pendingTorrentObjects = new Map();
 const failedTorrentDisposals = new Set();
 const torrentDisposalReceipts = new WeakMap();
+const sourceRetirements = createTorrentSourceRetirementFence({
+  isCurrent: session => {
+    const receipt = torrentDisposalReceipts.get(session.torrent);
+    return !mediaAdmissionsClosed() && torrentSessions.get(session.id) === session &&
+      receipt?.started === false && session.torrent._destroy === receipt.wrapper;
+  },
+});
+// Trusted backend-only contract. Registration is synchronous and exact-object
+// scoped; no source authority is minted here. Owner close uses the same receipt.
+export function registerTorrentSourceRetirement(record) {
+  return sourceRetirements.register(record);
+}
+export function retireTorrentSourceBorrower(record) {
+  return sourceRetirements.retire(record);
+}
+export function drainTorrentSourceBorrowers() {
+  const sourceDrain = sourceRetirements.drainAll();
+  // A removal started before shutdown has already disappeared from the media
+  // shutdown Map snapshot. Join its exact disposal, including directory work.
+  const disposals = [...pendingTorrentObjects.values()]
+    .map(torrent => sourceRetirements.ownedSession(torrent)).filter(Boolean)
+    .map(session => session.disposalPromise ?? false);
+  return Promise.allSettled([sourceDrain, ...disposals]).then(results =>
+    results[0].status === "fulfilled" && results[0].value === true &&
+    results.slice(1).every(result => result.status === "fulfilled" && result.value !== false));
+}
 // Storage orphan cleanup and POST allocation share a synchronous reservation.
 // The slot exists before either starts asynchronous filesystem/WebTorrent work.
 // Hash slots also serialize distinct desktop UUID sessions for one infohash.
@@ -359,16 +387,27 @@ function observeTorrentDisposal(torrent) {
     if (typeof options === "function") { callback = options; options = null; }
     if (receipt.started) return;
     receipt.started = true;
+    // Fatal asynchronous errors and client-wide destruction both come here.
+    // Preserve WebTorrent's synchronous bookkeeping; the exact store's guard
+    // delays its physical disposal, and the receipt also joins borrower drain
+    // in case run-parallel reports another teardown error early.
+    const sourceDrain = sourceRetirements.begin(torrent);
     let done = false;
     const finish = failure => {
       if (done) return;
       done = true;
-      settle(!failure);
-      if (typeof callback === "function") callback(failure);
+      const publish = ok => {
+        const finalError = failure || (ok === true ? null : Error("Torrent source retirement unproven"));
+        settle(!finalError);
+        if (typeof callback === "function") callback(finalError || failure);
+      };
+      if (sourceDrain) void sourceDrain.then(publish, () => publish(false));
+      else publish(true);
     };
     try { return destroy.call(this, error, options, finish); }
     catch (failure) { finish(failure); throw failure; }
   };
+  receipt.wrapper = torrent._destroy;
   torrentDisposalReceipts.set(torrent, receipt);
   return receipt;
 }
@@ -409,6 +448,9 @@ export async function removeTorrentSession(id, { deleteFiles = false } = {}) {
   // Publish the disposal fence before the first await. A new POST for the
   // same infohash must not reuse a half-destroyed WebTorrent instance.
   const finished = (async () => {
+  const sourceDrain = sourceRetirements.begin(session.torrent);
+  if (sourceDrain && !await sourceDrain)
+    throw Error("Torrent source retirement unproven");
   // A disconnected response may have released openStreams before its
   // FFmpeg and recorder have physically retired. Keep the directory and
   // admission slot fenced until their exact receipts settle.
@@ -937,7 +979,7 @@ export async function createTorrentSession(req, res) {
       path: path.join(torrentRoot, id),
       addUID: true,
       deselect: true,
-      store: guardedStore,
+      store: maybeTrackWholeSourceStoreClass(guardedStore),
       destroyStoreOnDestroy: !KEEP_DOWNLOADS,
       announce: fallbackTrackersForMagnet(magnet),
       ...(resume?.bitfield?.length ? { bitfield: resume.bitfield } : {}),

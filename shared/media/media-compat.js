@@ -1,5 +1,5 @@
 import { planCompatibleAudio, normalizeAudioMode } from "./audio-policy.js";
-import { browserVideoProfileSafe } from "./video-profile.js";
+import { browserVideoProfileSafe, ambiguousHevcHdrColor } from "./video-profile.js";
 import { resolveVideoBitDepth, strictVideoEvidence } from "./source-video-evidence.js";
 
 const HDR_TRANSFERS = new Map([
@@ -53,6 +53,7 @@ export function hdrKind(video) {
   const transfer = String(video?.colorTransfer ?? video?.color_transfer ?? "").toLowerCase();
   if (HDR_TRANSFERS.has(transfer)) return HDR_TRANSFERS.get(transfer);
   if (String(video?.colorPrimaries ?? video?.color_primaries ?? "").toLowerCase() === "bt2020" && (videoBitDepth(video) || 0) >= 10) return "unknown-hdr";
+  if (ambiguousHevcHdrColor(video, resolveVideoBitDepth({video}).depth)) return "unknown-hdr";
   return null;
 }
 
@@ -154,6 +155,7 @@ export function createTranscodePlan(media, {
   const copyRequested = requestedVideoMode === "copy" || requestedVideoMode === "auto";
   const copyVideo = copyRequested && copySafe;
   const sourceHdrKind = hdrKind(sourceVideo);
+  const ambiguousConversion = !copyVideo && ambiguousHevcHdrColor(sourceVideo, resolveVideoBitDepth({video:sourceVideo}).depth);
 
   let videoFallbackReason = null;
   if (!copyVideo && requestedVideoMode === "copy") {
@@ -175,7 +177,8 @@ export function createTranscodePlan(media, {
       tag: copyVideo && sourceCodec === "hevc" ? "hvc1" : null,
       bitDepth: requestedVideoMode === "copy" ? strict.depth : videoBitDepth(sourceVideo),
       hdrKind: sourceHdrKind,
-      toneMapToSdr: Boolean(!copyVideo && sourceHdrKind),
+      toneMapToSdr: Boolean(!copyVideo && sourceHdrKind && !ambiguousConversion),
+      ...(ambiguousConversion ? { conversionBlockedReason: "hdr-color-metadata-unverified" } : {}),
       keyframeSeek: Boolean(seeked && copyVideo),
       fallbackReason: videoFallbackReason,
     },
@@ -184,6 +187,8 @@ export function createTranscodePlan(media, {
 }
 
 export function transcodeVideoFilter(plan) {
+  if (plan?.video?.conversionBlockedReason)
+    throw Object.assign(new Error("HDR transfer and primaries are unverified; video conversion refused"), { statusCode: 422 });
   if (plan?.video?.mode === "copy") return null;
   if (plan?.video?.toneMapToSdr) {
     return "setpts=PTS-STARTPTS,zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p";

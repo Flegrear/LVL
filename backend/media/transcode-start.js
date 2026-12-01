@@ -103,7 +103,7 @@ function createTranscodeMp4FirstMediaScanner(maxBytes) {
  * No output is forwarded and onReady is never called for empty/metadata-only
  * output. Callers own HTTP errors, child teardown and source lease lifetime.
  */
-export function createTranscodeMp4StartupGate(onReady, { maxBytes = MAX_TRANSCODE_MP4_STARTUP_BYTES, isCurrent = null } = {}) {
+export function createTranscodeMp4StartupGate(onReady, { maxBytes = MAX_TRANSCODE_MP4_STARTUP_BYTES, isCurrent = null, observePrefix = null } = {}) {
   if (typeof onReady !== "function" || !Number.isSafeInteger(maxBytes)
     || maxBytes < 64 || maxBytes > MAX_TRANSCODE_MP4_STARTUP_BYTES || (isCurrent !== null && typeof isCurrent !== "function"))
     throw new TypeError("Invalid bounded transcode MP4 startup gate");
@@ -127,6 +127,7 @@ export function createTranscodeMp4StartupGate(onReady, { maxBytes = MAX_TRANSCOD
       try {
         if (!scan(chunk, length)) { callback(); return; }
         const prefix = Buffer.concat(pending, length);
+        if (observePrefix !== null) { try { observePrefix(prefix); } catch {} assertMediaOwnerCurrent(isCurrent); }
         onReady();
         assertMediaOwnerCurrent(isCurrent);
         ready = true;
@@ -446,8 +447,13 @@ export async function probeCopiedSeekOrigin({ source, requestedStartSeconds, exe
     // demuxer's preceding keyframe, enough to decode even with B-frame reorder.
     "-read_intervals", `${requested}%${READ_SPAN}`, "-select_streams", expectedVideo ? String(expectedVideo.index) : "v:0",
     "-show_packets", "-show_frames",
-    "-show_entries", "stream=index,codec_name,start_time:format=duration,start_time:packet=stream_index,pts_time,flags:frame=stream_index,key_frame,best_effort_timestamp_time",
-    "-of", "json", source,
+    // The origin proof only reads the listed clock/identity fields. HEVC HDR
+    // frame side data can exhaust the fixed 16 KiB JSON cap before proof.
+    // Suppress unneeded side-data fields and whitespace, not the actual
+    // packets, decoded frames, timestamps, or existing resource limits.
+    "-show_entries", "stream=index,codec_name,start_time:format=duration,start_time:packet=stream_index,pts_time,flags:frame=stream_index,key_frame,best_effort_timestamp_time"
+      + (expectedVideo?.codec === "hevc" ? ":side_data=" : ""),
+    "-of", expectedVideo?.codec === "hevc" ? "json=compact=1" : "json", source,
   ];
   return runOwnedCopiedSeekProbe({
     executable, args, signal, spawnFn, timeoutMs: sourceTimeoutMs, maxOutputBytes,

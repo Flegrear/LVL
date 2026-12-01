@@ -24,8 +24,9 @@ import {
 } from "../torrents/torrent-sessions.js";
 import { copiedSeekOrigin } from "./torrent-stream.js";
 import { trackTorrentProducerRetirement } from "../torrents/directory-admission.js";
-import { getCachedMediaProbe, probeTorrentFile, isCurrentNativeMediaProbe, nativeCopyProbeGeneration } from "../media/torrent-probe.js";
+import { getCachedMediaProbe, probeTorrentFile, isCurrentNativeMediaProbe, nativeCopyProbeGeneration, createActiveNativeHevcCopyOwner, acquireCurrentHevcSourceConfig } from "../media/torrent-probe.js";
 import { originalSourceStreamEvidence } from "../../shared/media/source-video-evidence.js";
+import {observeHevcOutputConfig,hevcOutputDiagnosticHeaders} from "../media/hevc-output-config-diagnostic.js";
 import { createTranscodeMp4StartupGate, createOwnedMediaByteGate, watchOriginalMediaOwner, pipeOwnedMediaResponse, av1SeekPublicFailure } from "../media/transcode-start.js";
 
 // Only the optional, short, verified SDR encoded-output cache needs a precise
@@ -167,10 +168,12 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   // Explicit copy must never quietly turn a seeked HDR source into SDR just
   // because media metadata is not yet cached when the video is reopened.
   const explicitCopy = requestedVideoMode === "copy";
-  const copyOwnerCurrent = () => !explicitCopy || (
+  let activeHevcCopyOwner = null;
+  const strictCopyOwnerCurrent = () => !explicitCopy || (
     session.torrent?.files?.[fileIndex] === file && isCurrentNativeMediaProbe(session,fileIndex,media));
+  const copyOwnerCurrent = () => activeHevcCopyOwner ? activeHevcCopyOwner() : strictCopyOwnerCurrent();
   const refuseRetiredCopy = () => {
-    if (copyOwnerCurrent()) return false;
+    if (strictCopyOwnerCurrent()) return false;
     if (!req.aborted && !res.destroyed && !res.writableEnded) {
       if (!res.headersSent) json(res,409,{error:"Original video metadata or source owner changed"});
       else res.destroy();
@@ -236,6 +239,20 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     }
     return;
   }
+  if (plan.video.conversionBlockedReason) {
+    json(res, 422, { error: "HDR transfer and primaries are unverified; video conversion refused" });
+    return;
+  }
+  // Only ordinary HTMLMediaElement HEVC copy (not AVC, AV1, encoding or
+  // experimental MSE) may continue an already admitted identical stream.
+  // All preflight, seek and cache identity checks still use the latest probe.
+  const commitHevcCopyOwner = () => {
+    if (explicitCopy && plan.video.mode === "copy" && plan.video.sourceCodec === "hevc" && !truthyParam("mse")) {
+      const owner = createActiveNativeHevcCopyOwner(session,fileIndex,media);
+      // Missing continuity evidence retains the old strict generation fence.
+      if (owner) activeHevcCopyOwner = owner;
+    }
+  };
   let effectiveStartSeconds = startSeconds;
   if (startSeconds > 0 && plan.video.mode === "copy") {
     const controller = new AbortController();
@@ -276,6 +293,13 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     json(res, 422, { error: "H.264 conversion is unavailable on this Android device" });
     return;
   }
+  // Explicit diagnostic only, AFTER existing copy/codec/audio/origin gates.
+  // No client string authorizes this copy, no new producer or second probe.
+  const hevcDiagnostic=explicitCopy && plan.video.mode==="copy" && plan.video.sourceCodec==="hevc"
+    && plan.video.tag==="hvc1" && plan.audio.outputCodec==="aac"
+    && requestUrl?.searchParams?.getAll?.("hevcConfig")?.length===1
+    && requestUrl.searchParams.get("hevcConfig")==="diagnostic-v1";
+  let hevcSourceProof=null,hevcInitObservation=null,hevcDiagnosticConsumed=false,hevcCompleteHit=false;
   // Fragment caches are strictly bound to their exact validated movie clock,
   // source, audio track and FFmpeg plan. Only an EOF-verified complete fMP4 is
   // safe for a native HTMLMediaElement replay. Partial moofs stay internal.
@@ -406,6 +430,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     }
     if (refuseRetiredCopy()) { await complete?.release(); return; }
     if (complete) {
+      if(hevcDiagnostic)hevcCompleteHit=true;
       let cacheStream = null;
       try {
         if (res.destroyed || res.writableEnded) { await complete.release(); return; }
@@ -418,7 +443,9 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
           return;
         }
         res.writeHead(200, { ...outputHeaders(), "Content-Length": String(complete.bytes),
-          "X-LVL-Remux-Cache": "complete-hit" });
+          "X-LVL-Remux-Cache": "complete-hit",
+          ...(hevcDiagnostic?hevcOutputDiagnosticHeaders({status:"complete-cache-unobserved"}):{}) });
+        commitHevcCopyOwner();
         trackOpenStream(session, res, fileIndex);
         // Closing the HTTP response also destroys a paused disk source.
         res.once("close", () => cacheStream.destroy());
@@ -557,7 +584,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     endTape = () => { if (!tapeEnded) { tapeEnded = true; tape.end(); } };
     ffmpeg.stdio[3].on("data", (chunk) => {
       if (tapeEnded) return;
-      if (!copyOwnerCurrent()) { endTape(); return; }
+      if (!strictCopyOwnerCurrent()) { endTape(); return; }
       tape.push(chunk);
     });
     ffmpeg.stdio[3].once("end", endTape);
@@ -619,10 +646,28 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     if (cancelledByClient || req.aborted || res.destroyed || res.writableEnded || !copyOwnerCurrent())
       throw new Error("Transcode response was retired before first media");
     res.writeHead(200, { ...outputHeaders(),
+      ...(hevcDiagnostic?hevcOutputDiagnosticHeaders(hevcInitObservation):{}),
       ...(remuxRecorder ? { "X-LVL-Remux-Producer": remuxRecorder.producerToken } : {}),
       ...(runAheadEligible ? { "X-LVL-Remux-Run-Ahead": "verified-local-bounded" } : {}) });
+    commitHevcCopyOwner();
     res.flushHeaders?.();
-  }, {isCurrent:explicitCopy ? copyOwnerCurrent : null});
+  }, {isCurrent:explicitCopy ? copyOwnerCurrent : null,
+    observePrefix:hevcDiagnostic ? prefix=>{
+      // Never await, retry or promote a result that arrives after this gate.
+      // Keep owner proof current during inspection; retire in finally even
+      // when the optional observer throws. Existing first-media gate decides.
+      try {
+        if(!hevcDiagnosticConsumed)hevcInitObservation=observeHevcOutputConfig(prefix,hevcSourceProof,{
+          probeGeneration:copyProbeGeneration,videoStreamIndex:media.video.streamIndex,
+          audioStreamIndex:media.audioTracks[audioTrackOrder]?.streamIndex??null,
+          sampleEntry:plan.video.tag,width:media.video.width,height:media.video.height,
+          startSeconds,effectiveStartSeconds,
+        });
+      } finally {
+        hevcDiagnosticConsumed=true;
+        hevcSourceProof=null;
+      }
+    } : null});
   setupFirstMedia = firstMedia;
   let recorderOutputGate = null;
   const failStartupOutput = (error) => {
@@ -712,7 +757,8 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   const settleRecorder = (success) => {
     if (recorderSettled || !remuxRecorder) return;
     recorderSettled = true;
-    const finish = () => remuxRecorder.finish({ success: success && copyOwnerCurrent() });
+    // Delivery continuity cannot publish an obsolete-generation cache record.
+    const finish = () => remuxRecorder.finish({ success: success && strictCopyOwnerCurrent() });
     if (!retirement) { void finish(); return; }
     Promise.resolve().then(finish)
       .then(() => retirement.recorderDone(true), () => retirement.recorderDone(false));
@@ -838,6 +884,26 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   });
   if (explicitCopy) watchOriginalMediaOwner({ req, res, isCurrent:copyOwnerCurrent,
     onRetired:()=>failStartupOutput(Object.assign(new Error("Original media response owner retired"), {statusCode:409})) });
+  // Begin only AFTER the existing cold path reserved/spawned, published its
+  // recorder, connected pipes and installed retirement handlers. No async
+  // boundary in the cache-miss-to-spawn path; default and complete hits do
+  // not schedule even a diagnostic microtask. A failed complete-hit fallback
+  // also remains unobserved rather than doing extra source I/O.
+  if(hevcDiagnostic&&!hevcCompleteHit){
+    const diagnosticRequestCurrent=()=>!hevcDiagnosticConsumed&&!firstMedia.mediaReady
+      &&!cancelledByClient&&!childClosed&&!req.aborted&&!res.destroyed&&!res.writableEnded
+      &&!res.headersSent&&strictCopyOwnerCurrent();
+    void Promise.resolve().then(()=>{
+      if(!diagnosticRequestCurrent())return null;
+      return acquireCurrentHevcSourceConfig(session,fileIndex,media,{
+        leaseToken:requestUrl.searchParams.getAll("lease").length===1?requestUrl.searchParams.get("lease"):null,
+        incarnation:requestUrl.searchParams.getAll("incarnation").length===1?requestUrl.searchParams.get("incarnation"):null,
+        isRequestCurrent:diagnosticRequestCurrent,
+      });
+    }).then(proof=>{
+      if(diagnosticRequestCurrent()&&proof?.current())hevcSourceProof=proof;
+    }).catch(()=>{}); // diagnostic failure never affects response or producer
+  }
   } catch (error) {
     if (!retirement) throw error;
     // Synchronous setup failure after spawn must not strand an unobserved

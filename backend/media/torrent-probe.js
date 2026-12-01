@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { inspectMediaCompatibility } from "../../shared/media/media-compat.js";
 import { originalSourceStreamEvidence, originalDirectContainerEvidence, strictVideoEvidence } from "../../shared/media/source-video-evidence.js";
 import { readVerifiedWebmHeader } from "./native-direct-header.js";
+import { acquireVerifiedMatroskaHevcSourceConfig } from "./verified-local-hevc-config.js";
 import { dolbyVisionFromProbe } from "../../shared/media/video-profile.js";
 import { normalizeEmbeddedChapterMarkers } from "../../shared/media/embedded-chapter-markers.js";
 import { isTorrentFileFullyVerified } from "./verified-torrent-file.js";
@@ -59,12 +60,89 @@ function directMetadataSignature(value) {
   return JSON.stringify({video:value.video,videoStreamCount:value.videoStreamCount,
     nativeFormat:value.nativeFormat,audioTracks:value.audioTracks});
 }
+// Active native HEVC delivery may outlive a chapter/TTL metadata refresh.
+// Never admit an old generation: continuation tokens are created only at
+// a fresh successful HTTP commit, and cannot survive a changed signature.
+function nativeHevcDeliverySignature(value) {
+  if (value?.video?.codec !== "hevc") return null;
+  const evidence = strictVideoEvidence(value);
+  if (evidence.codec !== "hevc" || !evidence.mp4Copy || !originalSourceStreamEvidence(value)
+    || !Number.isFinite(value.durationSeconds) || value.durationSeconds <= 0
+    || !Number.isSafeInteger(value.durationMs) || value.durationMs <= 0) return null;
+  return JSON.stringify([directMetadataSignature(value), value.durationSeconds, value.durationMs, evidence]);
+}
+function publishNativeMediaProbe(owner, value) {
+  const signature = directMetadataSignature(value);
+  const previous = latestNativeProbeByFile.get(owner.file);
+  const prior = previous && nativeProbeOwners.get(previous);
+  const hevcDeliverySignature = nativeHevcDeliverySignature(value);
+  const hevcDeliveryEpoch = hevcDeliverySignature !== null
+    ? (prior?.hevcDeliveryEpoch && prior.hevcDeliverySignature === hevcDeliverySignature
+      && isCurrentNativeMediaProbe(owner.session, owner.fileIndex, previous)
+      && nativeHevcDeliverySignature(previous) === hevcDeliverySignature
+      ? prior.hevcDeliveryEpoch : {}) : null;
+  nativeProbeOwners.set(value, {...owner, generation: ++nativeProbeSequence, signature,
+    hevcDeliverySignature, hevcDeliveryEpoch});
+  latestNativeProbeByFile.set(owner.file, value);
+  return signature;
+}
+export function createActiveNativeHevcCopyOwner(session, fileIndex, value) {
+  if (!isCurrentNativeMediaProbe(session, fileIndex, value)) return null;
+  const owner = nativeProbeOwners.get(value);
+  const epoch = owner.hevcDeliveryEpoch;
+  const signature = owner.hevcDeliverySignature;
+  if (!epoch || !signature || nativeHevcDeliverySignature(value) !== signature) return null;
+  let retired = false;
+  return () => {
+    if (retired) return false;
+    try {
+      const latest = latestNativeProbeByFile.get(owner.file);
+      if (latest === value) {
+        // The full delivery signature includes duration and compatibility
+        // evidence absent from the direct-admission metadata signature.
+        retired = !nativeProbeOwnerMatches(owner, session, fileIndex)
+          || nativeHevcDeliverySignature(value) !== signature;
+        return !retired;
+      }
+      const latestOwner = latest && nativeProbeOwners.get(latest);
+      // The old metadata remains immutable authority for this already
+      // committed producer; the newest probe must independently agree.
+      retired = !nativeProbeOwnerMatches(owner, session, fileIndex)
+        || !isCurrentNativeMediaProbe(session, fileIndex, latest)
+        || latestOwner?.hevcDeliveryEpoch !== epoch
+        || nativeHevcDeliverySignature(value) !== signature
+        || nativeHevcDeliverySignature(latest) !== signature;
+    } catch { retired = true; }
+    return !retired;
+  };
+}
 function directLeaseCurrent(session, leaseToken, incarnation) {
   const expiresAt = session.leases?.get(leaseToken);
   return !session.closing && typeof leaseToken === "string" && leaseToken.length === 36
     && typeof incarnation === "string" && incarnation === session.incarnation
     && Number.isFinite(expiresAt) && expiresAt > Date.now();
 }
+// Diagnostic only: consume an already-current native probe. Never start a
+// second probe, refresh a saved result, mutate metadata or mint a route token.
+export async function acquireCurrentHevcSourceConfig(session,fileIndex,media,{
+  leaseToken,incarnation,isRequestCurrent
+}={}) {
+  try {
+    const owner=nativeProbeOwner(session,fileIndex);
+    if(typeof isRequestCurrent!=="function" || !isRequestCurrent()
+      || !nativeProbeOwnerMatches(owner,session,fileIndex)
+      || !directLeaseCurrent(session,leaseToken,incarnation)
+      || !isCurrentNativeMediaProbe(session,fileIndex,media)) return null;
+    const proof=await acquireVerifiedMatroskaHevcSourceConfig({
+      session,fileIndex,media,leaseToken,incarnation,
+      isSessionCurrent: candidate=>candidate===session && isRequestCurrent()===true
+        && nativeProbeOwnerMatches(owner,session,fileIndex),
+      getNativeProbeGeneration:nativeCopyProbeGeneration,
+    });
+    return proof?.current() ? proof : null;
+  } catch { return null; }
+}
+
 function directMetadataEligible(file, value) {
   if (!originalSourceStreamEvidence(value) || value.audioTracks.length > 1
     || !originalDirectContainerEvidence(file, value)) return false;
@@ -159,11 +237,23 @@ function readSavedMediaProbe(session, fileIndex, file, includeChapters) {
       // completed file, where the source can no longer gain missing pieces.
       return null;
     }
-    if (saved.version === 3) return saved.value;
+    // Older v3 probes retain exact stream indices, but not HEVC sample-entry
+    // evidence. Migrate only a known MP4 HEVC record, through the existing
+    // owner-bound bounded legacy refresh. Its fallback may remux, not direct.
+    const rawValue = saved.value;
+    const needsHevcEntry = rawValue.video?.codec === "hevc"
+      && /\.(?:mp4|m4v)$/i.test(file.name)
+      && String(rawValue.nativeFormat || rawValue.format || "").split(",").some(name => ["mov", "mp4"].includes(name))
+      && !Object.hasOwn(rawValue.video, "hevcSampleEntry");
+    const value = needsHevcEntry
+      ? { ...rawValue, video: { ...rawValue.video, hevcSampleEntry: null } } : rawValue;
+    if (saved.version === 3) {
+      if (needsHevcEntry) legacySavedProbeValues.add(value);
+      return value;
+    }
     // A pre-fix cache has no raw FFprobe index proof: the older Number()
     // conversion could fabricate zero or duplicate a different stream.
     // Keep duration/codec metadata without elevating legacy IDs to authority.
-    const value = saved.value;
     const unknownIdentity = {
       ...value,
       ...(Array.isArray(value.audioTracks) ? { audioTracks: value.audioTracks.map(
@@ -313,7 +403,7 @@ function runFfprobe(sourceUrl, file, { includeChapters = false, seekable = true,
     // an unfinished MKV. Never make cold-swarm *playback metadata* depend on
     // this optional chapter lookup; inspect chapters only for hash-verified files.
     ...(includeChapters ? ["-show_chapters"] : []),
-    "-show_entries", "format=duration,format_name,bit_rate:stream=index,codec_type,codec_name,profile,pix_fmt,bits_per_raw_sample,width,height,avg_frame_rate,r_frame_rate,duration,channels,channel_layout,sample_rate,bit_rate,color_range,color_space,color_transfer,color_primaries:stream_disposition=default,forced,attached_pic:stream_side_data_list=side_data_type,dv_profile,dv_bl_signal_compatibility_id:stream_tags=language,title"
+    "-show_entries", "format=duration,format_name,bit_rate:stream=index,codec_type,codec_name,codec_tag_string,profile,pix_fmt,bits_per_raw_sample,width,height,avg_frame_rate,r_frame_rate,duration,channels,channel_layout,sample_rate,bit_rate,color_range,color_space,color_transfer,color_primaries:stream_disposition=default,forced,attached_pic:stream_side_data_list=side_data_type,dv_profile,dv_bl_signal_compatibility_id:stream_tags=language,title"
       + (includeChapters ? ":chapter=start_time,end_time:chapter_tags=title" : ""),
     "-of", "json",
     sourceUrl,
@@ -510,6 +600,11 @@ function runFfprobe(sourceUrl, file, { includeChapters = false, seekable = true,
           streamIndex: uniqueFfprobeStreamIndex(video, streamIndexCounts),
           attachedPic: video.disposition?.attached_pic === 0 || video.disposition?.attached_pic === 1 ? video.disposition.attached_pic : null,
           codec: video.codec_name || null,
+          // Keep the actual HEVC MP4 sample entry separate from codec_name.
+          // A copied/remuxed output uses hvc1; direct input may be hev1.
+          ...(video.codec_name === "hevc"
+            && String(payload.format?.format_name || "").split(",").some(name => ["mov", "mp4"].includes(name))
+            ? { hevcSampleEntry: ["hvc1", "hev1"].includes(video.codec_tag_string) ? video.codec_tag_string : null } : {}),
           profile: video.profile || null,
           pixelFormat: video.pix_fmt || null,
           bitsPerRawSample: Number.isFinite(Number(video.bits_per_raw_sample)) && Number(video.bits_per_raw_sample) > 0 ? Number(video.bits_per_raw_sample) : null,
@@ -741,9 +836,7 @@ export async function probeTorrentFile(session, fileIndex, { requireNative = fal
       if (torrentSessions.get(session.id) === session && !session.torrent.destroyed
         && mediaProbeCache.get(key)?.promise === promise) {
         if (nativeProbeOwnerMatches(nativeOwner,session,fileIndex)) {
-          const signature=directMetadataSignature(value);
-          nativeProbeOwners.set(value,{...nativeOwner,generation:++nativeProbeSequence,signature});
-          latestNativeProbeByFile.set(file,value);
+          const signature=publishNativeMediaProbe(nativeOwner,value);
           const direct=nativeDirectOwners.get(file);
           if (direct) {
             for (const [key,record] of direct)

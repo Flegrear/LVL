@@ -365,16 +365,22 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
     inputPath };
   if (url.pathname.endsWith('/progressive/events')) {
     const status = await progressiveIndexCache.status(params);
+    if (req.aborted || res.destroyed || res.writableEnded) return;
+    // Status can finish after the exact session was retired or recycled.
+    if (mediaAdmissionsClosed() || session.closing || torrentSessions.get(session.id) !== session
+      || session.torrent?.files?.[fileIndex] !== file) {
+      json(res, 404, {error:'Progressive events unavailable'}); return;
+    }
     if (req.method !== 'GET' || !status.identityKey
       || storage.limits().remuxCacheEnabled !== true) {
       json(res, 404, {error:'Progressive events unavailable'}); return;
     }
     const key = status.identityKey;
     let clients = progressiveReadyListeners.get(key);
-    if (!clients) { clients = new Set(); progressiveReadyListeners.set(key,clients); }
-    if (clients.size >= 8 || progressiveReadyListeners.size > 64) {
+    if (clients ? clients.size >= 8 : progressiveReadyListeners.size >= 64) {
       json(res, 429, {error:'Too many active progressive viewers'}); return;
     }
+    if (!clients) { clients = new Set(); progressiveReadyListeners.set(key,clients); }
     res.writeHead(200, {'Content-Type':'text/event-stream; charset=utf-8',
       'Cache-Control':'no-store', 'Connection':'keep-alive',
       'X-Content-Type-Options':'nosniff'});
@@ -387,7 +393,8 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
     res.write(': verified-sections\n\n');
     const remove=()=>{
       clients.delete(entry);
-      if (!clients.size) progressiveReadyListeners.delete(key);
+      if (!clients.size && progressiveReadyListeners.get(key) === clients)
+        progressiveReadyListeners.delete(key);
     };
     req.once('aborted',remove);
     res.once('close',remove);
@@ -395,6 +402,12 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
   }
   if (statusOnly) {
     const status = await progressiveIndexCache.status(params);
+    if (req.aborted || res.destroyed || res.writableEnded) return;
+    // Do not record a retry attempt or start work for a retired request.
+    if (mediaAdmissionsClosed() || session.closing || torrentSessions.get(session.id) !== session
+      || session.torrent?.files?.[fileIndex] !== file) {
+      json(res, 404, {error:'Progressive source unavailable'}); return;
+    }
     // HEAD must remain read-only; GET explicitly opts into the bounded local
     // producer. A cache miss cannot prevent the original playback response.
     // Partial means a previous producer stopped/faulted but its individually
@@ -437,7 +450,11 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
   const id = /\/progressive\/window\/([a-f0-9]{64})$/.exec(url.pathname)?.[1];
   if (!id) { json(res, 400, { error: "Invalid progressive video window" }); return; }
   const reader = await progressiveIndexCache.open(params, id);
-  if (!reader) { json(res, 404, { error: "Verified video window unavailable" }); return; }
+  if (!reader) {
+    if (!req.aborted && !res.destroyed && !res.writableEnded)
+      json(res, 404, { error: "Verified video window unavailable" });
+    return;
+  }
   try {
     // Cache.open() validates its pin, but a source switch or Settings OFF can
     // occur after that async validation and before the HTTP response starts.
@@ -451,7 +468,8 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
         ? verifyTorrentFileByteRange(session.torrent,fileIndex,
             {start:0,end:reader.sourceByteEnd}).verified === true
         : isTorrentFileFullyVerified(session.torrent,fileIndex);
-    if (torrentSessions.get(session.id) !== session
+    if (mediaAdmissionsClosed() || session.closing || torrentSessions.get(session.id) !== session
+      || session.torrent?.files?.[fileIndex] !== file
       || storage.limits().remuxCacheEnabled !== true || !proof) {
       json(res, 404, { error: "Verified video window unavailable" });
       return;
@@ -788,7 +806,8 @@ export async function copiedSeekOriginEndpoint(req, res, session, fileIndex, url
 
 export async function serveRemuxWarmWindow(req,res,session,fileIndex,requestUrl){
   if(req.method!=="GET")return methodNotAllowed(res,["GET"]);
-  if(!session.torrent?.files?.[fileIndex]){
+  const file=session.torrent?.files?.[fileIndex];
+  if(!file){
     json(res,404,{error:"Torrent video unavailable"});return;
   }
   const producerToken=requestUrl.searchParams.get("producer")||"";
@@ -800,7 +819,11 @@ export async function serveRemuxWarmWindow(req,res,session,fileIndex,requestUrl)
     sessionId:session.id,fileIndex,sourceIdentity:session.infoHash,
     producerToken,startSeconds:Number(start),maxWindowBytes:16*1024*1024,
   });
-  if(!window){json(res,404,{error:"Warm remux window unavailable"});return;}
+  if(!window){
+    if(!req.aborted&&!res.destroyed&&!res.writableEnded)
+      json(res,404,{error:"Warm remux window unavailable"});
+    return;
+  }
   async function* segments(){
     for(const range of window.ranges){
       for(let offset=range.start;offset<=range.end;){
@@ -813,7 +836,12 @@ export async function serveRemuxWarmWindow(req,res,session,fileIndex,requestUrl)
     }
   }
   try{
-    if(res.destroyed||res.writableEnded)return;
+    if(req.aborted||res.destroyed||res.writableEnded)return;
+    // A pinned cache lookup is not authority to admit a retired source.
+    if(mediaAdmissionsClosed()||session.closing||torrentSessions.get(session.id)!==session
+      ||session.torrent?.files?.[fileIndex]!==file||storage.limits().remuxCacheEnabled!==true){
+      json(res,404,{error:"Warm remux window unavailable"});return;
+    }
     res.writeHead(200,{
       "Content-Type":"video/mp4","Content-Length":String(window.bytes),
       "Cache-Control":"no-store","Accept-Ranges":"none",

@@ -906,9 +906,9 @@ export function createRemuxMseSession({video, url, windowUrl, onFailure, isCurre
   };
   const checkPlaybackGap = (event) => {
     if (!isActive() || failed) { clearGapTimer(); return; }
-    // Ordinary copied AVC has no historical gap to inspect until restore
+    // Verified copied-video sessions have no gap to inspect without restore
     // or a parked producer failure. Avoid native media getters on that idle path.
-    if (copiedH264 && !parkedFailure && !historicalWindow && gapTimer === null) return;
+    if ((copiedH264 || originalHevcOriginVerified) && !parkedFailure && !historicalWindow && gapTimer === null) return;
     if (video.paused || video.seeking) { clearGapTimer(); return; }
     const now = Number(video.currentTime) || 0;
     if (parkedFailure) {
@@ -998,8 +998,9 @@ export function createRemuxMseSession({video, url, windowUrl, onFailure, isCurre
       // The last extent measures producer lead for bounded memory. It might
       // be disjoint from a restored old GOP; checkPlaybackGap handles that
       // separate decode discontinuity without endlessly appending far ahead.
-      const ranges = copiedH264 ? buffer?.buffered : null;
-      const ahead = copiedH264
+      const snapshotLead = copiedH264 || originalHevcOriginVerified;
+      const ranges = snapshotLead ? buffer?.buffered : null;
+      const ahead = snapshotLead
         ? (ranges?.length ? ranges.end(ranges.length - 1) - now : 0)
         : (buffer?.buffered?.length
           ? buffer.buffered.end(buffer.buffered.length - 1) - now : 0);
@@ -1274,7 +1275,7 @@ export function createRemuxMseSession({video, url, windowUrl, onFailure, isCurre
           if (restoreBlock && liveTracker.boundary) await restoreBlock;
           if (!isActive()) return;
           const end = Math.min(data.length, at + LIVE_APPEND_CHUNK_BYTES);
-          const available = copiedH264 && at === 0 && end === data.length
+          const available = (copiedH264 || originalHevcOriginVerified) && at === 0 && end === data.length
             ? data : data.subarray(at, end);
           const consumed = liveTracker.push(available);
           const part = consumed === available.length ? available : available.subarray(0, consumed);

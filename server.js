@@ -37,7 +37,7 @@ import { addBuiltInAssets, PUBLIC_ASSETS, serveStatic } from "./backend/app/stat
 import { handleApi } from "./backend/app/api-routes.js";
 import {
   evictTorrentSessionIfIdle, clearDownloadedTorrentSession, internalTorrentSource, removeTorrentSession,
-  retireOrphanTorrentDirectoryIfIdle, torrentSessionHasActiveBorrower,
+  retireOrphanTorrentDirectoryIfIdle, torrentSessionHasActiveBorrower, drainTorrentSourceBorrowers,
 } from "./backend/torrents/torrent-sessions.js";
 import { emitProgressiveReady } from "./backend/streaming/torrent-stream.js";
 import { isVideoConversionAvailable } from "./backend/streaming/transcode.js";
@@ -315,7 +315,7 @@ const server = http.createServer(async (req, res) => {
 let shuttingDown = false;
 const stopOwnedMedia = createMediaResourceShutdown({
   popupWindow, popupProgram, activeTranscodes, torrentSessions,
-  removeTorrentSession, timeoutMs: 2200,
+  removeTorrentSession, drainBorrowers: [drainTorrentSourceBorrowers], timeoutMs: 2200,
 });
 const ownedTimers = new Set();
 const ownedWork = new Set();

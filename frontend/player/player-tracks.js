@@ -328,8 +328,10 @@ export function transcodeVideoRoute({ qualityIntent = "auto", media = null, cont
   const convertAvailable = canConvert === true;
   if (qualityIntent === "original")
     return fallbackH264 ? refuse("original-route-unavailable") : accept("copy", "strict-original-query");
-  if (qualityIntent === "h264")
+  if (qualityIntent === "h264") {
+    if (automaticVideoHdrRisk(media, { ambiguousColorOnly: true })) return refuse("hdr-color-metadata-unverified");
     return convertAvailable ? accept("h264", "explicit-h264") : refuse("h264-encoder-unavailable");
+  }
   if (qualityIntent !== "auto" || !context) return refuse("invalid-video-route");
   const hdr = automaticVideoHdrRisk(media);
   const { codec, depth, mp4Copy } = strictVideoEvidence(media);

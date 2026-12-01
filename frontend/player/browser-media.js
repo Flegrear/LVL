@@ -1,5 +1,5 @@
 import { normalizeAudioMode } from "../../shared/media/audio-policy.js";
-import { browserVideoProfileSafe } from "../../shared/media/video-profile.js";
+import { browserVideoProfileSafe, ambiguousHevcHdrColor } from "../../shared/media/video-profile.js";
 import { resolveVideoBitDepth, strictVideoEvidence, normalizeSourceCodec, originalSourceStreamEvidence, originalDirectContainerEvidence } from "../../shared/media/source-video-evidence.js";
 
 // Browser capabilities are device-dependent (Edge's HEVC support depends on
@@ -7,6 +7,12 @@ import { resolveVideoBitDepth, strictVideoEvidence, normalizeSourceCodec, origin
 // an extension means that decoding will succeed.
 const HEVC_8_BIT = 'video/mp4; codecs="hvc1.1.6.L120.B0"';
 const HEVC_10_BIT = 'video/mp4; codecs="hvc1.2.4.L153.B0"';
+// Keep remux capability on the existing hvc1 delivery contract. A known
+// direct hev1 sample entry must be checked against its own MIME instead.
+function hevcDeliveryMime(depth, directHev1 = false) {
+  const mime = depth > 8 ? HEVC_10_BIT : HEVC_8_BIT;
+  return directHev1 ? mime.replace("hvc1.", "hev1.") : mime;
+}
 const AV1_8_BIT = 'video/mp4; codecs="av01.0.12M.08"';
 const AV1_10_BIT = 'video/mp4; codecs="av01.0.12M.10"';
 
@@ -78,11 +84,19 @@ export function selectBrowserPlayback({ file = {}, media = null, canPlayType = (
     mode, direct: mode === "direct", copyVideo: mode !== "transcode", reason,
   });
   let canDecodeMp4 = false;
+  let directMp4Matches = true;
   let directWebm = false;
   let webmMime = "";
   if (codec === "hevc" || codec === "h265") {
     if (!mainProfilePixelsSupported(pixFmt, depth)) return result("transcode", "unsupported-hevc-profile");
-    canDecodeMp4 = browserCanPlay(depth > 8 ? HEVC_10_BIT : HEVC_8_BIT, canPlayType);
+    if (mp4 && Object.hasOwn(video, "hevcSampleEntry") && video.hevcSampleEntry !== "hvc1") {
+      // The source and generated fMP4 have different sample-entry contracts.
+      // A positive hvc1 answer does not certify direct hev1.
+      directMp4Matches = false;
+      if (video.hevcSampleEntry === "hev1" && directAllowed && audioFriendlyForContainer(audio, extension) && !audioNeedsConversion && !audioNeedsSelection
+        && browserCanPlay(hevcDeliveryMime(depth, true), canPlayType)) return result("direct", codec);
+    }
+    canDecodeMp4 = browserCanPlay(hevcDeliveryMime(depth), canPlayType);
   }
   else if (codec === "av1") {
     if (!mainProfilePixelsSupported(pixFmt, depth)) return result("transcode", "unsupported-av1-profile");
@@ -115,7 +129,7 @@ export function selectBrowserPlayback({ file = {}, media = null, canPlayType = (
   if (directAllowed && extension === ".webm" && directWebm && audioFriendlyForContainer(audio, extension) && !audioNeedsConversion && !audioNeedsSelection
     && (!requireWebmAudio || webmAudioSupported(webmMime, selectedTrack, audio, canPlayType))) return result("direct", codec);
   if (canDecodeMp4) {
-    if (directAllowed && mp4 && audioFriendlyForContainer(audio, extension) && !audioNeedsConversion && !audioNeedsSelection) return result("direct", codec);
+    if (directAllowed && directMp4Matches && mp4 && audioFriendlyForContainer(audio, extension) && !audioNeedsConversion && !audioNeedsSelection) return result("direct", codec);
     return result("remux", audioNeedsSelection ? "audio-selection" : audioNeedsConversion ? "audio-output" : audioFriendlyForContainer(audio, extension) ? "container" : "audio");
   }
   if (codec) return result("transcode", "unsupported-decoder");
@@ -137,15 +151,18 @@ export function directVideoDecision(options = {}) {
 // Shared with callers that reopen an already selected decoder. Neither an
 // encoder advertisement nor a missing compatibility summary authorizes an
 // automatic HDR-to-SDR fallback. Conflicting aliases must not hide HDR.
-export function automaticVideoHdrRisk(media) {
+export function automaticVideoHdrRisk(media, { ambiguousColorOnly = false } = {}) {
   const video = media?.video || {};
+  const ambiguousColor = ambiguousHevcHdrColor(video, resolveVideoBitDepth({video}).depth);
+  if (ambiguousColorOnly) return ambiguousColor;
   const normalized = value => String(value ?? "").trim().toLowerCase();
   const transfers = [video.colorTransfer, video.color_transfer].map(normalized);
   const primaries = [video.colorPrimaries, video.color_primaries].map(normalized);
   const { depth } = resolveVideoBitDepth(media);
   return Boolean(media?.compatibility?.video?.hdr || media?.compatibility?.video?.hdrKind
     || transfers.some(t => ["smpte2084", "smpte-2084", "smpte-st-2084", "arib-std-b67"].includes(t))
-    || video.dolbyVision || (primaries.includes("bt2020") && (depth === null || depth >= 10)));
+    || video.dolbyVision || (primaries.includes("bt2020") && (depth === null || depth >= 10))
+    || ambiguousColor);
 }
 
 // Route preference is distinct from the requested user video-quality policy.
@@ -153,9 +170,13 @@ export async function selectBrowserPlaybackWithCapabilities(options = {}) {
   const { qualityIntent = "auto", media = null, canConvert = false } = options;
   const blocked = reason => ({ mode: "blocked", direct: false, copyVideo: false, reason });
   const convertAvailable = canConvert === true;
-  if (qualityIntent === "h264") return convertAvailable
-    ? { mode: "transcode", direct: false, copyVideo: false, reason: "explicit-h264" }
-    : blocked("h264-encoder-unavailable");
+  const ambiguousColor = automaticVideoHdrRisk(media, { ambiguousColorOnly: true });
+  if (qualityIntent === "h264") {
+    if (ambiguousColor) return blocked("hdr-color-metadata-unverified");
+    return convertAvailable
+      ? { mode: "transcode", direct: false, copyVideo: false, reason: "explicit-h264" }
+      : blocked("h264-encoder-unavailable");
+  }
   if (qualityIntent === "original") {
     if (!String(media?.video?.codec || "").trim()) return blocked("original-metadata-unavailable");
     if (!originalSourceStreamEvidence(media,options.audioTrackOrder??0)) return blocked("original-stream-identity-unverified");
@@ -189,7 +210,8 @@ export async function selectBrowserPlaybackWithCapabilities(options = {}) {
   if (hdr && (!selected.copyVideo || (selected.mode === "remux" && !evidence.mp4Copy)
       || (selected.mode === "direct" && ((!evidence.mp4Copy && !evidence.webmDirect)
         || !originalDirectContainerEvidence(options.file, media))))) {
-    return blocked("hdr-original-route-unavailable");
+    return ambiguousColor ? { ...blocked("hdr-original-route-unavailable"), sourceReason: "hdr-color-metadata-unverified" }
+      : blocked("hdr-original-route-unavailable");
   }
   // A known alternate codec on an encoderless host may use the real native
   // path, but never invent a supported profile or original container.
@@ -219,6 +241,8 @@ export function browserPlaybackBlockDetail(decision, { qualityIntent = "auto", c
     return "The original video format could not be verified for this device, and H.264 conversion is unavailable. Retry or choose another source.";
   if (decision.reason === "native-route-unverified-encoder-unavailable")
     return "The original playback route could not be verified, and H.264 conversion is unavailable. Retry or choose another source.";
+  if (decision.reason === "hdr-color-metadata-unverified" || decision.sourceReason === "hdr-color-metadata-unverified")
+    return "The original HDR transfer and primaries are unverified. Video conversion is unavailable for this source; choose another source.";
   if (decision.reason === "hdr-original-route-unavailable")
     return canConvert === true
       ? "The original HDR format is unavailable on this device. Choose another source or explicitly select compatibility video."
@@ -242,6 +266,7 @@ export function createPlaybackAdmissionObservation(options = {}) {
   const input = {
     available: Boolean(v),
     codec: label(v?.codec), profile: label(v?.profile), pixelFormat: label(v?.pixelFormat),
+    hevcSampleEntry: label(v?.hevcSampleEntry),
     pix_fmt: label(v?.pix_fmt), bitsPerRawSample: number(v?.bitsPerRawSample),
     bitDepth: number(v?.bitDepth), reportedCompatibilityDepth: number(m?.compatibility?.video?.bitDepth),
     width: number(v?.width), height: number(v?.height), frameRate: number(v?.frameRate),
@@ -305,7 +330,8 @@ async function selectAutomaticPlaybackWithCapabilities({
   // Match the delivery container, not simply the video codec. A direct AV1
   // WebM can be supported even when the same browser rejects AV1 in MP4.
   const directWebm = selected.direct && /\.webm$/i.test(String(file.name || ""));
-  const contentType = codec === "hevc" || codec === "h265" ? (depth > 8 ? HEVC_10_BIT : HEVC_8_BIT)
+  const directHev1 = codec === "hevc" && selected.direct && video?.hevcSampleEntry === "hev1";
+  const contentType = codec === "hevc" || codec === "h265" ? hevcDeliveryMime(depth, directHev1)
     : codec === "av1" ? (depth > 8 ? AV1_10_BIT : AV1_8_BIT).replace("video/mp4", directWebm ? "video/webm" : "video/mp4")
     : codec === "h264" || codec === "avc" ? 'video/mp4; codecs="avc1.640028"'
     : directWebm && ["vp8", "vp9"].includes(codec) ? 'video/webm; codecs="' + codec + '"' : "";
@@ -333,11 +359,11 @@ async function selectAutomaticPlaybackWithCapabilities({
     admissionObserve?.(contentType, capabilities === capabilityTimedOut ? "timeout" : "resolved", capabilities);
     if (capabilities === capabilityTimedOut) return selected;
     if (capabilities?.supported === false) {
-      if (codec === "av1" && directWebm) {
-        const mp4Mime = contentType.replace("video/webm", "video/mp4");
+      if ((codec === "av1" && directWebm) || directHev1) {
+        const mp4Mime = directHev1 ? hevcDeliveryMime(depth) : contentType.replace("video/webm", "video/mp4");
         if (browserCanPlay(mp4Mime, canPlayType)) {
-          // Direct WebM was explicitly refused. Preserve encoded AV1 through
-          // the existing MP4 remux path only with positive advisory support.
+          // Direct WebM/hev1 was explicitly refused. Preserve encoded video
+          // through existing MP4 remux only with positive advisory support.
           let alternative;
           try { alternative = await query(mp4Mime); admissionObserve?.(mp4Mime, alternative === capabilityTimedOut ? "timeout" : "resolved", alternative); }
           catch { admissionObserve?.(mp4Mime, "rejected", null); }

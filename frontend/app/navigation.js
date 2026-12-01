@@ -12,7 +12,7 @@ import { closePlayerPopovers } from "../player/player-menus.js";
 import { clearManualFloating, updateFloatingPlayback } from "../player/floating-player.js";
 import {
   playLibraryEpisode, stopPlaybackIfHiddenAfterNavigation, watchPendingSelection,
-  clearNativeWatchSelection, restoreNativeWatchRecovery,
+  clearNativeWatchSelection, restoreNativeWatchRecovery, captureSavedPlaybackSelection,
 } from "../player/torrent-playback.js";
 import { playbackIntentOwner } from "../player/playback-intent.js";
 import { clearAutoNext } from "../watch/episode-navigation.js";
@@ -104,18 +104,14 @@ export function rememberWatchSelection(libraryId, fileIndex) {
 function lastWatchSelection() {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(LAST_WATCH_SELECTION_KEY) || "null"); } catch {}
-  const candidates = [saved, ...state.library.filter((entry) => entry.lastPlayedAt)
+  const candidates = [saved, ...state.library.filter((entry) => entry?.lastPlayedAt)
     .sort((a, b) => Number(b.lastPlayedAt) - Number(a.lastPlayedAt))
     .map((entry) => ({ libraryId: entry.id, fileIndex: entry.lastPlayedFileIndex }))];
   for (const candidate of candidates) {
-    const entry = libraryEntryById(candidate?.libraryId);
-    if (candidate?.fileIndex === null || candidate?.fileIndex === undefined || candidate?.fileIndex === "") continue;
-    const fileIndex = Number(candidate?.fileIndex);
-    const episode = entry?.episodes?.find((item) => Number(item.fileIndex) === fileIndex);
-    // Older Library snapshots may contain the source but no chapter listing.
-    // Torrent resolution can still reopen the selected file by its saved index.
-    if (entry?.magnet && Number.isInteger(fileIndex) && fileIndex >= 0)
-      return { entry, episode: episode || { fileIndex } };
+    // Use the same strict saved-file admission as explicit Library playback.
+    // Do not coerce false, empty or malformed legacy selectors into file zero.
+    const selected = captureSavedPlaybackSelection(state.library, candidate?.libraryId, candidate?.fileIndex);
+    if (selected) return selected;
   }
   return null;
 }
@@ -131,6 +127,9 @@ export function restoreLastWatchOnVisit() {
     || state.currentSource?.kind !== "idle" || watchPendingSelection || playbackIntentOwner.hasPendingSelection()) return;
   if (nativeRecoveryFragment !== null) {
     watchRestoreSucceeded = true; // Consume before reentering switchView.
+    // A genuine selection during Library hydration supersedes the document's
+    // native receipt even if that selection later failed before adoption.
+    if (playbackIntentOwner.current()) return;
     let receipt = null;
     try { receipt = JSON.parse(decodeURIComponent(nativeRecoveryFragment)); } catch {}
     restoreNativeWatchRecovery(receipt);
@@ -154,7 +153,7 @@ export function restoreLastWatchOnVisit() {
   };
   let pending;
   try {
-    pending = playLibraryEpisode(target.entry.id, Number(target.episode.fileIndex), {
+    pending = playLibraryEpisode(target.pin.libraryId, target.pin.index, {
       resumeAtSeconds: atMs / 1000,
       onIntentStarted: (intent) => { attempt.intent = intent; },
       onLoadRequest: (loadId) => { attempt.loadId = loadId; },
