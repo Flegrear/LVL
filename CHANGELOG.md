@@ -1,5 +1,10 @@
 # LVL Changelog
 
+## 0.4.1 — 2026-12-02
+
+- Fix Windows installation and reinstallation when Setup runs from a temporary executable.
+- Offer the newest full Windows installer so older versions can skip intervening releases. Keep incremental updates in order when no newer full installer is available.
+
 ## 0.4.0 — 2026-12-01
 
 ### Playback, audio and subtitles

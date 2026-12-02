@@ -24,9 +24,9 @@ Your library and settings are stored on your device. Online catalogs, subtitle s
 
 ## Get LVL
 
-**Windows:** download [LVL-Setup.exe](https://github.com/Flegrear/LVL/releases/download/release-2026-11-14.1/LVL-Setup.exe). Open it to install LVL, or use **Settings → Updates** in the app.
+**Windows:** use the Windows installer linked in the [latest release](https://github.com/Flegrear/LVL/releases/latest), or check **Settings → Updates** in LVL.
 
-**Android (12 or newer):** download the [ARM64 APK for phones and tablets](https://github.com/Flegrear/LVL/releases/download/release-2026-11-14.1/LVL-0.2.4-arm64.apk). For emulators and x86_64 devices, use the [x86_64 APK](https://github.com/Flegrear/LVL/releases/download/release-2026-11-14.1/LVL-0.2.4-x86_64.apk). Each APK contains everything needed to run.
+**Android (12 or newer):** the latest release links the ARM64 APK for phones and tablets and the x86_64 APK for emulators and x86_64 devices. Each APK can install or update LVL.
 
 Windows and Android have independent version numbers. Find downloads and release notes on the [Releases page](https://github.com/Flegrear/LVL/releases), or open Settings → Updates in the app to check for updates for your device.
 

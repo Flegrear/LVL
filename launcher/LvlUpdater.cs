@@ -1033,9 +1033,8 @@ namespace LanguageVideoLearner
             return false;
         }
 
-        // Scan all available pages: newer releases can be interleaved with
-        // Android/native tags, while sequential patches require the LOWEST
-        // newer Windows version, even when it is on an older GitHub page.
+        // Scan all available pages for the newest full Windows installer.
+        // If there is no newer installer, patches must advance in release order.
         // Supplied readers allow isolated native tests without network access.
         private static Release FindRelease(string installed, bool patchSupported,
             Func<int, byte[]> readPage, Action<int> pause)
@@ -1075,8 +1074,8 @@ namespace LanguageVideoLearner
                     if (CombinedTag(tag))
                     {
                         Release combined = ReadCombinedRelease(release, tag, readManifest, pause);
-                        if (combined != null && CompareVersions(combined.Version, installed) > 0 && (!combined.IsPatch || patchSupported)
-                            && (next == null || CompareVersions(combined.Version, next.Version) < 0)) next = combined;
+                        if (combined != null && CompareVersions(combined.Version, installed) > 0 && (!combined.IsPatch || patchSupported))
+                            next = PreferRelease(next, combined);
                         continue;
                     }
                     // Only canonical Windows tags: Android/native/rc tags are not updates.
@@ -1089,55 +1088,53 @@ namespace LanguageVideoLearner
                     if (!release.TryGetValue("assets", out entries) || !(entries is object[]))
                         throw new InvalidDataException("Invalid LVL release feed");
                     object[] assets = (object[])entries;
-                    string setupName = null, setupUrl = null, checksumUrl = null;
-                    bool patch = false;
                     foreach (object assetEntry in assets)
                         if (!(assetEntry is Dictionary<string, object>))
                             throw new InvalidDataException("Invalid LVL release feed");
-                    if (patchSupported)
-                    {
-                        foreach (object assetEntry in assets)
-                        {
-                            Dictionary<string, object> asset = (Dictionary<string, object>)assetEntry;
-                            string name = Value(asset, "name");
-                            string url = Value(asset, "browser_download_url");
-                            if (name != null && name.Equals("LVL-update-v" + version + ".zip", StringComparison.OrdinalIgnoreCase)
-                                && ValidReleaseAssetUrl(url, tag, name))
-                            { setupName = name; setupUrl = url; patch = true; break; }
-                        }
-                    }
-                    foreach (object assetEntry in assets)
-                    {
-                        if (setupName != null) break;
-                        Dictionary<string, object> asset = (Dictionary<string, object>)assetEntry;
-                        string name = Value(asset, "name");
-                        string url = Value(asset, "browser_download_url");
-                        if (name != null && name.Equals("LVL-Setup.exe", StringComparison.OrdinalIgnoreCase)
-                            && ValidReleaseAssetUrl(url, tag, name))
-                        { setupName = name; setupUrl = url; break; }
-                    }
-                    if (setupName == null) continue;
-                    foreach (object assetEntry in assets)
-                    {
-                        Dictionary<string, object> asset = (Dictionary<string, object>)assetEntry;
-                        string name = Value(asset, "name");
-                        string url = Value(asset, "browser_download_url");
-                        if (name == null || !ValidReleaseAssetUrl(url, tag, name)) continue;
-                        if (name.Equals(setupName + ".sha256", StringComparison.OrdinalIgnoreCase) ||
-                            Regex.IsMatch(name, @"^(?:SHA256SUMS(?:\.txt)?|checksums\.txt)$", RegexOptions.IgnoreCase))
-                        { checksumUrl = url; break; }
-                    }
-                    // Never offer an update without a verified checksum asset.
-                    if (checksumUrl == null) continue;
-                    Release candidate = new Release {
-                        Version = version, Tag = tag, SetupName = setupName,
-                        SetupUrl = setupUrl, ChecksumUrl = checksumUrl, IsPatch = patch,
-                    };
-                    if (next == null || CompareVersions(candidate.Version, next.Version) < 0) next = candidate;
+                    Release candidate = ReadLegacyRelease(assets, tag, version, false);
+                    if (candidate == null && patchSupported)
+                        candidate = ReadLegacyRelease(assets, tag, version, true);
+                    if (candidate != null) next = PreferRelease(next, candidate);
                 }
                 if (releases.Length < ReleasesPerPage) return next;
             }
             throw new InvalidDataException("LVL release search incomplete: the first 200 releases fill the page limit. Try again later.");
+        }
+
+        private static Release PreferRelease(Release current, Release candidate)
+        {
+            if (current == null) return candidate;
+            if (current.IsPatch != candidate.IsPatch) return candidate.IsPatch ? current : candidate;
+            int comparison = CompareVersions(candidate.Version, current.Version);
+            bool preferred = candidate.IsPatch ? comparison < 0 : comparison > 0;
+            return preferred ? candidate : current;
+        }
+
+        private static Release ReadLegacyRelease(object[] assets, string tag, string version, bool patch)
+        {
+            string expectedName = patch ? "LVL-update-v" + version + ".zip" : "LVL-Setup.exe";
+            string setupName = null, setupUrl = null;
+            foreach (Dictionary<string, object> asset in assets)
+            {
+                string name = Value(asset, "name");
+                string url = Value(asset, "browser_download_url");
+                if (string.Equals(name, expectedName, StringComparison.OrdinalIgnoreCase) && ValidReleaseAssetUrl(url, tag, name))
+                { setupName = name; setupUrl = url; break; }
+            }
+            if (setupName == null) return null;
+            foreach (Dictionary<string, object> asset in assets)
+            {
+                string name = Value(asset, "name");
+                string url = Value(asset, "browser_download_url");
+                if (name == null || !ValidReleaseAssetUrl(url, tag, name)) continue;
+                if (name.Equals(setupName + ".sha256", StringComparison.OrdinalIgnoreCase) ||
+                    Regex.IsMatch(name, @"^(?:SHA256SUMS(?:\.txt)?|checksums\.txt)$", RegexOptions.IgnoreCase))
+                    return new Release {
+                        Version = version, Tag = tag, SetupName = setupName,
+                        SetupUrl = setupUrl, ChecksumUrl = url, IsPatch = patch,
+                    };
+            }
+            return null;
         }
 
         private static bool CombinedTag(string tag)

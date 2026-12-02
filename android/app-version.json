@@ -1,7 +1,7 @@
 {
   "version": "0.3.0",
   "versionCode": 301,
-  "desktopSourceVersion": "0.4.0",
+  "desktopSourceVersion": "0.4.1",
   "runtimeGeneration": "android-v1",
   "releaseNotes": [
     "Preserve the selected original video quality across playback route changes.",

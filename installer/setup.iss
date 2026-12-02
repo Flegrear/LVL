@@ -127,6 +127,23 @@ var
 function GetCurrentProcessId(): Integer;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
 
+function GetModuleFileNameW(Module: THandle; Buffer: string; Size: Cardinal): Cardinal;
+  external 'GetModuleFileNameW@kernel32.dll stdcall';
+
+function CurrentSetupImage(): string;
+var
+  ImageLength: Cardinal;
+begin
+  // Inno executes this code in a temporary child. {srcexe} names the
+  // downloaded bootstrap, whose image belongs to a different process.
+  SetLength(Result, 32768);
+  ImageLength := GetModuleFileNameW(0, Result, Length(Result));
+  if (ImageLength = 0) or (ImageLength >= Length(Result)) then
+    Result := ''
+  else
+    SetLength(Result, ImageLength);
+end;
+
 function FullStageDir(Param: string): string;
 begin
   Result := ExpandConstant('{app}\.lvl-full-transaction\pending');
@@ -320,7 +337,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
-  TokenFile, Handoff, Command: string;
+  TokenFile, Handoff, Command, SetupImage: string;
   TokenBytes: AnsiString;
 begin
   Result := '';
@@ -345,9 +362,17 @@ begin
     Result := 'The verified installation helper could not be extracted. The existing LVL installation was preserved.';
     exit;
   end;
+  SetupFailureStage := 'resolve-setup-owner';
+  SetupImage := CurrentSetupImage();
+  if SetupImage = '' then
+  begin
+    RecordSetupFailure();
+    Result := 'LVL Setup could not verify its running executable.';
+    exit;
+  end;
   Handoff := ExpandConstant('{param:LVLInstallToken|}');
   Command := ' --owner-pid ' + IntToStr(GetCurrentProcessId())
-    + ' --owner-image ' + Quoted(ExpandConstant('{srcexe}'))
+    + ' --owner-image ' + Quoted(SetupImage)
     + ' --token-output ' + Quoted(TokenFile);
   if Handoff <> '' then
     Command := Command + ' --token ' + Quoted(Handoff);
