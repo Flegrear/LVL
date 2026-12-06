@@ -75,7 +75,7 @@ import {
 } from "./frontend/player/embedded-subtitles.js";
 import {
   handleSubtitleFiles, openSubtitleSearch, parseSubtitleFinderLanguages, saveSubtitlePreferences,
-  searchWebSubtitles, subtitleFinderLanguages, syncSubtitleFinderLanguageChips,
+  searchWebSubtitles, changeSubtitleSourceFilter, subtitleFinderLanguages, syncSubtitleFinderLanguageChips,
 } from "./frontend/player/subtitle-search.js";
 import {
   audioSyncSource, audioSyncTracks, checkAudioSyncCoverage, resetAudioSync, scheduleAudioSync,
@@ -261,6 +261,7 @@ export const state = {
   subdlKey: localStorage.getItem("blackline-subdl-key") || "",
   wyzieKey: localStorage.getItem("blackline-wyzie-key") || "",
   subsourceKey: localStorage.getItem("blackline-subsource-key") || "",
+  subxKey: localStorage.getItem("blackline-subx-key") || "",
   baseLanguage: initialBaseLanguage,
   targetLanguage: initialTargetLanguage,
   baseLocale: normalizeLearningLocale(initialBaseLanguage, localStorage.getItem("blackline-base-locale")),
@@ -641,9 +642,12 @@ function subtitleFileOwnerCurrent(owner) {
 }
 function importOwnedSubtitleFiles(files, owner) {
   if (!files.length || !subtitleFileOwnerCurrent(owner)) return;
+  setToolStatus("#subtitle-file-status", "Reading subtitle files…");
   void handleSubtitleFiles(files).catch((error) => {
-    if (subtitleFileOwnerCurrent(owner))
+    if (subtitleFileOwnerCurrent(owner)) {
+      setToolStatus("#subtitle-file-status", error.message || "Couldn't read that subtitle file", true);
       $("#media-status").textContent = error.message || "Couldn't read that subtitle file";
+    }
   });
 }
 $("#subtitle-input").addEventListener("cancel", () => { subtitleFilePickerOwner = null; });
@@ -1146,25 +1150,27 @@ $("#settings-subdl-form").addEventListener("submit", (event) => {
   const key = $("#settings-subdl-key").value.trim();
   const wyzieKey = $("#settings-wyzie-key")?.value.trim() || "";
   const subsourceKey = $("#settings-subsource-key")?.value.trim() || "";
+  const subxKey = $("#settings-subx-key")?.value.trim() || "";
   const baseLanguage = $("#settings-base-language").value;
   const targetLanguage = $("#settings-target-language").value;
   if (baseLanguage === targetLanguage) {
     setToolStatus("#settings-subdl-message", t("Base and target languages must be different."), true);
     return;
   }
-  saveSubtitlePreferences(key, baseLanguage, targetLanguage, { wyzieKey, subsourceKey,
+  saveSubtitlePreferences(key, baseLanguage, targetLanguage, { wyzieKey, subsourceKey, subxKey,
     baseLocale: $("#settings-base-locale").value, targetLocale: $("#settings-learning-locale").value,
     interfaceLanguage: $("#settings-interface-language").value });
   $("#subtitle-language").value = subtitleFinderLanguages();
-  const providerCount = 1 + [state.subdlKey, state.wyzieKey, state.subsourceKey].filter(Boolean).length;
+  const providerCount = 1 + [state.subdlKey, state.wyzieKey, state.subsourceKey, state.subxKey].filter(Boolean).length;
   setToolStatus("#settings-subdl-message", t("Saved: {count} subtitle sources", { count: providerCount }));
   renderSubtitleWorkspace();
 });
 $("#settings-subdl-clear").addEventListener("click", () => {
-  saveSubtitlePreferences("", state.baseLanguage, state.targetLanguage, { wyzieKey: "", subsourceKey: "" });
+  saveSubtitlePreferences("", state.baseLanguage, state.targetLanguage, { wyzieKey: "", subsourceKey: "", subxKey: "" });
   $("#settings-subdl-key").value = "";
   if ($("#settings-wyzie-key")) $("#settings-wyzie-key").value = "";
   if ($("#settings-subsource-key")) $("#settings-subsource-key").value = "";
+  if ($("#settings-subx-key")) $("#settings-subx-key").value = "";
   setToolStatus("#settings-subdl-message", t("Keys cleared. OpenSubtitles stays on."));
 });
 $("#find-subtitles-web").addEventListener("click", () => { void openSubtitleSearch({ auto: true }); });
@@ -1229,6 +1235,7 @@ $("#sync-subtitles")?.addEventListener("click", async () => {
 $("#subtitle-add-file")?.addEventListener("click", () => {
   const input = $("#subtitle-input");
   if (!input) return;
+  setToolStatus("#subtitle-file-status", "");
   subtitleFilePickerOwner = captureSubtitleFileOwner();
   input.click();
 });
@@ -1249,7 +1256,7 @@ $("#subtitle-dock-style")?.addEventListener("click", () => openSubtitleStyleDial
     if (!hasFiles(event)) return;
     event.preventDefault();
     dock.classList.remove("is-drop-target");
-    const files = [...(event.dataTransfer?.files || [])].filter((file) => /\.(?:srt|vtt)$/i.test(file.name));
+    const files = [...(event.dataTransfer?.files || [])];
     if (!files.length) {
       $("#media-status").textContent = "Drop .srt or .vtt files";
       return;
@@ -1258,6 +1265,7 @@ $("#subtitle-dock-style")?.addEventListener("click", () => openSubtitleStyleDial
   });
 })();
 $("#subtitle-web-form").addEventListener("submit", searchWebSubtitles);
+$("#subtitle-source-filter")?.addEventListener("change", () => void changeSubtitleSourceFilter());
 $("#subtitle-language")?.addEventListener("input", syncSubtitleFinderLanguageChips);
 $("#subtitle-web-dialog")?.addEventListener("click", (event) => {
   const button = event.target.closest("[data-subtitle-lang-toggle]");

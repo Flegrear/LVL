@@ -1,5 +1,12 @@
 # LVL Changelog
 
+## 0.4.21 — 2026-12-06
+
+- Find Spanish subtitles through the optional Subdivx (SubX) API key in Settings, alongside existing sources.
+- Filter subtitle searches by provider and see download counts when available.
+- Improve Add file imports, including older Spanish text encodings, duplicate handling and visible errors for invalid files.
+- Restrict subtitle download redirects and support bounded ZIP and RAR subtitle extraction.
+
 ## 0.4.2 — 2026-12-06
 
 - Keep embedded and downloaded subtitles aligned as you seek, pause, or resume, including when two subtitle tracks are visible.

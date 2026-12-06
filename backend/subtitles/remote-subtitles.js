@@ -43,7 +43,7 @@ export function pruneRemoteSubtitleDownloads() {
 function parseRemoteSubtitleUrl(value) {
   let parsed;
   try { parsed = new URL(String(value || "")); } catch { return null; }
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password || String(value).length > 2048) return null;
+  if (parsed.protocol !== "https:" || parsed.port || parsed.username || parsed.password || String(value).length > 2048) return null;
   const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (!hostname || hostname === "localhost" || hostname.endsWith(".localhost") || isPrivateOrReservedIp(hostname)) return null;
   return parsed;
@@ -66,10 +66,22 @@ const pinnedSubtitleFetch = createPinnedFetch({
 export async function fetchRemoteSubtitleDownload(remote, { fetchImpl = pinnedSubtitleFetch } = {}) {
   const original = assertPublicRemoteSubtitleTarget(remote.url);
   const originalOrigin = original.origin;
+  // SubX documents a direct authenticated download endpoint, not arbitrary
+  // CDN destinations. Refuse an unexpected origin rather than following it.
+  const isSubdivx = remote.provider === "Subdivx";
+  if (isSubdivx && originalOrigin !== "https://subx-api.duckdns.org")
+    throw Object.assign(new Error("Unapproved Subdivx download host"), { statusCode: 502 });
   let current = original;
+  const visited = new Set();
   const signal = AbortSignal.timeout(15_000);
   for (let redirects = 0; redirects <= 3; redirects += 1) {
     current = assertPublicRemoteSubtitleTarget(current);
+    if (isSubdivx && current.origin !== originalOrigin)
+      throw Object.assign(new Error("Subdivx download redirected outside its approved host"), { statusCode: 502 });
+    current.hash = "";
+    if (visited.has(current.href))
+      throw Object.assign(new Error("Subtitle download redirect loop"), { statusCode: 502 });
+    visited.add(current.href);
     let response;
     try {
       response = await fetchImpl(current, {

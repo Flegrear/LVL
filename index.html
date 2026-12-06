@@ -375,6 +375,7 @@
                     </div>
                     <button id="subtitle-manager-close" class="dialog-close subtitle-dock-close" type="button" aria-label="Close subtitles" title="Close subtitles">×</button>
                   </header>
+                  <p id="subtitle-file-status" class="tool-status app-status" role="status" aria-live="polite"></p>
                   <div class="subtitle-dock-body">
                     <div id="track-list" class="track-list"></div>
                     <details id="embedded-subtitle-section" class="embedded-subtitle-section" hidden>
@@ -593,10 +594,11 @@
                 </label>
               </div>
               <div class="settings-card__head settings-card__head--sub"><h3 data-i18n="Subtitle search">Subtitle search</h3><span id="settings-subdl-state" class="ui-badge ui-badge--outline">1 active</span></div>
-              <div class="settings-grid three">
+              <div class="settings-grid two">
                 <div class="settings-field"><a href="https://subdl.com/api-doc" target="_blank" rel="noopener noreferrer" data-i18n="SubDL key">SubDL key</a><input id="settings-subdl-key" type="password" autocomplete="off" aria-label="SubDL key" placeholder="Optional" data-i18n-placeholder="Optional" /></div>
                 <div class="settings-field"><a href="https://store.wyzie.io/redeem" target="_blank" rel="noopener noreferrer" data-i18n="Wyzie key">Wyzie key</a><input id="settings-wyzie-key" type="password" autocomplete="off" aria-label="Wyzie key" placeholder="Optional" data-i18n-placeholder="Optional" /></div>
                 <div class="settings-field"><a href="https://subsource.net/dashboard/api" target="_blank" rel="noopener noreferrer" data-i18n="SubSource key">SubSource key</a><input id="settings-subsource-key" type="password" autocomplete="off" aria-label="SubSource key" placeholder="Optional" data-i18n-placeholder="Optional" /></div>
+                <div class="settings-field"><a href="https://subx-api.duckdns.org/" target="_blank" rel="noopener noreferrer" data-i18n="Subdivx key (SubX)">Subdivx key (SubX)</a><input id="settings-subx-key" type="password" autocomplete="off" aria-label="Subdivx key (SubX)" placeholder="Optional" data-i18n-placeholder="Optional" /></div>
               </div>
               <div class="settings-actions">
                 <button class="ui-btn ui-btn--primary ui-btn--sm" type="submit" data-i18n="Save">Save</button>
@@ -885,7 +887,10 @@
               <button type="button" data-subtitle-lang-toggle="ZH" aria-pressed="false">中文</button>
             </div>
           </div>
-          <label class="field-stack"><span data-i18n="TITLE / RELEASE NAME">TITLE / RELEASE NAME</span><input id="subtitle-query" type="search" placeholder="Movie or episode title" required data-i18n-placeholder="Movie or episode title" /></label>
+          <div class="field-grid subtitle-finder-title-source">
+            <label class="field-stack"><span data-i18n="TITLE / RELEASE NAME">TITLE / RELEASE NAME</span><input id="subtitle-query" type="search" placeholder="Movie or episode title" required data-i18n-placeholder="Movie or episode title" /></label>
+            <label class="field-stack"><span data-i18n="SOURCE">SOURCE</span><select id="subtitle-source-filter"><option value="all">All sources</option><option value="opensubtitles">OpenSubtitles</option></select></label>
+          </div>
           <div class="field-grid three">
             <label class="field-stack"><span data-i18n="TYPE">TYPE</span><select id="subtitle-type"><option value="movie" data-i18n="MOVIE">MOVIE</option><option value="tv" data-i18n="TV">TV</option></select></label>
             <label class="field-stack"><span data-i18n="SEASON">SEASON</span><input id="subtitle-season" type="number" min="1" placeholder="—" /></label>
@@ -896,6 +901,7 @@
           </div>
         </form>
         <div id="subtitle-web-status" class="tool-status" aria-live="polite"></div>
+        <div id="subtitle-web-provider-status" class="tool-status" aria-live="polite"></div>
         <div id="subtitle-web-results" class="tool-results"></div>
       </div>
     </dialog>

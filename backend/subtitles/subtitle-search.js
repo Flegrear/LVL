@@ -1,4 +1,4 @@
-// Searching and downloading subtitles (SubDL, OpenSubtitles, Wyzie, SubSource).
+// Searching and downloading subtitles (SubDL, OpenSubtitles, Wyzie, SubSource, Subdivx via SubX).
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
@@ -13,6 +13,7 @@ import {
 } from "./remote-subtitles.js";
 import { validateImdbId } from "../catalog/catalog-api.js";
 import { wyzieItemIdentity } from "./wyzie-identity.js";
+import { decodeSubdivxSubtitle, extractSubdivxRar, subdivxArchiveKind } from "./subdivx-archive.js";
 
 const MAX_SUBTITLE_DOWNLOAD_BYTES = 12 * 1024 * 1024;
 const MAX_SUBTITLE_FILES = 20;
@@ -22,6 +23,7 @@ const SUBDL_API_ORIGIN = "https://api.subdl.com";
 const SUBDL_DOWNLOAD_ORIGIN = "https://dl.subdl.com";
 const OPENSUBTITLES_STREMIO_ORIGIN = "https://opensubtitles-v3.strem.io";
 const SUBSOURCE_API_ORIGIN = "https://api.subsource.net/api/v1";
+const SUBX_ORIGIN = "https://subx-api.duckdns.org";
 // The pinned wyzie-lib 2.5.2 source offers baseUrl/key configuration but no
 // transport or AbortSignal injection. Reproduce its documented /search query
 // contract over our bounded, pinned provider transport instead of global fetch.
@@ -42,7 +44,7 @@ let providerOrigins = null;
 function approvedProviderOrigins() {
   if (!providerOrigins) providerOrigins = new Set([
     CINEMETA_ORIGIN, SUBDL_API_ORIGIN, SUBDL_DOWNLOAD_ORIGIN,
-    OPENSUBTITLES_STREMIO_ORIGIN, SUBSOURCE_API_ORIGIN, WYZIE_ORIGIN,
+    OPENSUBTITLES_STREMIO_ORIGIN, SUBSOURCE_API_ORIGIN, WYZIE_ORIGIN, SUBX_ORIGIN,
   ].map((origin) => new URL(origin).origin));
   return providerOrigins;
 }
@@ -282,7 +284,7 @@ function normalizeWyzieResults(items) {
       format: String(item?.format || path.extname(label).slice(1) || "srt").toLowerCase(),
       origin: String(item?.origin || "").slice(0, 80),
       matchedRelease: String(item?.matchedRelease || "").slice(0, 500),
-      downloads: Number(item?.downloadCount) || 0,
+      downloads: subtitleDownloadCount(item?.downloadCount),
       hearingImpaired: Boolean(item?.isHearingImpaired),
       matchMode: item?.matchedFilter ? `wyzie-${String(item.matchedFilter)}` : "wyzie",
     });
@@ -420,7 +422,7 @@ async function searchSubSource(body, signal = null) {
         release,
         url,
         format: "zip",
-        downloads: Number(item?.downloads) || 0,
+        downloads: subtitleDownloadCount(item?.downloads),
         hearingImpaired: Boolean(item?.hearingImpaired),
         matchMode: "subsource",
       });
@@ -429,8 +431,77 @@ async function searchSubSource(body, signal = null) {
   return results;
 }
 
+export function subdivxRequested(body) {
+  return String(body?.language || "").split(",").some(value => normalizeSubtitleLanguage(value) === "ES");
+}
+
+function subtitleDownloadCount(value) {
+  if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value))) return null;
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+export async function searchSubdivx(body, signal = null, {
+  fetchImpl = fetchSubtitleProvider, registerDownload = registerRemoteSubtitleDownload,
+} = {}) {
+  const key = optionalProviderKey(body, "subxKey", "SUBX_API_KEY");
+  if (!key || !subdivxRequested(body)) return [];
+  if (key.length > 505 || /[\r\n\0]/.test(key)) throw Object.assign(new Error("Invalid Subdivx key"), { statusCode: 401 });
+  const imdbId = validateImdbId(body.catalogId);
+  const title = String(body.query || "").trim();
+  const series = body.type === "tv";
+  const season = boundedInteger(body.season, 1, 999);
+  const episode = boundedInteger(body.episode, 1, 9999);
+  if ((!imdbId && (!title || title.length > 240)) || (series && (!season || !episode))) return [];
+  const normalizeTitle = value => String(value || "").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const query = new URLSearchParams({ limit: "50", video_type: series ? "episode" : "movie" });
+  if (imdbId) query.set("imdb_id", imdbId);
+  else query.set("title", title);
+  if (series) { query.set("season", String(season)); query.set("episode", String(episode)); }
+  const headers = { Authorization: `Bearer ${key}`, Accept: "application/json" };
+  const response = await fetchImpl(`${SUBX_ORIGIN}/api/subtitles/search?${query}`, {
+    headers, signal: providerSignal(signal, 8_000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw Object.assign(new Error("Subdivx search unavailable"), { statusCode: response.status });
+  }
+  const payload = await boundedProviderJson(response);
+  if (!Array.isArray(payload?.items)) throw Object.assign(new Error("Invalid Subdivx search data"), { statusCode: 502 });
+  const candidates = payload.items.slice(0, 50).filter(item => item &&
+    (imdbId ? validateImdbId(item.imdb_id) === imdbId : normalizeTitle(item.title) === normalizeTitle(title)) &&
+    (series ? item.video_type === "episode" && Number(item.season) === season && Number(item.episode) === episode : item.video_type === "movie"));
+  // Do not guess between distinct films or series with the same name.
+  if (!imdbId && new Set(candidates.map(item => validateImdbId(item.imdb_id)).filter(Boolean)).size > 1) return [];
+  const seen = new Set();
+  const results = [];
+  for (const item of candidates) {
+    const id = typeof item?.id === "string" ? item.id.toLowerCase() : "";
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id) || seen.has(id)) continue;
+    const episodeTag = series ? ` S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}` : "";
+    const label = `${String(item.title || title).slice(0, 200)}${episodeTag}`;
+    const release = typeof item.description === "string" ? item.description.slice(0, 500) : "";
+    const url = registerDownload({ url: `${SUBX_ORIGIN}/api/subtitles/${id}/download`,
+      headers: { Authorization: headers.Authorization }, label, language: "ES", provider: "Subdivx" });
+    if (!url) continue;
+    seen.add(id);
+    results.push({ id, canonicalKey: `subdivx:${id}`, provider: "Subdivx", language: "ES", label,
+      release, url, uploader: typeof item.uploader_name === "string" ? item.uploader_name.slice(0, 100) : "",
+      downloads: subtitleDownloadCount(item.downloads), matchMode: "subdivx" });
+  }
+  return results;
+}
+
 export async function searchSubtitles(req, res) {
   const body = await readJsonBody(req);
+  // Explicit server-side selection, including when other provider keys are
+  // configured via environment variables. Omitted selection preserves legacy clients.
+  const provider = body.provider ?? "all";
+  if (!["all", "opensubtitles", "subdl", "wyzie", "subsource", "subdivx"].includes(provider)) {
+    json(res, 400, { error: "Unknown subtitle source" });
+    return;
+  }
+  const wants = id => provider === "all" || provider === id;
   const lifetime = new AbortController();
   const disconnect = () => { if (!res.writableEnded) lifetime.abort(); };
   res.once("close", disconnect);
@@ -438,7 +509,7 @@ export async function searchSubtitles(req, res) {
   try {
   let apiKey = null;
   try {
-    apiKey = getSubdlApiKey(req, body);
+    if (wants("subdl")) apiKey = getSubdlApiKey(req, body);
   } catch (error) {
     if (error.statusCode !== 401) throw error;
   }
@@ -502,7 +573,6 @@ export async function searchSubtitles(req, res) {
         season: requestedSeason || null,
         episode: requestedEpisode || null,
       });
-      if (merged.length >= 120) break;
     }
   };
 
@@ -539,21 +609,28 @@ export async function searchSubtitles(req, res) {
 
   if (lifetime.signal.aborted) return;
   try {
-    append(await searchOpenSubtitlesStremio(body, lifetime.signal), body.catalogId || body.query, "stremio");
+    if (wants("opensubtitles")) append(await searchOpenSubtitlesStremio(body, lifetime.signal), body.catalogId || body.query, "stremio");
   } catch (error) {
     recordFailure("OpenSubtitles", error);
   }
 
   if (lifetime.signal.aborted) return;
   try {
-    append(await searchWyzie(body, lifetime.signal), body.catalogId || body.query, "wyzie");
+    if (wants("subdivx")) append(await searchSubdivx(body, lifetime.signal), body.catalogId || body.query, "subdivx");
+  } catch (error) {
+    recordFailure("Subdivx", error);
+  }
+
+  if (lifetime.signal.aborted) return;
+  try {
+    if (wants("wyzie")) append(await searchWyzie(body, lifetime.signal), body.catalogId || body.query, "wyzie");
   } catch (error) {
     recordFailure("Wyzie", error);
   }
 
   if (lifetime.signal.aborted) return;
   try {
-    append(await searchSubSource(body, lifetime.signal), body.catalogId || body.query, "subsource");
+    if (wants("subsource")) append(await searchSubSource(body, lifetime.signal), body.catalogId || body.query, "subsource");
   } catch (error) {
     recordFailure("SubSource", error);
   }
@@ -567,11 +644,31 @@ export async function searchSubtitles(req, res) {
   }
   const providers = [
     apiKey ? "SubDL" : null,
-    "OpenSubtitles",
-    optionalProviderKey(body, "wyzieKey", "WYZIE_API_KEY") ? "Wyzie" : null,
-    optionalProviderKey(body, "subsourceKey", "SUBSOURCE_API_KEY") ? "SubSource" : null,
+    wants("opensubtitles") ? "OpenSubtitles" : null,
+    wants("subdivx") && subdivxRequested(body) && optionalProviderKey(body, "subxKey", "SUBX_API_KEY") ? "Subdivx" : null,
+    wants("wyzie") && optionalProviderKey(body, "wyzieKey", "WYZIE_API_KEY") ? "Wyzie" : null,
+    wants("subsource") && optionalProviderKey(body, "subsourceKey", "SUBSOURCE_API_KEY") ? "SubSource" : null,
   ].filter(Boolean);
-  json(res, 200, { results: merged, queriesTried: rawCandidates, providers,
+  // A busy provider must not crowd another out of the shared result list.
+  // Keep normal ordering when below the cap; otherwise allocate slots evenly
+  // across provider families and retain the order of each provider's matches.
+  let results = merged;
+  if (merged.length > 120) {
+    const groups = new Map();
+    for (const item of merged) {
+      const group = ["episode", "title"].includes(item.matchMode) ? "subdl" : item.matchMode;
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(item);
+    }
+    results = [];
+    for (let index = 0; results.length < 120; index += 1) {
+      for (const group of groups.values()) {
+        if (group[index]) results.push(group[index]);
+        if (results.length === 120) break;
+      }
+    }
+  }
+  json(res, 200, { results, queriesTried: rawCandidates, providers,
     partialSuccess: merged.length > 0 && failures.length > 0,
     providerFailures: failures });
   } finally {
@@ -633,7 +730,15 @@ function subtitleRecord(name, data) {
   };
 }
 
-function boundedSubtitleZipRecords(zip, archiveBytes) {
+function subdivxSubtitleRecord(name, data) {
+  const decoded = decodeSubdivxSubtitle(data);
+  if (!decoded) return null;
+  const basename = path.posix.basename(String(name || "Subdivx").replaceAll("\\", "/"))
+    .replace(/\.(?:srt|vtt|ass|ssa)$/i, "").slice(0, 240) || "Subdivx";
+  return subtitleRecord(`${basename}.${decoded.extension}`, decoded.bytes);
+}
+
+function boundedSubtitleZipRecords(zip, archiveBytes, { subdivx = false } = {}) {
   const entries = zip.getEntries();
   if (entries.length > MAX_SUBTITLE_ZIP_ENTRIES)
     throw Object.assign(new Error("Subtitle ZIP has too many entries"), { statusCode: 422 });
@@ -664,7 +769,7 @@ function boundedSubtitleZipRecords(zip, archiveBytes) {
       if (!Buffer.isBuffer(data) || !data.equals(bounded)) continue;
     } catch { continue; }
     totalDecompressedBytes += data.length;
-    const record = subtitleRecord(entry.entryName, data);
+    const record = subdivx ? subdivxSubtitleRecord(entry.entryName, data) : subtitleRecord(entry.entryName, data);
     if (record) files.push({ ...record,
       // Archive bytes plus exact raw ZIP member and ordinal (including same-name
       // duplicates), never a display filename or fuzzy release score.
@@ -717,15 +822,34 @@ export async function downloadSubtitle(req, res) {
     const data = await readBoundedResponse(upstream, MAX_SUBTITLE_DOWNLOAD_BYTES);
     const contentType = upstream.headers.get("content-type") || "";
     const pathname = finalUrl.pathname.toLowerCase();
-    const isZip = pathname.endsWith(".zip") || contentType.includes("zip") || /\.zip$/i.test(remote.label);
+    const subdivx = remote.provider === "Subdivx";
+    const archiveKind = subdivx ? subdivxArchiveKind(data) : null;
+    if (archiveKind === "rar") {
+      let files;
+      try {
+        const archiveId = createHash("sha256").update(data).digest("hex");
+        files = (await extractSubdivxRar(data)).flatMap(entry => {
+          const record = subdivxSubtitleRecord(entry.name, Buffer.from(entry.data));
+          return record ? [{ ...record, memberId: createHash("sha256").update(archiveId).update("\0")
+            .update(String(entry.index)).update("\0").update(entry.name).digest("hex") }] : [];
+        });
+      } catch {
+        json(res, 422, { error: "Subdivx returned an unsafe or unsupported RAR archive" });
+        return;
+      }
+      if (!files.length) { json(res, 422, { error: "Subdivx RAR contained no supported subtitle files" }); return; }
+      sendSelectedSubtitleZipMember(res, files, body, { language: remote.language, provider: remote.provider });
+      return;
+    }
+    const isZip = subdivx ? archiveKind === "zip" : pathname.endsWith(".zip") || contentType.includes("zip") || /\.zip$/i.test(remote.label);
     if (!isZip) {
       let name = String(remote.label || body.label || path.basename(pathname) || "subtitle.srt").slice(0, 255);
-      if (!/\.(srt|vtt|ass|ssa)$/i.test(name)) {
+      if (!subdivx && !/\.(srt|vtt|ass|ssa)$/i.test(name)) {
         const head = data.toString("utf8", 0, 64).trimStart();
         const extension = head.startsWith("WEBVTT") ? "vtt" : /\[Script Info\]|^Dialogue\s*:/im.test(head) ? "ass" : "srt";
         name = `${name || "subtitle"}.${extension}`;
       }
-      const record = subtitleRecord(name, data);
+      const record = subdivx ? subdivxSubtitleRecord(name, data) : subtitleRecord(name, data);
       if (!record) {
         json(res, 415, { error: `${remote.provider} returned an unsupported subtitle file` });
         return;
@@ -739,7 +863,7 @@ export async function downloadSubtitle(req, res) {
       return;
     }
     let files;
-    try { files = boundedSubtitleZipRecords(zip, data); } catch {
+    try { files = boundedSubtitleZipRecords(zip, data, { subdivx }); } catch {
       json(res, 422, { error: `${remote.provider} returned an unsafe or invalid ZIP` });
       return;
     }

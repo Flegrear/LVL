@@ -50,11 +50,11 @@ export function showExactSubtitleZipChoices({
   const panel = doc.createElement("section");
   panel.className = "subtitle-zip-choice";
   panel.setAttribute("role", "group");
-  panel.setAttribute("aria-label", "Choose a subtitle file from ZIP");
+  panel.setAttribute("aria-label", "Choose a subtitle file from archive");
   const heading = doc.createElement("h3");
   heading.textContent = changedArchive
     ? "Archive changed — choose a subtitle file again"
-    : "Choose a subtitle file from this ZIP";
+    : "Choose a subtitle file from this archive";
   panel.append(heading);
   const description = doc.createElement("p");
   description.textContent = "Select the exact file to import. The archive may contain different languages or episodes.";

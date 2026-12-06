@@ -1,6 +1,7 @@
 // Finding subtitles: languages, web search, files and imports.
 import { parseSubtitle } from "../../shared/subtitles/subtitle-text.js";
 import { verifiedSubtitleStreamReference } from "../../shared/subtitles/subtitle-identity.js";
+import { mediaSourceOwnerKey } from "../../shared/subtitles/subtitle-stream.js";
 import { escapeHtml } from "../ui/ui.js";
 import { normalizeLearningLocale } from "../../shared/settings/language-settings.js";
 import { empty, renderSubtitleWorkspace, state, uiLanguage } from "../../app.js";
@@ -47,6 +48,7 @@ export function syncSubtitleFinderLanguageChips() {
 export function saveSubtitlePreferences(apiKey, baseLanguage = state.baseLanguage, targetLanguage = state.targetLanguage, {
   wyzieKey = state.wyzieKey,
   subsourceKey = state.subsourceKey,
+  subxKey = state.subxKey,
   baseLocale = state.baseLocale,
   targetLocale = state.targetLocale,
   interfaceLanguage = state.interfaceLanguage,
@@ -57,6 +59,7 @@ export function saveSubtitlePreferences(apiKey, baseLanguage = state.baseLanguag
   state.subdlKey = String(apiKey || "").trim();
   state.wyzieKey = String(wyzieKey || "").trim();
   state.subsourceKey = String(subsourceKey || "").trim();
+  state.subxKey = String(subxKey || "").trim();
   state.baseLanguage = String(baseLanguage || "EN").trim().toUpperCase() || "EN";
   state.targetLanguage = String(targetLanguage || "ES").trim().toUpperCase() || "ES";
   if (state.targetLanguage === state.baseLanguage) state.targetLanguage = state.baseLanguage === "EN" ? "ES" : "EN";
@@ -70,6 +73,7 @@ export function saveSubtitlePreferences(apiKey, baseLanguage = state.baseLanguag
   localStorage.setItem("blackline-subdl-key", state.subdlKey);
   localStorage.setItem("blackline-wyzie-key", state.wyzieKey);
   localStorage.setItem("blackline-subsource-key", state.subsourceKey);
+  localStorage.setItem("blackline-subx-key", state.subxKey);
   localStorage.setItem("blackline-base-language", state.baseLanguage);
   localStorage.setItem("blackline-target-language", state.targetLanguage);
   localStorage.setItem("blackline-subdl-languages", subtitleSearchLanguages());
@@ -80,18 +84,48 @@ export function saveSubtitlePreferences(apiKey, baseLanguage = state.baseLanguag
 
 export async function handleSubtitleFiles(files) {
   const sourceAtSelection = state.currentSource;
-  let duplicates = 0;
+  const loadAtSelection = playbackLoadRequestId;
+  const owner = mediaSourceOwnerKey(sourceAtSelection);
+  const current = () => state.currentSource === sourceAtSelection && playbackLoadRequestId === loadAtSelection
+    && mediaSourceOwnerKey(state.currentSource) === owner;
+  if (!owner) throw new Error("Play a video before adding subtitles.");
+  let added = 0, duplicates = 0;
+  const errors = [];
   for (const file of files) {
-    const text = await file.text();
-    // File.text() can finish after the player opens a different episode.
-    // Never attach the old episode's captions to the new current source.
-    if (state.currentSource !== sourceAtSelection) return;
-    const label = file.name.replace(/\.(srt|vtt)$/i, "");
-    const result = addSubtitleText(text, label);
-    if (!result.added) duplicates += 1;
+    if (!current()) return;
+    try {
+      if (!/\.(srt|vtt)$/i.test(file.name)) throw new Error("Choose an .srt or .vtt file.");
+      if (file.size > 8 * 1024 * 1024) throw new Error("Subtitle file exceeds 8 MB.");
+      let text;
+      if (typeof file.arrayBuffer === "function") {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!current()) return;
+        if (bytes.byteLength > 8 * 1024 * 1024) throw new Error("Subtitle file exceeds 8 MB.");
+        if (bytes[0] === 0xff && bytes[1] === 0xfe) text = new TextDecoder("utf-16le").decode(bytes);
+        else if (bytes[0] === 0xfe && bytes[1] === 0xff) text = new TextDecoder("utf-16be").decode(bytes);
+        else {
+          try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+          catch { text = new TextDecoder("windows-1252").decode(bytes); }
+        }
+      } else text = await file.text();
+      if (!current()) return;
+      const label = file.name.replace(/\.(srt|vtt)$/i, "");
+      const result = addSubtitleText(text, label, "", { activate: true });
+      if (result.added) added += 1;
+      else duplicates += 1;
+    } catch (error) {
+      if (!current()) return;
+      errors.push(`${String(file.name).slice(0, 120)}: ${error.message || "Couldn't read subtitle"}`);
+    }
   }
+  if (!current()) return;
   renderSubtitleWorkspace();
-  if (duplicates) $("#media-status").textContent = `${duplicates} duplicate subtitle file${duplicates === 1 ? "" : "s"} skipped`;
+  const message = [added ? `${added} subtitle file${added === 1 ? "" : "s"} added${state.subtitlesVisible ? "" : " (all captions are hidden)"}` : "",
+    duplicates ? `${duplicates} duplicate subtitle file${duplicates === 1 ? "" : "s"} skipped` : "", ...errors].filter(Boolean).join(" · ");
+  const status = $("#subtitle-file-status");
+  if (status) { status.textContent = message; status.classList.toggle("is-error", errors.length > 0); }
+  const mediaStatus = $("#media-status");
+  if (mediaStatus && (duplicates || errors.length)) mediaStatus.textContent = message;
 }
 
 export function addSubtitleText(text, label, language = "", options = {}) {
@@ -100,8 +134,10 @@ export function addSubtitleText(text, label, language = "", options = {}) {
   // An embedded track can have no lines in the part read so far (an opening,
   // a quiet scene); options.allowEmpty adds it anyway and later parts fill it.
   if (!cues.length && !options.allowEmpty) throw new Error("No SRT/VTT cues were found in that subtitle file.");
-  const inferredLanguage = label.match(/(?:^|[._ -])(en|es|fr|de|it|pt|ja|jp|ko|zh)(?:$|[._ -])/i)?.[1] || "";
-  const languageGuess = normalizeTrackLanguage(language) || normalizeTrackLanguage(inferredLanguage) || `T${state.tracks.length + 1}`;
+  const inferredLanguage = label.match(/(?:^|[._ -])(en|es|fr|de|it|pt|ja|jp|ko|zh|eng|spa|esp|jpn|spanish|español|latino|english)(?:$|[._ -])/i)?.[1] || "";
+  const inferredCode = /^(?:esp|spanish|español|latino)$/i.test(inferredLanguage) ? "ES" : /^english$/i.test(inferredLanguage) ? "EN" : inferredLanguage;
+  const knownLanguage = normalizeTrackLanguage(language) || normalizeTrackLanguage(inferredCode);
+  const languageGuess = knownLanguage || `T${state.tracks.length + 1}`;
   const source = state.currentSource ? structuredClone(state.currentSource) : null;
   const sourceTag = source?.sourceTag || label;
   const fingerprint = subtitleFingerprint(cues);
@@ -114,7 +150,7 @@ export function addSubtitleText(text, label, language = "", options = {}) {
   // domain. Embedded windows are stitched by the exact file/stream owner.
   const duplicate = !embedded && cues.length && currentSourceTracks().find((track) => {
     if (track.origin === "embedded") return false;
-    if (String(track.language || "").toUpperCase() !== languageGuess) return false;
+    if (knownLanguage ? String(track.language || "").toUpperCase() !== languageGuess : !/^T\d+$/i.test(track.language) || track.label !== label) return false;
     return (track.fingerprint || subtitleFingerprint(track.cues)) === fingerprint;
   });
   if (duplicate) return { id: duplicate.id, added: false, duplicate: true, track: duplicate };
@@ -124,7 +160,7 @@ export function addSubtitleText(text, label, language = "", options = {}) {
     id,
     label,
     language: languageGuess,
-    visible: isPreferred,
+    visible: Boolean(options.activate) || isPreferred,
     offsetMs: 0,
     syncMode: "constant",
     syncAnchors: [],
@@ -167,6 +203,7 @@ function renderWebSubtitleResults(results) {
   }
   container.innerHTML = results.map((result, index) => {
     const details = subtitleResultPresentation(result, index);
+    const description = result.provider === "Subdivx" ? [String(result.release || "").replace(/\s+/g, " ").slice(0, 240), result.uploader ? `@${result.uploader}` : ""].filter(Boolean).join(" · ") : "";
     return `<div class="tool-result subtitle-result">
     <div class="tool-result-copy subtitle-result-copy">
       <strong>${escapeHtml(details.anime)}${details.season && details.episode ? ` S${details.season} E${details.episode}` : ""}</strong>
@@ -175,7 +212,9 @@ function renderWebSubtitleResults(results) {
         <span><b>SEASON</b>${escapeHtml(details.season || "—")}</span>
         <span><b>EPISODE</b>${escapeHtml(details.episode || "—")}</span>
         <span><b>LANGUAGE</b>${escapeHtml(details.language)}</span>
+        ${Number.isSafeInteger(result.downloads) && result.downloads >= 0 ? `<span><b>DOWNLOADS</b>${escapeHtml(result.downloads.toLocaleString())}</span>` : ""}
       </div>
+      ${description ? `<small>${escapeHtml(description)}</small>` : ""}
     </div>
     <button class="button subtitle-web-import" data-result-index="${index}">ADD</button>
   </div>`; }).join("");
@@ -241,8 +280,20 @@ function subtitleFallbackQueries(primaryQuery) {
   ].map((value) => String(value || "").trim()).filter((value) => value && value.toLowerCase() !== String(primaryQuery || "").toLowerCase()))].slice(0, 5);
 }
 
+function populateSubtitleSourceFilter() {
+  const select = $("#subtitle-source-filter");
+  if (!select) return;
+  const options = [["all", "All sources"], ["opensubtitles", "OpenSubtitles"]];
+  for (const [id, label, key] of [["subdl", "SubDL", state.subdlKey], ["wyzie", "Wyzie", state.wyzieKey], ["subsource", "SubSource", state.subsourceKey], ["subdivx", "Subdivx", state.subxKey]]) {
+    if (String(key || "").trim()) options.push([id, label]);
+  }
+  select.innerHTML = options.map(([id, label]) => `<option value="${id}">${label}</option>`).join("");
+  select.value = "all";
+}
+
 function populateSubtitleSearchFromCurrentSource() {
   const defaults = currentSubtitleSearchDefaults();
+  populateSubtitleSourceFilter();
   $("#subtitle-language").value = subtitleFinderLanguages();
   syncSubtitleFinderLanguageChips();
   $("#subtitle-query").value = defaults.query;
@@ -327,6 +378,7 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
       setToolStatus("#subtitle-web-status", "");
   };
   const apiKey = state.subdlKey;
+  const provider = $("#subtitle-source-filter")?.value || "all";
   const query = $("#subtitle-query").value.trim();
   const selected = parseSubtitleFinderLanguages($("#subtitle-language").value);
   if (!selected) {
@@ -335,6 +387,13 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
     return;
   }
   const language = selected.join(",");
+  if (provider === "subdivx" && !selected.includes("ES")) {
+    state.webSubtitleResults = [];
+    $("#subtitle-web-results").innerHTML = "";
+    setToolStatus("#subtitle-web-provider-status", "Subdivx provides Spanish subtitles. Select Español to search.");
+    setToolStatus("#subtitle-web-status", "");
+    return;
+  }
   if (!auto) {
     localStorage.setItem("lvl-subtitle-finder-languages", language);
     $("#subtitle-language").value = language;
@@ -345,13 +404,16 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
   const episode = Number($("#subtitle-episode").value) || undefined;
   const catalogId = state.currentSource?.catalogId || "";
   setToolStatus("#subtitle-web-status", "Searching for subtitles…");
+  setToolStatus("#subtitle-web-provider-status", "");
   $("#subtitle-web-results").innerHTML = "";
   try {
     const aliases = subtitleFallbackQueries(query);
     const data = await postJson("/api/subtitles/search", {
-      apiKey,
-      wyzieKey: state.wyzieKey,
-      subsourceKey: state.subsourceKey,
+      provider,
+      apiKey: ["all", "subdl"].includes(provider) ? apiKey : undefined,
+      wyzieKey: ["all", "wyzie"].includes(provider) ? state.wyzieKey : undefined,
+      subsourceKey: ["all", "subsource"].includes(provider) ? state.subsourceKey : undefined,
+      subxKey: ["all", "subdivx"].includes(provider) && selected.includes("ES") ? state.subxKey : undefined,
       query,
       aliases,
       releaseQuery: state.currentSource?.fileName || "",
@@ -364,6 +426,11 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
       forceBroad,
     });
     if (!currentSearch()) { discardStaleSearch(); return; }
+    const subxFailure = data.providerFailures?.find?.(failure => failure.provider === "Subdivx");
+    if (subxFailure) setToolStatus("#subtitle-web-provider-status", [401, 403].includes(subxFailure.status) ? "Subdivx: check the API key in Settings." : "Subdivx temporarily unavailable.", true);
+    else if (["all", "subdivx"].includes(provider) && selected.includes("ES") && Array.isArray(data.providers) && !data.providers.includes("Subdivx")) {
+      setToolStatus("#subtitle-web-provider-status", "Add a Subdivx API key in Settings to include its Spanish subtitles.");
+    }
     const sourceName = state.currentSource?.fileName || state.currentSource?.title || "";
     state.webSubtitleResults = (data.results || []).slice().sort((a, b) => subtitleReleaseScore(b, sourceName) - subtitleReleaseScore(a, sourceName));
     webSubtitleResultsSource = sourceAtSearch;
@@ -390,7 +457,11 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
       if (added.length && currentSearch()) setToolStatus("#subtitle-web-status", `Added ${added.map(languageName).join(" and ")} subtitles`);
     }
   } catch (error) {
-    if (currentSearch()) setToolStatus("#subtitle-web-status", error.message, true);
+    if (currentSearch()) {
+      setToolStatus("#subtitle-web-status", error.message, true);
+      const subxFailure = error.data?.providerFailures?.find?.(failure => failure.provider === "Subdivx");
+      if (subxFailure) setToolStatus("#subtitle-web-provider-status", [401, 403].includes(subxFailure.status) ? "Subdivx: check the API key in Settings." : "Subdivx temporarily unavailable.", true);
+    }
     else discardStaleSearch();
   }
 }
@@ -398,6 +469,19 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
 export async function searchWebSubtitles(event) {
   event.preventDefault();
   await performWebSubtitleSearch();
+}
+
+export async function changeSubtitleSourceFilter() {
+  // Retire results and imports before a different provider is selected, even
+  // if the form is temporarily invalid. Changing source never auto-imports.
+  webSubtitleSearchRevision += 1;
+  retireWebSubtitleImports();
+  state.webSubtitleResults = [];
+  webSubtitleResultsSource = null;
+  $("#subtitle-web-results").innerHTML = "";
+  setToolStatus("#subtitle-web-status", "");
+  setToolStatus("#subtitle-web-provider-status", "");
+  if ($("#subtitle-query").value.trim()) await performWebSubtitleSearch();
 }
 
 export async function openSubtitleSearch({ auto = false } = {}) {
@@ -488,6 +572,7 @@ async function importWebSubtitle(index, button = null, { quiet = false } = {}) {
     const label = (data.filename || result.label || "Web subtitle").replace(/\.(srt|vtt)$/i, "");
     const added = addSubtitleText(data.text, label, data.language || result.language, {
       origin: "web",
+      activate: !quiet,
       provider: result.provider || data.provider || "Web",
       release: result.release || result.matchedRelease || result.label || "",
       matchScore: subtitleReleaseScore(result, state.currentSource?.fileName || state.currentSource?.title || ""),

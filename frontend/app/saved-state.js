@@ -954,6 +954,7 @@ function persistentPreferencesSnapshot() {
     subdlKey: String(state.subdlKey || ""),
     wyzieKey: String(state.wyzieKey || ""),
     subsourceKey: String(state.subsourceKey || ""),
+    subxKey: String(state.subxKey || ""),
     baseLanguage: String(state.baseLanguage || "EN"),
     targetLanguage: String(state.targetLanguage || "ES"),
     baseLocale: state.baseLocale,
@@ -1235,6 +1236,7 @@ function mirrorPersistentPreferencesToLocalStorage(preferences) {
   localStorage.setItem("blackline-subdl-key", String(prefs.subdlKey || ""));
   localStorage.setItem("blackline-wyzie-key", String(prefs.wyzieKey || ""));
   localStorage.setItem("blackline-subsource-key", String(prefs.subsourceKey || ""));
+  localStorage.setItem("blackline-subx-key", String(prefs.subxKey || ""));
   localStorage.setItem("blackline-base-language", String(prefs.baseLanguage || "EN"));
   localStorage.setItem("blackline-target-language", String(prefs.targetLanguage || "ES"));
   localStorage.setItem("blackline-base-locale", normalizeLearningLocale(prefs.baseLanguage, prefs.baseLocale));
@@ -1259,6 +1261,7 @@ function applyPersistentAppState(snapshot = {}) {
     state.subdlKey = String(prefs.subdlKey || "");
     state.wyzieKey = String(prefs.wyzieKey || "");
     state.subsourceKey = String(prefs.subsourceKey || "");
+    state.subxKey = String(prefs.subxKey || "");
     state.baseLanguage = String(prefs.baseLanguage || "EN").toUpperCase();
     state.targetLanguage = String(prefs.targetLanguage || "ES").toUpperCase();
     state.baseLocale = normalizeLearningLocale(state.baseLanguage, prefs.baseLocale);

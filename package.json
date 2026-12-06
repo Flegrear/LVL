@@ -1,6 +1,6 @@
 {
   "name": "lvl",
-  "version": "0.4.2",
+  "version": "0.4.21",
   "license": "0BSD",
   "private": true,
   "type": "module",
@@ -21,6 +21,7 @@
     "hangul-romanization": "^1.0.1",
     "kuroshiro": "^1.2.0",
     "kuroshiro-analyzer-kuromoji": "^1.1.0",
+    "node-unrar-js": "2.0.2",
     "pinyin-pro": "^3.29.4",
     "tough-cookie": "6.1.0",
     "webtorrent": "^3.0.21",

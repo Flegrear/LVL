@@ -19,3 +19,7 @@ The source matching a distributed release is identified by its release tag.
 Third-party code, dependencies, runtimes, fonts and extension components
 retain their own licenses and notices. This license declaration does not
 replace their existing copyright, attribution or licensing terms.
+
+The node-unrar-js 2.0.2 dependency contains the UnRAR 6.1.7 decoder.
+See UnRAR-LICENSE.txt alongside this notice for its original license.
+Upstream source: https://www.rarlab.com/rar/unrarsrc-6.1.7.tar.gz

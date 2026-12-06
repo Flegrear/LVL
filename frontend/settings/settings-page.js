@@ -32,12 +32,14 @@ export function renderSettings() {
   const keyInput = $("#settings-subdl-key");
   const wyzieInput = $("#settings-wyzie-key");
   const subsourceInput = $("#settings-subsource-key");
+  const subxInput = $("#settings-subx-key");
   const baseInput = $("#settings-base-language");
   const targetInput = $("#settings-target-language");
   if (!keyInput || !baseInput || !targetInput) return;
   if (document.activeElement !== keyInput) keyInput.value = state.subdlKey;
   if (wyzieInput && document.activeElement !== wyzieInput) wyzieInput.value = state.wyzieKey;
   if (subsourceInput && document.activeElement !== subsourceInput) subsourceInput.value = state.subsourceKey;
+  if (subxInput && document.activeElement !== subxInput) subxInput.value = state.subxKey;
   if (document.activeElement !== baseInput) baseInput.value = state.baseLanguage;
   if (document.activeElement !== targetInput) targetInput.value = state.targetLanguage;
   renderLocaleOptions("#settings-base-locale", baseInput.value, state.baseLocale);
@@ -46,7 +48,7 @@ export function renderSettings() {
   if (interfaceInput && document.activeElement !== interfaceInput) interfaceInput.value = state.interfaceLanguage;
   const stateNode = $("#settings-subdl-state");
   if (stateNode) {
-    const keyed = [state.subdlKey, state.wyzieKey, state.subsourceKey].filter(Boolean).length;
+    const keyed = [state.subdlKey, state.wyzieKey, state.subsourceKey, state.subxKey].filter(Boolean).length;
     stateNode.textContent = t("{count} active", { count: 1 + keyed });
   }
   renderSettingsTabs();

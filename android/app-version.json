@@ -1,11 +1,12 @@
 {
-  "version": "0.3.1",
-  "versionCode": 302,
-  "desktopSourceVersion": "0.4.2",
+  "version": "0.3.11",
+  "versionCode": 303,
+  "desktopSourceVersion": "0.4.21",
   "runtimeGeneration": "android-v1",
   "releaseNotes": [
-    "Add a touch-friendly volume slider with up to 200% gain on supported videos.",
-    "Keep subtitle timing aligned when seeking forward or backward, including while paused.",
-    "Show when automatic subtitle sync is still checking timing."
+    "Find Spanish subtitles through the optional Subdivx (SubX) API key in Settings.",
+    "Choose a subtitle source and see download counts when providers supply them.",
+    "Improve local subtitle imports, including older Spanish text encodings, duplicate handling and visible errors.",
+    "Restrict subtitle download redirects and support bounded ZIP and RAR subtitle extraction."
   ]
 }
