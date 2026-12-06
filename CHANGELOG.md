@@ -1,5 +1,11 @@
 # LVL Changelog
 
+## 0.4.2 — 2026-12-06
+
+- Keep embedded and downloaded subtitles aligned as you seek, pause, or resume, including when two subtitle tracks are visible.
+- Start checking subtitle timing sooner and show when automatic sync is still in progress.
+- Boost volume up to 200% on supported videos. The volume slider now marks its normal-volume midpoint.
+
 ## 0.4.1 — 2026-12-02
 
 - Fix Windows installation and reinstallation when Setup runs from a temporary executable.

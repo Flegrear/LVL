@@ -1,3 +1,44 @@
+/* The original shared gain range has a separate touch row so the timeline
+   and six transport targets keep their full width at the narrowest sizes.
+   Place it between the timeline and the buttons; existing menu anchors stay
+   above the bottom button row. The shared track already has a dim 100% tick. */
+html.phone-player-ui-ready #compat-controls > .phone-player-volume-row {
+  order:-1;
+  display:flex;
+  justify-self:end;
+  align-items:center;
+  gap:8px;
+  width:min(220px,100%);
+  min-width:0;
+}
+html.phone-player-ui-ready .phone-player-volume-row #player-mute {
+  flex:0 0 44px;
+  box-sizing:border-box;
+  width:44px;
+  height:44px;
+  padding:0;
+  touch-action:manipulation;
+}
+html.phone-player-ui-ready .phone-player-volume-row .player-volume {
+  display:flex;
+  flex:1 1 auto;
+  min-width:0;
+  width:auto;
+}
+html.phone-player-ui-ready .phone-player-volume-row #player-volume {
+  height:44px;
+  touch-action:none;
+}
+html.phone-player-ui-ready .phone-player-volume-row #player-volume::-webkit-slider-thumb {
+  width:22px;
+  height:22px;
+  margin-top:-7.5px;
+}
+html.phone-player-ui-ready .phone-player-volume-row #player-volume::-moz-range-thumb {
+  width:18px;
+  height:18px;
+}
+
 /* Loaded after phone.css, opt-in only after installPhonePlayerControls().
    Compact mode is the ordinary portrait player, NEVER fullscreen. */
 @media (hover:none) and (pointer:coarse) and (orientation:portrait) and (max-width:680px) {
@@ -6,6 +47,11 @@
     box-sizing:border-box;
     padding-inline:6px;
     gap:6px;
+  }
+  /* The added touch row should not make the gradient fill a short inline
+     video. Leave enough uncovered video for the existing tap-to-hide gesture. */
+  html.phone-player-ui-ready:not(.phone-player-fullscreen) .video-frame .compat-controls {
+    padding-top:22px;
   }
   html.phone-player-ui-ready .video-frame .player-control-row,
   html.phone-player-ui-ready.android-fullscreen .video-frame .player-control-row {

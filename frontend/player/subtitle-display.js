@@ -12,7 +12,7 @@ import {
   selectSubtitleTrackForCards, subtitleRenderTrackSelection,
 } from "./player-tracks.js";
 import {
-  comparisonCueForTrack, cuePlaybackBounds, getActiveCue, nudgeSubtitleTracks, withSubtitleCueReadPass,
+  cuePlaybackBounds, getActiveCue, nudgeSubtitleTracks, withSubtitleCueReadPass,
 } from "./subtitle-timing.js";
 import { renderSubtitleStyleControls } from "./subtitle-style.js";
 import { noteSubtitleVisibilityIntent } from "./embedded-subtitles.js";
@@ -27,6 +27,7 @@ export let subtitleRenderMemo = { key: "" };
 let lastCueSource = null;
 let lastCueTrack = null;
 let subtitleRenderSkipToken = null;
+let trackSyncCards = null;
 
 export function withSubtitleRenderSkipped(callback) {
   const previous = subtitleRenderSkipToken;
@@ -122,23 +123,17 @@ export function seekTo(ms) {
   renderSubtitles();
 }
 
-function calculateSubtitleRenderCues(visibleTracks, orderedTracks, selectedTrack, active, comparison) {
+function calculateSubtitleRenderCues(orderedTracks, selectedTrack, active) {
   const activeByTrack = new Map();
-  const activeCues = new Map(visibleTracks.map((track) => {
-    const cue = active(track);
-    activeByTrack.set(track, cue);
-    return [track.id, cue];
-  }));
   const activeFor = track => {
-    // A hidden selected track may be both the primary fallback and the
-    // selected cue. Reuse only this synchronous calculation's result.
     if (!activeByTrack.has(track)) activeByTrack.set(track, active(track));
     return activeByTrack.get(track);
   };
-  const primaryTrack = visibleTracks.find((track) => activeCues.get(track.id)) || selectedTrack;
-  const primaryCue = primaryTrack ? activeCues.get(primaryTrack.id) || activeFor(primaryTrack) : null;
-  const rendered = orderedTracks.map((track) => ({ track, cue: comparison(track, primaryTrack, primaryCue, activeByTrack.get(track)) }));
-  const selectedCue = selectedTrack ? activeCues.get(selectedTrack.id) || activeFor(selectedTrack) : null;
+  // Each on-screen line belongs to its own adjusted playback interval.
+  // Nearby comparison lines are useful for learning, not for live captions.
+  // The selected cards track is read separately for pause-after-cue only.
+  const rendered = orderedTracks.map((track) => ({ track, cue: activeFor(track) }));
+  const selectedCue = selectedTrack ? activeFor(selectedTrack) : null;
   return { rendered, selectedCue };
 }
 
@@ -147,6 +142,7 @@ export function renderSubtitles() {
     subtitleRenderSkipToken.consumed = true;
     return;
   }
+  refreshTrackSyncStatuses();
   const overlay = $("#subtitle-overlay");
   if (!state.subtitlesVisible) {
     if (subtitleRenderMemo.key !== "hidden") overlay.innerHTML = "";
@@ -162,13 +158,14 @@ export function renderSubtitles() {
     const bRank = bLanguage === state.baseLanguage ? 0 : bLanguage === state.targetLanguage ? 1 : 2;
     return aRank - bRank;
   });
-  // Only a multi-track comparison can benefit from index reuse. Close the
-  // read pass before pause/telemetry/DOM/romanization can call back into us.
+  // Close the synchronous read pass before pause/telemetry/DOM/romanization
+  // can call back into us. Each track is queried at the same playback clock.
   const { rendered, selectedCue } = visibleTracks.length > 1
-    ? withSubtitleCueReadPass(({ active, comparison }) =>
-      calculateSubtitleRenderCues(visibleTracks, orderedTracks, selectedTrack, active, comparison))
-    : calculateSubtitleRenderCues(visibleTracks, orderedTracks, selectedTrack, getActiveCue, comparisonCueForTrack);
+    ? withSubtitleCueReadPass(({ active }) =>
+      calculateSubtitleRenderCues(orderedTracks, selectedTrack, active))
+    : calculateSubtitleRenderCues(orderedTracks, selectedTrack, getActiveCue);
   if (lastCueSource !== state.currentSource || lastCueTrack !== selectedTrack?.id) {
+    if (lastCueSource !== state.currentSource) subtitleRenderMemo.key = "";
     lastCueSource = state.currentSource;
     lastCueTrack = selectedTrack?.id || null;
     state.lastCueId = null;
@@ -219,6 +216,25 @@ export function trackLanguageName(code) {
   }
 }
 
+// A seek can enter an unverified section without changing the visible cue.
+// Refresh only the existing status controls, never rebuild cards on a frame.
+function refreshTrackSyncStatuses() {
+  if (!trackSyncCards) return;
+  if (trackSyncCards.source !== state.currentSource || trackSyncCards.loadId !== playbackLoadRequestId
+    || trackSyncCards.tracks !== state.tracks) {
+    trackSyncCards = null;
+    return;
+  }
+  for (const entry of trackSyncCards.entries) {
+    const status = trackSyncDisplayState(entry.track);
+    if (status === entry.status || !entry.button.isConnected) continue;
+    entry.status = status;
+    entry.button.textContent = trackSyncSummary(entry.track, status);
+    entry.button.classList.toggle("is-busy", status === "checking");
+    entry.explanation.innerHTML = trackSyncExplanation(entry.track, status);
+  }
+}
+
 // One card per subtitle track: language, name, a switch to show it on the video,
 // its line count and sync state, the track cards are made from, and a manual timing shift.
 export function renderTracks() {
@@ -226,6 +242,7 @@ export function renderTracks() {
   const scopedTracks = preferredSourceTracks();
   const renderedSource = state.currentSource;
   const renderedLoadId = playbackLoadRequestId;
+  trackSyncCards = { source: renderedSource, loadId: renderedLoadId, tracks: state.tracks, entries: [] };
   $("#track-count").textContent = scopedTracks.length;
   if (!scopedTracks.length) {
     list.innerHTML = emptyMarkup({
@@ -241,7 +258,8 @@ export function renderTracks() {
     const label = escapeHtml(track.label);
     const trackShown = track.visible && state.subtitlesVisible;
     const role = state.selectedTrackId === track.id;
-    const syncing = track.audioSync?.status === "syncing" && track.syncSource !== "audio";
+    const status = trackSyncDisplayState(track);
+    const syncing = status === "checking";
     return `<article class="track-card${track.visible ? " is-visible" : ""}" data-track-id="${escapeHtml(track.id)}">
       <div class="track-card-head">
         <span class="track-lang" title="${escapeHtml(trackLanguageName(language))}">${escapeHtml(language)}</span>
@@ -250,8 +268,8 @@ export function renderTracks() {
       </div>
       <div class="track-meta">
         <span class="track-line-count">${track.cues.length.toLocaleString()} lines</span>
-        <button type="button" class="track-sync-state ui-tip-text${syncing ? " is-busy" : ""}" data-ui-tip="${escapeHtml(trackTipId(track))}" aria-describedby="${escapeHtml(trackTipId(track))}">${escapeHtml(trackSyncSummary(track))}</button>
-        <span id="${escapeHtml(trackTipId(track))}" class="ui-tip-content" hidden>${trackSyncExplanation(track)}</span>
+        <button type="button" class="track-sync-state ui-tip-text${syncing ? " is-busy" : ""}" data-ui-tip="${escapeHtml(trackTipId(track))}" aria-describedby="${escapeHtml(trackTipId(track))}">${escapeHtml(trackSyncSummary(track, status))}</button>
+        <span id="${escapeHtml(trackTipId(track))}" class="ui-tip-content" hidden>${trackSyncExplanation(track, status)}</span>
       </div>
       <div class="track-controls">
         <button class="ui-chip track-role" type="button" aria-pressed="${role}" title="Words, phrases and cards come from this track">${role ? `${icon("check")}Used for cards` : "Use for cards"}</button>
@@ -267,6 +285,9 @@ export function renderTracks() {
     const matches = scopedTracks.filter((item) => item.id === card.dataset.trackId);
     if (matches.length !== 1) return;
     const track = matches[0];
+    const button = card.querySelector(".track-sync-state");
+    const explanation = card.querySelector(".ui-tip-content");
+    if (button && explanation) trackSyncCards.entries.push({ track, button, explanation, status: trackSyncDisplayState(track) });
     // The card retains the actual verified cue it offered; neither a later
     // episode with the same title nor a same-file new load may reuse its click.
     const cueReference = track.origin === "embedded"
@@ -307,17 +328,35 @@ function trackTipId(track) {
   return `tip-${String(track?.id || "track").replace(/[^a-zA-Z0-9_-]+/g, "-")}`;
 }
 
+// A model may supply a useful estimate outside the audio that supports it.
+// Only explicit verified playback-time coverage can confirm this section.
+function trackSyncDisplayState(track, atMs = state.currentMs) {
+  if (track?.exactMedia) return "embedded";
+  const sync = track?.audioSync;
+  if (track?.syncSource === "audio" && sync?.status === "synced" && Number.isFinite(atMs)
+    && Array.isArray(sync.verifiedRanges) && sync.verifiedRanges.some(range =>
+      Number.isFinite(range?.fromMs) && Number.isFinite(range?.toMs)
+      && range.fromMs <= atMs && atMs < range.toMs)) return "confirmed";
+  if (sync?.phase === "analysis") return "checking";
+  if (sync?.status === "waiting") return "waiting";
+  if (sync?.status === "syncing") return "checking";
+  if (sync?.status === "failed") return "failed";
+  if (track?.syncSource === "audio" || track?.syncSource === "provisional") return "estimated";
+  if (track?.syncAnchors?.length && !track.syncRejected) return "reference";
+  return "unsynced";
+}
+
 // What a track's sync status means, in plain words (shown on hover, focus or tap).
-function trackSyncExplanation(track) {
+function trackSyncExplanation(track, status = trackSyncDisplayState(track)) {
   const seconds = (ms) => `${(Math.abs(ms) / 1000).toFixed(1)} s`;
   const direction = (ms) => (ms < 0 ? "earlier" : "later");
   const manual = Number(track?.offsetMs || 0);
   const manualNote = manual ? `<p>You also moved it ${seconds(manual)} ${direction(manual)} by hand.</p>` : "";
-  if (track?.exactMedia) return `<strong>Timing from the video file</strong><p>This track is stored inside the video, so it already matches it and isn't changed.</p>${manualNote}`;
+  if (status === "embedded") return "<strong>Timing from the video file</strong><p>This track is stored inside the video, so it already matches it and isn't changed.</p>";
   const offsets = (Array.isArray(track?.syncAnchors) ? track.syncAnchors : []).map((anchor) => Number(anchor?.offsetMs) || 0);
   const low = offsets.length ? Math.min(...offsets) : 0;
   const high = offsets.length ? Math.max(...offsets) : 0;
-  if (track?.syncSource === "audio") {
+  if (status === "confirmed") {
     const shape = track.syncMode === "linear-drift"
       ? `<p>The file runs at a slightly different speed (another frame rate), so the shift changes from ${seconds(low)} to ${seconds(high)} over the episode.</p>`
       : track.syncMode === "piecewise-step"
@@ -326,32 +365,35 @@ function trackSyncExplanation(track) {
     const origin = track.audioSync?.saved
       ? "<p>Saved from an earlier viewing of this episode.</p>"
       : track.audioSync?.windows ? `<p>Measured from ${track.audioSync.windows} stretch${track.audioSync.windows === 1 ? "" : "es"} of audio that already played.</p>` : "";
-    return `<strong>Matched to the speech</strong>${shape}${origin}${manualNote}`;
+    return `<strong>Audio match confirmed in this section</strong>${shape}${origin}<p>Other sections may still use estimated timing.</p>${manualNote}`;
   }
-  if (track?.audioSync?.status === "syncing" && track.syncFollowing && !track.syncRejected) {
-    return `<strong>Following the ${escapeHtml(track.syncFollowing)} track</strong><p>This track isn't matched to the audio yet. Until it is, it follows the timing of the track that is, so both languages stay on screen together.</p>${manualNote}`;
-  }
-  if (track?.audioSync?.status === "waiting") return `<strong>Waiting for audio</strong><p>Audio matching starts when enough playable speech is available. Keep the episode playing, or try a different subtitle release if timing is far off.</p>${manualNote}`;
-  if (track?.audioSync?.status === "syncing") return `<strong>Matching to the speech</strong><p>Checking short stretches of available audio. A match is not guaranteed when subtitles were made for a different release.</p>${manualNote}`;
-  if (track?.audioSync?.status === "failed") return `<strong>Couldn't match the audio</strong><p>Audio may be unavailable or the subtitles may belong to another release. Try a different subtitle file, or use ±0.5 s for small timing errors.</p>${manualNote}`;
-  if (offsets.length && !track?.syncRejected) return `<strong>Lined up with another track</strong><p>Matched line by line to the other subtitle track: ${seconds(low)} ${direction(low)} than the file says.</p>${manualNote}`;
+  const tentative = track?.syncFollowing && !track.syncRejected
+    ? `<p>Timing follows the ${escapeHtml(track.syncFollowing)} track provisionally; this track's speech has not been confirmed here.</p>`
+    : offsets.length
+      ? "<p>The existing timing adjustment is an estimate in this section.</p>"
+      : "<p>The subtitle file's timing has not been confirmed here.</p>";
+  if (status === "waiting") return `<strong>Waiting for audio</strong><p>Audio matching starts when enough playable speech is available.</p>${tentative}${manualNote}`;
+  if (status === "checking") return `<strong>Checking audio</strong><p>Checking short stretches of available speech. A match is not guaranteed when subtitles were made for a different release.</p>${tentative}${manualNote}`;
+  if (status === "failed") return `<strong>Couldn't confirm audio</strong><p>Audio may be unavailable or the subtitles may belong to another release. Try a different subtitle file, or use ±0.5 s for small timing errors.</p>${tentative}${manualNote}`;
+  if (status === "estimated") return `<strong>Timing estimated here</strong><p>This section has not been verified against the current audio.</p>${tentative}${manualNote}`;
+  if (status === "reference") return `<strong>Estimated from another track</strong>${tentative}${manualNote}`;
   return `<strong>Not synced</strong><p>Matching to the speech works for videos played from a torrent; this track keeps the file's own timing. Use ±0.5 s or <kbd>G</kbd> <kbd>H</kbd> to move it.</p>${manualNote}`;
 }
 
-function trackSyncSummary(track) {
+function trackSyncSummary(track, status = trackSyncDisplayState(track)) {
   const seconds = (ms) => `${ms >= 0 ? "+" : "−"}${(Math.abs(ms) / 1000).toFixed(1)} s`;
   const manual = Number(track?.offsetMs || 0);
   const shift = manual ? `, shifted ${seconds(manual)}` : "";
-  if (track?.exactMedia) return "From the video file";
+  if (status === "embedded") return "From the video file";
   const offsets = (Array.isArray(track?.syncAnchors) ? track.syncAnchors : []).map((anchor) => Number(anchor?.offsetMs) || 0);
   const range = offsets.length
     ? (Math.max(...offsets) - Math.min(...offsets) <= 100 ? seconds(offsets[0]) : `${seconds(Math.min(...offsets))} to ${seconds(Math.max(...offsets))}`)
     : "";
-  if (track?.syncSource === "audio") return `Synced to audio ${range}${shift}`;
-  if (track?.audioSync?.status === "syncing" && track?.syncFollowing && !track?.syncRejected) return `Following ${track.syncFollowing}, syncing…${shift}`;
-  if (track?.audioSync?.status === "syncing") return `Syncing to audio…${shift}`;
-  if (track?.audioSync?.status === "waiting") return `Waiting for audio…${shift}`;
-  if (track?.audioSync?.status === "failed") return `Couldn't sync to audio${range ? ` (${range})` : ""}${shift}`;
-  if (offsets.length && !track?.syncRejected) return `Matched to another track ${range}${shift}`;
+  if (status === "confirmed") return `Audio confirmed here${range ? ` ${range}` : ""}${shift}`;
+  if (status === "checking") return `Checking audio…${shift}`;
+  if (status === "waiting") return `Waiting for audio…${shift}`;
+  if (status === "failed") return `Couldn't confirm audio${shift}`;
+  if (status === "estimated") return `Timing estimated here${shift}`;
+  if (status === "reference") return `Estimated from another track${shift}`;
   return manual ? `Shifted ${seconds(manual)}` : "Not synced";
 }

@@ -49,7 +49,7 @@ import {
   isNewSourceFramePending, markPlaybackMotion, openTranscodeAt, playerArrowSeek, playerDurationMs, playerSubtitleSeconds,
   playerWantsMuted, presentedSubtitleSeconds, progressiveBufferEndAroundCurrent, progressTimeAt, recoverPlayback,
   captureRemuxPreferenceIntent, refreshSubtitleClockForInteraction, resumePlayback, revealPlayerControls,
-  schedulePlayerControlsHide, seekPlayerBy, seekPlayerTo, setPlayerLoading, setPlayerMutePreference,
+  schedulePlayerControlsHide, seekPlayerBy, seekPlayerTo, setPlayerLoading, setPlayerMutePreference, setVolumeFromControls,
   showScrubTime, stopRecoveryWatch, syncPlayerSpeed, togglePlayback, transcodeStartAttempt,
   updateCompatControls, updatePlayerPreferenceButtons, watchMediaStatus, wirePlayerSourceButtons,
   wirePlayerVideoEvents, wireSourceFrameGate, usesDesktopPlayerControls,
@@ -1595,9 +1595,7 @@ $("#player-mute").addEventListener("click", () => {
   updateCompatControls();
 });
 $("#player-volume").addEventListener("input", (event) => {
-  video.volume = Math.max(0, Math.min(1, Number(event.target.value) || 0));
-  setPlayerMutePreference(video.volume === 0);
-  updateCompatControls();
+  void setVolumeFromControls(event.target.value);
 });
 // A delegated click must belong to the rows actually rendered for this
 // playback load. A numeric stream index is not a cross-source identity.

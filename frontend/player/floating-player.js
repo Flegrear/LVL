@@ -10,10 +10,11 @@ import {
   absolutePlaybackSeconds, playerDisplaySeconds, playerDurationMs, playerIsPlaying, playerWantsMuted,
   resetRecoveryDisplay, resumePlayback,
   setPlayerMutePreference, stopPlayerLoadingAnimation, suspendPlayerForPopup, togglePlayback,
-  updateCompatControls,
+  setVolumeFromControls, updateCompatControls,
 } from "./player-core.js";
 import { closePlayerPopovers } from "./player-menus.js";
 import { createOverlayEscapeCoordinator } from "./overlay-escape.js";
+import { renderPlayerVolume } from "./browser-media.js";
 import { seekTo } from "./subtitle-display.js";
 import { sourceVideoQuality } from "./video-quality-intent.js";
 import { playbackLoadRequestId, playLibraryEpisode } from "./torrent-playback.js";
@@ -139,8 +140,7 @@ export function updateFloatingControls() {
     mute.classList.toggle("is-muted", playerWantsMuted() || video.volume === 0);
     mute.setAttribute("aria-label", playerWantsMuted() || video.volume === 0 ? "Unmute" : "Mute");
   }
-  const volume = $("#floating-player-volume");
-  if (volume) volume.value = String(playerWantsMuted() ? 0 : video.volume);
+  renderPlayerVolume($("#floating-player-volume"), video, playerWantsMuted());
   const progress = $("#floating-player-progress");
   const durationMs = playerDurationMs();
   const elapsed = playerDisplaySeconds();
@@ -697,10 +697,7 @@ export function wireFloatingPlayer() {
     updateFloatingControls();
   });
   $("#floating-player-volume")?.addEventListener("input", (event) => {
-    video.volume = Math.max(0, Math.min(1, Number(event.target.value) || 0));
-    setPlayerMutePreference(video.volume === 0);
-    updateCompatControls();
-    updateFloatingControls();
+    void setVolumeFromControls(event.target.value);
   });
   const floatingProgress = $("#floating-player-progress");
   floatingProgress?.addEventListener("pointerdown", () => { floatingSeekScrubbing = true; });

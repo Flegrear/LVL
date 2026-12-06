@@ -385,3 +385,98 @@ async function selectAutomaticPlaybackWithCapabilities({
     clearTimeout(capabilityTimer);
   }
 }
+const playerVolumeStates = new WeakMap();
+let volumeBoostCurve;
+
+function boostCurve() {
+  volumeBoostCurve ??= Float32Array.from({ length: 8193 }, (_, index) => {
+    const sample = 4 * index / 8192 - 2;
+    const level = Math.abs(sample);
+    return Math.sign(sample) * (level <= 0.7 ? level : 0.7 + 0.25 * Math.tanh((level - 0.7) / 0.25));
+  });
+  return volumeBoostCurve;
+}
+
+function applyPlayerBoost(graph, percent) {
+  const boosted = percent > 100;
+  // The shaper sees half-scale input so it can soft-limit the full +/-2 range.
+  // A null curve passes standard playback through without peak processing.
+  graph.gain.gain.value = boosted ? percent / 200 : 1;
+  if (graph.boosted !== boosted) {
+    graph.shaper.curve = boosted ? boostCurve() : null;
+    graph.boosted = boosted;
+  }
+}
+
+async function startPlayerBoost(media, state) {
+  const view = media.ownerDocument?.defaultView;
+  const Context = view?.AudioContext || view?.webkitAudioContext;
+  if (!Context) return null;
+  let context;
+  try {
+    const src = media.src || media.currentSrc;
+    const base = media.ownerDocument.baseURI;
+    if (src && new URL(src, base).origin !== new URL(base).origin) return null;
+    context = new Context();
+    await context.resume();
+    // Keep the native audio path if the browser declined to start Web Audio
+    // or the slider moved back before the context became ready.
+    if (context.state !== "running" || state.requested <= 100) {
+      void context.close().catch(() => {});
+      return null;
+    }
+    const graph = { gain: context.createGain(), shaper: context.createWaveShaper(), boosted: false };
+    applyPlayerBoost(graph, state.requested);
+    graph.gain.connect(graph.shaper);
+    graph.shaper.connect(context.destination);
+    context.createMediaElementSource(media).connect(graph.gain);
+    return graph;
+  } catch {
+    if (context) void context.close().catch(() => {});
+    return null;
+  }
+}
+
+export function getPlayerVolumePercent(media) {
+  const native = Math.round(media.volume * 100);
+  return native === 100 ? Math.max(native, playerVolumeStates.get(media)?.requested ?? native) : native;
+}
+
+export async function setPlayerVolumePercent(media, value) {
+  const percent = Math.max(0, Math.min(200, Math.round(Number(value) || 0)));
+  let state = playerVolumeStates.get(media);
+  if (!state && percent > 100) {
+    state = { requested: percent, graph: null, pending: null };
+    playerVolumeStates.set(media, state);
+  }
+  if (state) state.requested = percent;
+  media.volume = Math.min(percent, 100) / 100;
+  if (state?.graph) applyPlayerBoost(state.graph, percent);
+  if (percent <= 100 || state.graph) return true;
+
+  state.pending ??= startPlayerBoost(media, state).then(graph => {
+    state.graph = graph;
+    state.pending = null;
+    return graph;
+  });
+  const graph = await state.pending;
+  if (state.requested <= 100) return true;
+  if (!graph) {
+    state.requested = 100;
+    return false;
+  }
+  applyPlayerBoost(graph, state.requested);
+  return true;
+}
+
+export function renderPlayerVolume(input, media, muted) {
+  if (!input) return;
+  const percent = muted ? 0 : getPlayerVolumePercent(media);
+  const value = String(percent);
+  if (input.value !== value) input.value = value;
+  const valueText = percent > 100 ? `${value}% boost` : `${value}%`;
+  if (input.getAttribute("aria-valuetext") !== valueText) {
+    input.setAttribute("aria-valuetext", valueText);
+    input.style.setProperty("--volume-fill", `${percent / 2}%`);
+  }
+}

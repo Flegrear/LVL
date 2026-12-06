@@ -446,7 +446,9 @@ export function estimateSpeechOffset({ activity, activityStartMs, cues, frameMs 
   result.durationMs = frames * frameMs;
   if (peaks.length) peaks[0].offsetMs = offsetMs;
   result.peaks = peaks;
-  const enoughSignal = result.speechRatio >= 0.05 && result.cueCount >= 6;
+  // A dense wall of activity is as uninformative as silence. Require both
+  // active and quiet frames and enough separate dialogue cues to correlate.
+  const enoughSignal = result.speechRatio >= 0.05 && result.speechRatio <= 0.95 && result.cueCount >= 6;
   // strong: trustworthy on its own. confident: worth using when another window agrees.
   result.strong = enoughSignal && result.correlation >= 0.45 && result.peakRatio >= 1.35;
   result.confident = enoughSignal && result.correlation >= 0.2;
@@ -485,41 +487,49 @@ function cutBetween(cues, fromMs, toMs) {
 /**
  * Turns window estimates into a sync model: { mode: "constant" | "linear-drift" | "piecewise-step",
  * anchors: [{ atMs, offsetMs, confidence, untilMs? }] } (atMs in subtitle time), or null.
- * A strong window stands on its own. A weaker one counts only when one of its best matches agrees
- * with another window (their top match, or the line through strong windows): two windows agreeing
- * by chance on an offset within ±2 minutes is very unlikely, one window alone can be fooled.
+ * A strong window is a candidate, never a global model by itself. A weaker one counts
+ * only when one of its best matches agrees with another independent window.
+ * The evidence metadata separates a candidate cut from a verified timing model.
  */
 export function syncModelFromEstimates(estimates, { cues = [], agreeMs = 300 } = {}) {
   const windows = (estimates || []).filter((item) => item?.confident && Array.isArray(item.peaks) && item.peaks.length);
+  const span = (item) => {
+    const center = Number.isFinite(item.videoCenterMs) ? item.videoCenterMs : Number(item.atMs) + Number(item.offsetMs);
+    const duration = Number(item.durationMs) || 90_000;
+    return [center - duration / 2, center + duration / 2];
+  };
+  const independent = (a, b) => {
+    const [aStart, aEnd] = span(a);
+    const [bStart, bEnd] = span(b);
+    return aEnd <= bStart || bEnd <= aStart;
+  };
   const place = (item, offsetMs, confidence, strong) => ({
     atMs: Math.round((Number.isFinite(item.videoCenterMs) ? item.videoCenterMs : Number(item.atMs) + Number(item.offsetMs)) - offsetMs),
     offsetMs,
     confidence,
     strong,
+    videoCenterMs: (span(item)[0] + span(item)[1]) / 2,
+    durationMs: span(item)[1] - span(item)[0],
   });
   const strongPicks = windows.filter((item) => item.strong).map((item) => place(item, item.peaks[0].offsetMs, item.peaks[0].score, true));
-  const predicted = (centerMs) => {
+  const predicted = (item) => {
     if (strongPicks.length < 2) return [];
-    const sorted = strongPicks.slice().sort((a, b) => a.atMs - b.atMs);
+    const centerMs = item.videoCenterMs;
+    const sorted = strongPicks.filter((pick) => independent(item, pick))
+      .sort((a, b) => a.videoCenterMs - b.videoCenterMs);
     const values = [];
-    for (let index = 1; index < sorted.length; index += 1) {
-      const left = sorted[index - 1];
-      const right = sorted[index];
-      const leftCenter = left.atMs + left.offsetMs;
-      const rightCenter = right.atMs + right.offsetMs;
-      if (centerMs < leftCenter || centerMs > rightCenter) continue;
-      const ratio = (centerMs - leftCenter) / Math.max(1, rightCenter - leftCenter);
-      values.push(left.offsetMs + (right.offsetMs - left.offsetMs) * ratio);
+    for (const left of sorted) {
+      for (const right of sorted) {
+        const leftCenter = left.videoCenterMs;
+        const rightCenter = right.videoCenterMs;
+        if (leftCenter >= centerMs || rightCenter <= centerMs || !independent(left, right)) continue;
+        const ratio = (centerMs - leftCenter) / (rightCenter - leftCenter);
+        values.push(left.offsetMs + (right.offsetMs - left.offsetMs) * ratio);
+      }
     }
     return values;
   };
   let anchors = [...strongPicks];
-  const span = (item) => [Number(item.videoCenterMs) - (item.durationMs || 90_000) / 2, Number(item.videoCenterMs) + (item.durationMs || 90_000) / 2];
-  const independent = (a, b) => {
-    const [aStart, aEnd] = span(a);
-    const [bStart, bEnd] = span(b);
-    return aEnd <= bStart || bEnd <= aStart; // overlapping windows share audio: not separate evidence
-  };
   for (const item of windows) {
     if (item.strong) continue;
     // Another weak window only vouches when one of the two stands out clearly (z ≥ 3.8): two
@@ -528,7 +538,7 @@ export function syncModelFromEstimates(estimates, { cues = [], agreeMs = 300 } =
       ...windows.filter((other) => other !== item && other.strong && independent(item, other)).map((other) => other.peaks[0].offsetMs),
       ...windows.filter((other) => other !== item && !other.strong && independent(item, other) && Math.max(Number(item.zScore) || 0, Number(other.zScore) || 0) >= 3.8)
         .map((other) => other.peaks[0].offsetMs),
-      ...predicted(item.videoCenterMs),
+      ...predicted(item),
     ];
     const top = item.peaks[0].score;
     const candidate = item.peaks.slice(0, 3)
@@ -536,8 +546,15 @@ export function syncModelFromEstimates(estimates, { cues = [], agreeMs = 300 } =
       .sort((a, b) => b.score - a.score)[0];
     if (candidate) anchors.push(place(item, candidate.offsetMs, candidate.score, false));
   }
+  // Select a maximal set of disjoint audio intervals before counting evidence
+  // or fitting a slope. Repeated/overlapping requests cannot manufacture support.
+  const independentPicks = [];
+  for (const anchor of anchors.slice().sort((a, b) => span(a)[1] - span(b)[1] || b.confidence - a.confidence)) {
+    if (!independentPicks.length || independent(independentPicks.at(-1), anchor)) independentPicks.push(anchor);
+  }
+  anchors = independentPicks;
   anchors.sort((a, b) => a.atMs - b.atMs);
-  if (!anchors.length) return null;
+  if (anchors.length < 2) return null;
   if (anchors.length >= 3) {
     anchors = anchors.filter((anchor, index) => {
       const neighbours = [anchors[index - 1], anchors[index + 1]].filter(Boolean);
@@ -546,13 +563,25 @@ export function syncModelFromEstimates(estimates, { cues = [], agreeMs = 300 } =
       return agrees || !neighboursAgree;
     });
   }
+  if (anchors.length < 2) return null;
+  const centers = anchors.map((anchor) => anchor.videoCenterMs);
+  const evidence = {
+    windows: anchors.length,
+    strongWindows: anchors.filter((anchor) => anchor.strong).length,
+    spanMs: Math.max(...centers) - Math.min(...centers),
+    score: anchors.reduce((sum, anchor) => sum + anchor.confidence, 0),
+    ranges: anchors.map((anchor) => ({ startMs: span(anchor)[0], endMs: span(anchor)[1],
+      offsetMs: anchor.offsetMs, confidence: anchor.confidence, strong: anchor.strong }))
+      .sort((a, b) => a.startMs - b.startMs),
+  };
+  if (evidence.spanMs < 45_000) return null;
   const weighted = anchors.map((anchor) => ({ ...anchor, weight: Math.max(0.05, anchor.confidence) }));
-  anchors = anchors.map(({ strong, ...anchor }) => anchor);
+  anchors = anchors.map(({ strong, videoCenterMs, durationMs, ...anchor }) => anchor);
   const offsets = anchors.map((anchor) => anchor.offsetMs);
   if (Math.max(...offsets) - Math.min(...offsets) <= 300) {
-    return { mode: "constant", anchors: [{ atMs: anchors[Math.floor(anchors.length / 2)].atMs, offsetMs: weightedMedian(weighted), confidence: Math.max(...anchors.map((anchor) => anchor.confidence)) }] };
+    return { mode: "constant", evidence, verified: true, anchors: [{ atMs: anchors[Math.floor(anchors.length / 2)].atMs, offsetMs: weightedMedian(weighted), confidence: Math.max(...anchors.map((anchor) => anchor.confidence)) }] };
   }
-  if (anchors.length >= 3) {
+  if (anchors.length >= 3 && evidence.spanMs >= 180_000) {
     // Frame-rate drift: offsets on one straight line.
     const total = weighted.reduce((sum, item) => sum + item.weight, 0);
     const meanT = weighted.reduce((sum, item) => sum + item.weight * item.atMs, 0) / total;
@@ -566,6 +595,7 @@ export function syncModelFromEstimates(estimates, { cues = [], agreeMs = 300 } =
       const last = anchors.at(-1).atMs;
       return {
         mode: "linear-drift",
+        evidence, verified: true,
         anchors: [first, last].map((atMs) => ({ atMs, offsetMs: Math.round(meanO + slope * (atMs - meanT)), confidence: Math.min(...anchors.map((anchor) => anchor.confidence)) })),
       };
     }
@@ -584,6 +614,8 @@ export function syncModelFromEstimates(estimates, { cues = [], agreeMs = 300 } =
   }
   return {
     mode: "piecewise-step",
+    evidence: { ...evidence, segmentWindows: segments.map((segment) => segment.members.length) },
+    verified: segments.every((segment) => segment.members.length >= 2),
     anchors: segments.map((segment, index) => ({
       atMs: Math.round((segment.firstAtMs + segment.lastAtMs) / 2),
       offsetMs: segment.offsetMs,
@@ -706,6 +738,14 @@ export function refineCutBoundary(coverage, cues, { fromMs, toMs, beforeOffsetMs
     }
   }
   if (bestIndex === 0 || bestIndex === scored.length) return null;
+  // A numerical change point exists even in random noise. Require sustained
+  // evidence on both sides rather than accepting a single lucky line.
+  const before = scored.slice(0, bestIndex);
+  const after = scored.slice(bestIndex);
+  const supports = (items, sign) => items.length >= 3
+    && items.filter((item) => sign * item.diff > 0).length >= Math.ceil(items.length * 0.6)
+    && items.reduce((sum, item) => sum + sign * item.diff, 0) / items.length >= 10;
+  if (!supports(before, -1) || !supports(after, 1)) return null;
   const left = scored[bestIndex - 1].cue;
   const right = scored[bestIndex].cue;
   return Math.round((Number(left.endMs) + Number(right.startMs)) / 2);
@@ -750,8 +790,21 @@ export function syncTrackToSpeech(windows, cues, { searchMs = 120_000, cache = n
     && item?.activity?.length).map((item) => ({
       item, fingerprint: hashInput(item.activity),
     }));
+  // Alternate frame rates cannot become verified until three independent
+  // windows cover a meaningful baseline. Avoid eleven FFT searches while the
+  // first short, already playable stretch is being collected.
+  let lastEnd = -Infinity;
+  const disjoint = [];
+  for (const { item } of windowsWithKeys.slice().sort((a, b) =>
+    a.item.startMs + a.item.activity.length * SPEECH_FRAME_MS - b.item.startMs - b.item.activity.length * SPEECH_FRAME_MS)) {
+    const end = item.startMs + item.activity.length * SPEECH_FRAME_MS;
+    if (item.startMs < lastEnd) continue;
+    disjoint.push((item.startMs + end) / 2);
+    lastEnd = end;
+  }
+  const canTryRate = disjoint.length >= 3 && disjoint.at(-1) - disjoint[0] >= 180_000;
   const fits = [];
-  for (const scale of FRAME_RATE_SCALES) {
+  for (const scale of canTryRate ? FRAME_RATE_SCALES : [1]) {
     const scaled = scaledCues(cues, scale);
     const estimates = windowsWithKeys.map(({ item, fingerprint }) => {
       const key = `${item.startMs}:${item.activity.length}:${fingerprint}:${cueKey}:${searchMs}:${scale}`;
@@ -765,9 +818,24 @@ export function syncTrackToSpeech(windows, cues, { searchMs = 120_000, cache = n
     });
     const model = syncModelFromEstimates(estimates, { cues: scaled });
     // A frame-rate fix must explain every window with one offset; anything else is not that.
-    if (!model || (scale !== 1 && model.mode !== "constant")) continue;
-    const score = estimates.filter((item) => item.confident)
-      .reduce((sum, item) => sum + (model.anchors.some((anchor) => Math.abs(anchor.offsetMs - item.peaks[0].offsetMs) <= 300) ? item.peaks[0].score : 0), 0);
+    if (!model || (scale !== 1 && (model.mode !== "constant"
+      || model.evidence.windows < 3 || model.evidence.spanMs < 180_000
+      || model.evidence.strongWindows < 1))) continue;
+    // Prefer the ordinary timing model unless a rate hypothesis explains
+    // independently separated evidence. A short intro cannot establish rate.
+    if (scale === 1 && model.mode === "piecewise-step" && model.anchors.length > 1) {
+      const coverage = mergeActivity(windows);
+      model.anchors = model.anchors.map((anchor, index) => {
+        const next = model.anchors[index + 1];
+        if (!next) return anchor;
+        const boundary = refineCutBoundary(coverage, cues, { fromMs: anchor.atMs, toMs: next.atMs, beforeOffsetMs: anchor.offsetMs, afterOffsetMs: next.offsetMs });
+        return boundary === null ? anchor : { ...anchor, untilMs: boundary, located: true };
+      });
+      model.verified = model.verified || (model.evidence.windows >= 3
+        && model.anchors.slice(0, -1).every((anchor) => anchor.located));
+    }
+    if (!model.verified) continue;
+    const score = model.evidence.score;
     fits.push({ scale, model, score });
     // Two apparently strong unscaled windows can also fit an alternate frame
     // rate. Evaluate all known ratios before declaring the unscaled candidate
@@ -783,15 +851,6 @@ export function syncTrackToSpeech(windows, cues, { searchMs = 120_000, cache = n
     || (plain.model.mode !== "constant" && best.score >= plain.score * 0.9));
   if (!useScaled) {
     const model = plain.model;
-    if (model.mode === "piecewise-step" && model.anchors.length > 1) {
-      const coverage = mergeActivity(windows);
-      model.anchors = model.anchors.map((anchor, index) => {
-        const next = model.anchors[index + 1];
-        if (!next) return anchor;
-        const boundary = refineCutBoundary(coverage, cues, { fromMs: anchor.atMs, toMs: next.atMs, beforeOffsetMs: anchor.offsetMs, afterOffsetMs: next.offsetMs });
-        return boundary === null ? anchor : { ...anchor, untilMs: boundary, located: true };
-      });
-    }
     return { model, scale: 1 };
   }
   const b = best.model.anchors[0].offsetMs;
@@ -803,6 +862,7 @@ export function syncTrackToSpeech(windows, cues, { searchMs = 120_000, cache = n
     scale: best.scale,
     model: {
       mode: "linear-drift",
+      verified: true, evidence: best.model.evidence,
       anchors: [first, last].map((atMs) => ({ atMs, offsetMs: Math.round(atMs * (best.scale - 1) + b), confidence: best.model.anchors[0].confidence })),
     },
   };

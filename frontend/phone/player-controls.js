@@ -64,6 +64,28 @@ function nodeInside(target, nodes) {
   return nodes.some((node) => node && (node === target || node.contains?.(target)));
 }
 
+// Move the original mute and volume controls together out of the constrained
+// transport row. The same nodes, state and app.js handlers serve both layouts.
+// In particular, native fullscreen must not park the slider in its hidden More panel.
+function mountPhoneVolumeRow(doc, controls, row) {
+  const mute = doc.getElementById("player-mute");
+  const volume = doc.getElementById("player-volume")?.parentElement;
+  if (!row || mute?.parentElement !== row || volume?.parentElement !== row
+      || !volume.classList.contains("player-volume")) return null;
+  const after = volume.nextElementSibling;
+  const group = doc.createElement("div");
+  group.id = "phone-player-volume-row";
+  group.className = "phone-player-volume-row";
+  controls.append(group);
+  group.append(mute, volume);
+  return () => {
+    const anchor = after?.parentElement === row ? after : null;
+    row.insertBefore(mute, anchor);
+    row.insertBefore(volume, anchor);
+    group.remove();
+  };
+}
+
 /**
  * Install once after the actual player DOM exists.
  *
@@ -98,6 +120,7 @@ export function installPhonePlayerControls({
   const timeParent = time?.parentElement;
   const timeOriginalNextSibling = time?.nextSibling ?? null;
   const timeOriginalIndex = timeParent ? [...(timeParent.childNodes || timeParent.children || [])].indexOf(time) : -1;
+  const restoreVolumeRow = mountPhoneVolumeRow(doc, controls, row);
   const originalRowChildren = row ? [...row.children] : [];
   let rowInFullscreen = false;
   const manager = doc.getElementById("player-subtitle-dialog");
@@ -501,6 +524,7 @@ export function installPhonePlayerControls({
       for (const type of ["popstate", "hashchange", "pagehide"]) win.removeEventListener(type, onNavigate);
       observer?.disconnect();
       restoreRow();
+      restoreVolumeRow?.();
       root?.classList.remove("phone-player-ui-ready");
       root?.classList.remove("phone-player-fullscreen");
       disposed = true;

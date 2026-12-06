@@ -34,14 +34,14 @@ import { playbackIntentOwner } from "./playback-intent.js";
 import { remuxMseCacheAllowed } from "../settings/storage-settings.js";
 import { remuxPreferenceIntentMatches } from "./remux-preference-intent.js";
 import { transcodeQuery, transcodeVideoRoute } from "./player-tracks.js";
-import { automaticVideoHdrRisk } from "./browser-media.js";
+import { automaticVideoHdrRisk, renderPlayerVolume, setPlayerVolumePercent } from "./browser-media.js";
 import { audioOutputMode } from "./player-menus.js";
 import { renderSubtitles, subtitleRenderMemo } from "./subtitle-display.js";
 import { refreshSubtitleTimelineFits } from "./subtitle-timing.js";
 import { loadMoreEmbeddedSubtitles } from "./embedded-subtitles.js";
 import { decodeBase64Bytes, scheduleAudioSync } from "./audio-sync.js";
 import { episodeTimelineRanges, refreshEpisodeSkipOptions, renderEpisodeTimelineSegments } from "./episode-skips.js";
-import { floatingDesktopPending, floatingDesktopWindow } from "./floating-player.js";
+import { floatingDesktopPending, floatingDesktopWindow, updateFloatingControls } from "./floating-player.js";
 import { playbackLoadRequestId, playLibraryEpisode, watchPendingSelection, currentTorrentRetry, currentWatchRetry, automaticRecoverySources } from "./torrent-playback.js";
 import { updateChapterButtons, watchCatalogIdFor } from "../watch/watch-page.js";
 import { recordWatchProgress } from "../watch/watched-status.js";
@@ -2080,9 +2080,7 @@ export function updateCompatControls(forcePaint = false) {
   const muteLabel = muted ? "Unmute" : "Mute";
   if (mute?.getAttribute?.("aria-label") !== muteLabel) mute?.setAttribute("aria-label", muteLabel);
   if (mute?.getAttribute?.("data-tooltip") !== muteLabel) mute?.setAttribute("data-tooltip", muteLabel);
-  const volume = $("#player-volume");
-  const volumeValue = String(muted ? 0 : video.volume);
-  if (volume.value !== volumeValue) volume.value = volumeValue;
+  renderPlayerVolume($("#player-volume"), video, muted);
 }
 
 export function updatePlayerPreferenceButtons() {
@@ -2233,6 +2231,9 @@ function openIndexedSeekAt(target, { wasPlaying = !video.paused } = {}) {
       hideLoadingForBufferedSeek();
       schedulePresentedSubtitleFrame();
       updateCompatControls();
+      // Muted indexed preroll can finish paused without another playing or
+      // timeupdate event. Check speech coverage at the accepted movie position.
+      if (typeof audioSync !== "undefined" && audioSync.key) scheduleAudioSync(400);
       if (resume && video.paused) {
         const ownsResume = preparedPlayOwnerCurrent(source, context, loadId,
           () => indexedPlaybackOwner === owner && video.dataset.indexed === "1");
@@ -2449,6 +2450,9 @@ function openProgressiveSeekAt(target, { wasPlaying = !video.paused } = {}) {
     renderSubtitles();
     schedulePresentedSubtitleFrame();
     updateCompatControls();
+    // Like a native or warm seek, a verified standalone GOP can end paused.
+    // The scheduler deduplicates an already queued check for this position.
+    if (typeof audioSync !== "undefined" && audioSync.key) scheduleAudioSync(400);
     if (!pending.wasPlaying) pauseWithReason(video, "progressive-frame-paused-intent");
     else if (video.paused) {
       const ownsResume = preparedPlayOwnerCurrent(source, transcode, loadId, ownsProgressive);
@@ -3057,6 +3061,19 @@ export function setPlayerMutePreference(muted) {
     remuxMseWarmSeek.wantedMuted = Boolean(muted);
     video.muted = true;
   } else video.muted = Boolean(muted);
+}
+
+export async function setVolumeFromControls(value) {
+  const percent = Number(value);
+  const applied = setPlayerVolumePercent(video, percent);
+  setPlayerMutePreference(percent === 0);
+  updateCompatControls();
+  updateFloatingControls();
+  if (!await applied) {
+    updateCompatControls();
+    updateFloatingControls();
+    toast("Volume boost is unavailable for this video");
+  }
 }
 
 // Caption time follows the frame actually presented, not an HTMLMediaElement
@@ -4378,8 +4395,7 @@ export function wirePlayerVideoEvents() {
     const seconds = Number(event.detail?.seconds);
     if (!Number.isFinite(seconds) || seconds < 0
       || !state.currentSource || !frame.classList.contains("has-video")) return;
-    event.preventDefault();
-    seekPlayerTo(seconds);
+    if (seekPlayerTo(seconds)) event.preventDefault();
   });
   // Detect tab hide/show even when Chromium throttles both video callbacks
   // and interval timers for the entire background interval.

@@ -418,8 +418,8 @@ html.lvl-android .library-save-notice__dismiss:hover { background:transparent; c
    rail is alongside it. Viewport-only breakpoints missed narrow desktops. */
 @container watch-player-main (max-width:900px) {
   .player-control-row { flex-wrap:wrap; row-gap:6px; gap:5px; }
-  .player-control-row .player-now-playing,
-  .player-control-row .player-volume { display:none; }
+  .player-control-row .player-now-playing { display:none; }
+  .player-control-row .player-volume { width:100px; }
   .player-control-row .compat-time { min-width:0; }
 }
 @container watch-player-main (max-width:620px) {
@@ -549,8 +549,8 @@ html:not(.lvl-android) .watch-chapters__summary {
 @media (min-width:1181px) and (max-width:1500px) {
   /* A sidebar reduces video width; its controls must still fit without
      extending over the chapter panel. The full metadata stays in the title. */
-  .watch-player-layout.has-chapters:not(.is-theater) .player-control-row .player-now-playing,
-  .watch-player-layout.has-chapters:not(.is-theater) .player-control-row .player-volume { display:none; }
+  .watch-player-layout.has-chapters:not(.is-theater) .player-control-row .player-now-playing { display:none; }
+  .watch-player-layout.has-chapters:not(.is-theater) .player-control-row .player-volume { width:100px; }
   .watch-player-layout.has-chapters:not(.is-theater) .player-control-row { gap:5px; }
 }
 @media (max-width:680px) {
@@ -599,7 +599,31 @@ html:not(.lvl-android) .watch-chapters__summary {
 .player-tool { position:relative; flex:0 0 auto; width:34px; height:34px; display:grid; place-items:center; border:0; border-radius:50%; background:rgba(18,18,18,.74); color:#e8e8e8; padding:0; cursor:pointer; font:700 8px/1 var(--font-mono); letter-spacing:.04em; backdrop-filter:blur(8px); }
 .player-tool:hover, .player-tool.is-active { background:#fff; color:#000; }
 .player-tool:disabled { opacity:.28; cursor:not-allowed; }
-.player-volume { width:74px; accent-color:#fff; }
+.player-volume { display:flex; flex:none; width:124px; }
+.volume-gain-slider {
+  --volume-fill:50%;
+  --volume-normal-fill:min(50%,var(--volume-fill));
+  --volume-boost-fill:max(50%,var(--volume-fill));
+  --volume-tick:rgba(0,0,0,.5);
+  --volume-track:
+    linear-gradient(var(--volume-tick),var(--volume-tick)) center / 2px 100% no-repeat,
+    linear-gradient(to right,#fff 0 var(--volume-normal-fill),#555 var(--volume-normal-fill) 50%,#ffce70 50% var(--volume-boost-fill),#775a31 var(--volume-boost-fill) 100%);
+  appearance:none;
+  width:100%;
+  min-width:0;
+  height:22px;
+  margin:0;
+  padding:0;
+  background:transparent;
+  cursor:pointer;
+}
+.volume-gain-slider::-webkit-slider-runnable-track { height:7px; border-radius:4px; background:var(--volume-track); }
+.volume-gain-slider::-moz-range-track { height:7px; border-radius:4px; background:var(--volume-track); }
+.volume-gain-slider::-webkit-slider-thumb { appearance:none; width:17px; height:17px; margin-top:-5px; border:2px solid #222; border-radius:50%; background:#fff; }
+.volume-gain-slider::-moz-range-thumb { width:13px; height:13px; border:2px solid #222; border-radius:50%; background:#fff; }
+@media (forced-colors:active) {
+  .volume-gain-slider { appearance:auto; }
+}
 .player-buffered { display:none; }
 .player-transfer-stats { position:relative; display:inline-flex; align-items:center; gap:7px; color:#b4b4b4; font:500 11px/1.2 var(--font-sans); white-space:nowrap; cursor:default; }
 .player-transfer-stats[hidden] { display:none; }

@@ -1,11 +1,11 @@
 {
-  "version": "0.3.0",
-  "versionCode": 301,
-  "desktopSourceVersion": "0.4.1",
+  "version": "0.3.1",
+  "versionCode": 302,
+  "desktopSourceVersion": "0.4.2",
   "runtimeGeneration": "android-v1",
   "releaseNotes": [
-    "Preserve the selected original video quality across playback route changes.",
-    "Reuse subtitle timing and layout calculations during playback.",
-    "Update playback session ownership and seek recovery."
+    "Add a touch-friendly volume slider with up to 200% gain on supported videos.",
+    "Keep subtitle timing aligned when seeking forward or backward, including while paused.",
+    "Show when automatic subtitle sync is still checking timing."
   ]
 }

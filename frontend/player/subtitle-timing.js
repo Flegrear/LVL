@@ -67,6 +67,8 @@ export function withSubtitleCueReadPass(callback) {
   }));
 }
 
+// Nearby comparison is for pairing/learning callers; it may return an
+// inactive cue and must not be used as the live overlay's visibility test.
 export function comparisonCueForTrack(track, primaryTrack, primaryCue, knownActive = undefined, readPass = null) {
   const active = knownActive === undefined ? getActiveCue(track, state.currentMs, readPass) : knownActive;
   if (active || !primaryTrack || !primaryCue || track.id === primaryTrack.id) return active;
@@ -181,7 +183,7 @@ export function syncTrackToBestReference(track, { initial = false } = {}) {
     return trackEffectiveOffsetAt(track, track.cues?.[0]?.startMs || 0);
   }
   track.syncRejected = false;
-  track.offsetMs = 0;
+  // Automatic alignment replaces the model, not the user's manual shift.
   track.syncMode = "constant";
   track.syncAnchors = [{
     atMs: Math.round(Number(track.cues?.[Math.floor((track.cues?.length || 1) / 2)]?.startMs) || 0),
@@ -296,7 +298,7 @@ export async function alignCurrentSubtitleSet() {
             offsetMs: Number(anchor.offsetMs),
             confidence: Number(anchor.confidence) || 0,
           })) : [];
-        track.offsetMs = 0;
+        // Keep the manual offset additive to the new automatic alignment.
         track.syncMode = String(aligned.mode || "constant");
         track.syncAnchors = anchors.length
           ? anchors
