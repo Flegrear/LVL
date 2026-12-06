@@ -56,18 +56,6 @@ export function androidReleaseNotes(version, date) {
   if (!/^\d+\.\d+\.\d+$/.test(version) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     fail("invalid Android release notes version/date");
   }
-  if (version === "0.3.1") {
-    return [
-      "# LVL for Android",
-      "",
-      `## ${version} — ${date}`,
-      "",
-      "- Add a touch-friendly volume slider with up to 200% gain on supported videos.",
-      "- Keep subtitle timing aligned when seeking forward or backward, including while paused.",
-      "- Show when automatic subtitle sync is still checking timing.",
-      "",
-    ].join("\n");
-  }
   if (version === "0.3.0") {
     return [
       "# LVL for Android",
