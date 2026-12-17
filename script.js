@@ -8,6 +8,18 @@
   const desktopLayout = window.matchMedia("(min-width: 641px)");
   let menuOpen = false;
 
+  // Native playback does not depend on JavaScript.
+  const preview = document.querySelector(".library-preview video");
+  const previewStatus = document.querySelector(".preview-error");
+  if (preview && previewStatus) {
+    const showError = () => {
+      previewStatus.textContent = "The preview couldn’t load.";
+    };
+    if (preview.error) showError();
+    preview.addEventListener("error", showError);
+    preview.addEventListener("loadeddata", () => { previewStatus.textContent = ""; });
+  }
+
   function setMenu(open, restoreFocus = false) {
     if (!toggle || !panel) return;
     menuOpen = open;
