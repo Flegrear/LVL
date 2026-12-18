@@ -114,10 +114,20 @@ section { scroll-margin-top: 0; }
 .download-section { background: var(--raised); }
 .download-wrap { padding: calc(var(--s900) + var(--s600)) 0 var(--s900); }
 .download-intro { text-align: center; }.download-intro p { max-width: 490px; margin: var(--s300) auto 0; color: var(--muted); }
-.download-grid { display: grid; grid-auto-rows: 1fr; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--s200); max-width: 940px; margin: var(--s700) auto var(--s400); }
+.download-grid { display: grid; grid-auto-rows: 1fr; grid-template-columns: repeat(3,minmax(0,1fr)); gap: var(--s200); max-width: 1120px; margin: var(--s700) auto var(--s400); }
 .download-choice { display: grid; grid-template-rows: auto 1fr auto auto auto; align-items: start; min-height: 330px; padding: var(--s400); border: 1px solid #4B4B4B; border-radius: 16px; background: var(--surface); }
 .download-choice p { max-width: 420px; margin: var(--s200) 0 var(--s400); color: var(--muted); }
-.download-button { width: 100%; }
+.download-choice .download-button { width: 100%; gap: var(--s100); white-space: normal; }
+.download-choice [hidden] { display: none !important; }
+/* Keep platform buttons aligned even when one has extra release links. */
+@supports (grid-template-rows: subgrid) {
+  @media (min-width: 961px) {
+    .download-grid { grid-template-rows: auto minmax(min-content,1fr) repeat(4,auto); row-gap: 0; }
+    .download-choice { grid-row: span 6; grid-template-rows: subgrid; }
+  }
+}
+.download-unavailable { background: var(--raised); color: var(--muted); border: 1px solid #4b4b4b; cursor: default; }
+.download-unavailable:hover,.download-unavailable:active { transform: none; opacity: 1; }
 .download-meta { margin-top: var(--s100); color: var(--muted); }
 .advanced-download { justify-self: start; margin-top: var(--s100); text-decoration: underline; text-underline-offset: 4px; transition: opacity 300ms var(--curve); }
 .advanced-download:hover { opacity: .7; }
@@ -148,6 +158,10 @@ section { scroll-margin-top: 0; }
   .watch-scene { width: 100%; max-width: 680px; justify-self: center; }
   .library-section,.faq-section { grid-template-columns: 1fr; gap: var(--s600); }
   .how-steps { gap: var(--s300); }
+}
+@media (max-width: 960px) {
+  .download-grid { grid-template-columns: 1fr; grid-auto-rows: auto; max-width: 520px; }
+  .download-choice { min-height: 270px; }
 }
 @media (max-width: 640px) {
   .page-width { width: calc(100% - var(--s400)); }
@@ -182,7 +196,7 @@ section { scroll-margin-top: 0; }
   .how-step { padding-top: var(--s300); }.how-step p { max-width: 100%; }
   .faq-section { padding: var(--s900) 0; }.faq-list summary { font-size: 18px; line-height: 28px; }
   .download-wrap { padding: var(--s900) 0 var(--s700); }
-  .download-grid { grid-template-columns: 1fr; margin-top: var(--s500); }.download-choice { min-height: 310px; padding: var(--s300); }
+  .download-grid { margin-top: var(--s500); }.download-choice { min-height: 254px; padding: var(--s300); }
   .footer-top { flex-direction: column; gap: var(--s400); }.footer-top nav { gap: var(--s200); }
 }
 @media (max-width: 370px) {
