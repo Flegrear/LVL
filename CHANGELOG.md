@@ -1,5 +1,26 @@
 # LVL Changelog
 
+## 0.5.0 - 2026-12-18
+
+- Keep player controls on one row as the window narrows. Use More to reach overflow controls by keyboard or mouse.
+- Improve catalog, subtitle, and Comics chapter processing by reusing work instead of repeating it.
+- Improve recovery when playback starts, changes source, or resumes.
+
+## 0.4.0 - 2026-12-18
+
+- Keep the timeline separate from a single row of playback controls on Android.
+- Keep rewind and fullscreen at the edges, and keep source, audio, subtitles, and mute close at hand.
+- Keep in-player volume indicators in sync with supported Android hardware controls during playback.
+- Fix startup navigation, Library title selection, and the spacing in the Anime catalog.
+
+## Android TV 0.1.0 - 2026-12-18
+
+- Browse movies, series, and anime with a remote. Books and Comics stay available on other platforms.
+- Keep directional focus in the closest catalog, Library, Settings, or episode row instead of jumping to the header.
+- Start playback fullscreen and wake the controls without accidentally changing playback.
+- Stream with a temporary torrent buffer instead of saving a persistent video cache on TV. Device codec support varies.
+- Android TV 12 or newer and an ARM64 device are required. The TV label is separate from the shared Android app version.
+
 ## 0.4.21 — 2026-12-06
 
 - Find Spanish subtitles through the optional Subdivx (SubX) API key in Settings, alongside existing sources.

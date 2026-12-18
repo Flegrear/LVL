@@ -1,12 +1,12 @@
 {
-  "version": "0.3.11",
-  "versionCode": 303,
-  "desktopSourceVersion": "0.4.21",
+  "version": "0.4.0",
+  "versionCode": 304,
+  "desktopSourceVersion": "0.5.0",
   "runtimeGeneration": "android-v1",
   "releaseNotes": [
-    "Find Spanish subtitles through the optional Subdivx (SubX) API key in Settings.",
-    "Choose a subtitle source and see download counts when providers supply them.",
-    "Improve local subtitle imports, including older Spanish text encodings, duplicate handling and visible errors.",
-    "Restrict subtitle download redirects and support bounded ZIP and RAR subtitle extraction."
+    "Keep playback controls in one row on narrow screens and keep rewind and fullscreen at the edges.",
+    "Keep the player volume indicators in sync and support hardware-key volume and limited in-player boost on eligible video.",
+    "Fix navigation after startup and tapping Library titles, and tighten the Anime catalog spacing.",
+    "Reduce repeated work in catalog matching, subtitle timing, and chapter loading."
   ]
 }
