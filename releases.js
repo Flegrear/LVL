@@ -11,7 +11,7 @@
   const windowsTag = new RegExp("^v(" + versionPattern + ")$");
   const androidTag = new RegExp("^android-v(" + versionPattern + ")$");
   const tvTag = new RegExp("^tv-v(" + versionPattern + ")$");
-  const combinedTitle = new RegExp("^LVL Windows (" + versionPattern + ") - Android (" + versionPattern + ")$");
+  const combinedTitle = new RegExp("^LVL Windows (" + versionPattern + ") - Android (" + versionPattern + ")(?: - Android TV " + versionPattern + ")?$");
 
   function compareVersions(version, current) {
     if (!current) return 1;
