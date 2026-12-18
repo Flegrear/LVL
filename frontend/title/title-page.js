@@ -26,14 +26,14 @@ import {
 import { $, $$, setToolStatus } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
 import {
-  captureMoviePlaybackOrigin, lastViewKey, rememberFailedAndroidMoviePlayback, rememberFailedMoviePlayback, switchView, viewActive,
+  captureMoviePlaybackOrigin, lastViewKey, navigationRouteEpoch, rememberFailedAndroidMoviePlayback, rememberFailedMoviePlayback, switchView, viewActive,
 } from "../app/navigation.js";
 import { claimPlaybackIntent, importCatalogStream, openMagnetDialog, playLibraryEpisode, retirePlaybackMetadataReservation } from "../player/torrent-playback.js";
 import { playbackIntentOwner, torrentResourceKey } from "../player/playback-intent.js";
 import { androidSectionsEnabled } from "../phone/android-sections.js";
 import { markTitleChapterWatched } from "../watch/watched-status.js";
 import {
-  catalogChapterList, catalogChapterLists, libraryArtCached, movieArtRecords,
+  catalogChapterList, catalogChapterLists, catalogMovieMeta, libraryArtCached, movieArtRecords,
 } from "../watch/episode-navigation.js";
 import {
   addCatalogPlaceholder, buildLibrarySeries, findLibrarySeriesByKey, groupLibraryChapters, librarySeriesChapterCount,
@@ -51,6 +51,7 @@ import { homeTitleIndex, markHomeTitleInLibrary } from "../home/home-page.js";
 import { resolveAnimeBrowserCatalog } from "../home/anime-browser.js";
 import { addBestCatalogMovie, compareStreamsByPeers, setButtonText } from "../catalog/catalog-search.js";
 import { authenticatedTitleAniList } from "../anilist/anilist-sync.js";
+import { isTvCatalogVideo, tvTitleTarget, tvWatchOnly } from "../tv/tv-watch-only.js";
 
 let titleMovieView = null;
 let titleMovieSourceRequestSerial = 0;
@@ -90,6 +91,7 @@ function titleUrl({ id = "", type = "series", key = "", feature = "", item = "",
 }
 
 export function openTitlePage({ id = "", type = "series", key = "", meta = null, feature = "", item = "", section = "" } = {}, { historyMode = "push" } = {}) {
+  if (tvWatchOnly() && !tvTitleTarget({ feature, section, type })) return;
   if (meta?.id) titleSeedMeta.set(meta.id, meta);
   const url = titleUrl({ id, type, key, feature, item, section });
   if (historyMode === "push") {
@@ -128,6 +130,7 @@ export function libraryTitleIds() {
 
 export function openHomeTitle(meta) {
   if (!meta) return;
+  if (tvWatchOnly() && !isTvCatalogVideo(meta)) return;
   const all = buildLibrarySeries();
   const exact = meta.id && all.find((series) => series.catalogId === meta.id
     && series.type === (meta.type === "movie" ? "movie" : "series"));
@@ -184,31 +187,9 @@ export function titleSubject(route = titleRoute()) {
 // with the chapter list the player uses for previous/next and with the Library's artwork.
 function titleMetaFor(type, id) {
   if (!id) return null;
-  if (type === "movie") {
-    const record = movieArtRecords.get(id);
-    if (record?.meta) return record.meta;
-    if (record?.pending) {
-      if (!record.listeners.includes(refreshTitlePage)) record.listeners.push(refreshTitlePage);
-      return null;
-    }
-    if (record?.failedAt && Date.now() - record.failedAt < 30_000) return null;
-    const next = { meta: null, pending: true, failedAt: 0, error: "", listeners: [refreshTitlePage] };
-    movieArtRecords.set(id, next);
-    fetchJson(`/api/catalog/meta?type=movie&id=${encodeURIComponent(id)}`)
-      .then((data) => { next.meta = data.meta || null; })
-      .catch((error) => { next.failedAt = Date.now(); next.error = error.message || ""; })
-      .finally(() => {
-        next.pending = false;
-        const listeners = next.listeners;
-        next.listeners = [];
-        listeners.forEach((listener) => { try { listener(next.meta); } catch {} });
-      });
-    return null;
-  }
-  const record = catalogChapterLists.get(id);
-  if (record?.meta) return record.meta;
+  if (type === "movie") return catalogMovieMeta(id, refreshTitlePage);
   catalogChapterList(id, refreshTitlePage);
-  return null;
+  return catalogChapterLists.get(id)?.meta || null;
 }
 
 function titleMetaState(type, id) {
@@ -331,6 +312,20 @@ const publicTitleRatingCache = new Map();
 const titleRelatedMovieCache = new Map();
 let relatedMovieOpenToken = 0;
 
+// Both public title caches have the same admission policy. Keep outstanding
+// requests owned until completion, including when their normal TTL elapses.
+const TITLE_PUBLIC_CACHE_LIMIT = 80;
+function titlePublicCacheRoom(cache, key) {
+  if (cache.has(key) || cache.size < TITLE_PUBLIC_CACHE_LIMIT) return true;
+  for (const [victim, entry] of cache) {
+    if (!entry.pending) {
+      cache.delete(victim);
+      return true;
+    }
+  }
+  return false;
+}
+
 // Public, read-only franchise links: only request from AniList media that was
 // unambiguously verified against the anime's catalog seasons. No title guessing
 // and no MediaList/account write or backend restart is necessary.
@@ -347,7 +342,8 @@ function titleRelatedMovies(confirmedRating, subject = null, meta = null) {
     if (!count || !meta.name) return null;
     const key = `franchise:${meta.name}:${count}`;
     const prior = titleRelatedMovieCache.get(key);
-    if (prior && Date.now() - prior.createdAt < (prior.failed ? 5 * 60_000 : 60 * 60_000)) return prior;
+    if (prior && (prior.pending || Date.now() - prior.createdAt < (prior.failed ? 5 * 60_000 : 60 * 60_000))) return prior;
+    if (!titlePublicCacheRoom(titleRelatedMovieCache, key)) return null;
     // The films found last time stay listed while they're looked up again.
     const record = { items: prior?.items || [], pending: true, failed: false, createdAt: Date.now() };
     titleRelatedMovieCache.set(key, record);
@@ -357,15 +353,16 @@ function titleRelatedMovies(confirmedRating, subject = null, meta = null) {
       record.items = await fetchPublicAnimeRelatedMovies([rootId]);
     }).catch(() => { record.failed = true; }).finally(() => {
       record.pending = false;
+      record.createdAt = Date.now();
       if (titleRelatedMovieCache.get(key) === record) refreshTitlePage();
     });
     return record;
   }
   const key = ids.slice().sort((a, b) => a - b).join(",");
   const old = titleRelatedMovieCache.get(key);
-  if (old && Date.now() - old.createdAt < (old.failed ? 5 * 60_000 : 60 * 60_000)) return old;
+  if (old && (old.pending || Date.now() - old.createdAt < (old.failed ? 5 * 60_000 : 60 * 60_000))) return old;
+  if (!titlePublicCacheRoom(titleRelatedMovieCache, key)) return null;
   const record = { items: old?.items || [], pending: true, failed: false, createdAt: Date.now() };
-  if (titleRelatedMovieCache.size >= 80) titleRelatedMovieCache.clear();
   titleRelatedMovieCache.set(key, record);
   void fetchPublicAnimeRelatedMovies(ids).then((movies) => {
     record.items = movies;
@@ -373,6 +370,7 @@ function titleRelatedMovies(confirmedRating, subject = null, meta = null) {
     record.failed = true;
   }).finally(() => {
     record.pending = false;
+    record.createdAt = Date.now();
     if (titleRelatedMovieCache.get(key) === record) refreshTitlePage();
   });
   return record;
@@ -403,14 +401,14 @@ function titleCommunityRating(subject, meta) {
   const existing = publicTitleRatingCache.get(key);
   // Missing ratings can be a transient match/indexing gap; don't persist a
   // blank chip for six hours. Successful public ratings remain long-cached.
-  if (existing && Date.now() - existing.createdAt < (existing.failed ? 5 * 60_000
+  if (existing && (existing.pending || Date.now() - existing.createdAt < (existing.failed ? 5 * 60_000
     : existing.rating?.score && existing.rating?.seasons?.length === existing.rating?.totalSeasons
-      ? 6 * 60 * 60_000 : 15 * 60_000)) return existing.rating;
+      ? 6 * 60 * 60_000 : 15 * 60_000))) return existing.rating;
+  if (!titlePublicCacheRoom(publicTitleRatingCache, key)) return null;
   // Serve a previously verified rating while it is being refreshed. A
   // temporary AniList error or expired TTL must not make the visible badge
   // disappear for an otherwise unchanged catalog title/season identity.
-  const entry = { createdAt: Date.now(), rating: existing?.rating || null, failed: false };
-  if (publicTitleRatingCache.size > 80) publicTitleRatingCache.clear();
+  const entry = { createdAt: Date.now(), rating: existing?.rating || null, failed: false, pending: true };
   publicTitleRatingCache.set(key, entry);
   // Community ratings are PUBLIC and read directly in the browser. Never use
   // a personal OAuth token or store this match as an AniList watch association.
@@ -418,6 +416,8 @@ function titleCommunityRating(subject, meta) {
     if (rating) entry.rating = rating;
     else entry.failed = true;
   }).catch(() => { entry.failed = true; }).finally(() => {
+    entry.pending = false;
+    entry.createdAt = Date.now();
     if (publicTitleRatingCache.get(key) === entry) refreshTitlePage();
   });
   return entry.rating;
@@ -1316,21 +1316,25 @@ export function renderTitlePage() {
 async function openRelatedAnimeMovie(id) {
   const selected = Number(id);
   if (!Number.isSafeInteger(selected) || selected <= 0) return;
-  const movie = [...titleRelatedMovieCache.values()].flatMap((entry) => entry.items || [])
-    .find((item) => item.id === selected);
-  if (!movie || !viewActive("title")) return;
-  const route = titleRoute();
+  const view = catalogSeriesView;
+  if (!viewActive("title") || !view?.moviesActive || view.routeKey !== titleView.routeKey) return;
+  const movie = view.movies.find((item) => item.id === selected);
+  if (!movie) return;
+  const route = window.location.pathname + window.location.search;
+  const epoch = navigationRouteEpoch();
   const token = ++relatedMovieOpenToken;
+  const current = () => token === relatedMovieOpenToken && navigationRouteEpoch() === epoch
+    && viewActive("title") && catalogSeriesView === view && titleView.routeKey === view.routeKey
+    && view.moviesActive && view.movies.some(item => item.id === selected)
+    && window.location.pathname + window.location.search === route;
   setToolStatus(TITLE_STATUS, `Finding ${movie.title} in the LVL catalog…`);
   try {
     const matched = await resolveAnimeBrowserCatalog(movie);
-    if (token !== relatedMovieOpenToken || !viewActive("title")
-      || titleRoute().id !== route.id || titleRoute().key !== route.key) return;
+    if (!current()) return;
     setToolStatus(TITLE_STATUS, "");
     openTitlePage({ id: matched.id, type: matched.type, meta: matched });
   } catch (error) {
-    if (token !== relatedMovieOpenToken || !viewActive("title")
-      || titleRoute().id !== route.id || titleRoute().key !== route.key) return;
+    if (!current()) return;
     setToolStatus(TITLE_STATUS, error.message || "No verified LVL movie title was found.", true);
   }
 }
@@ -1467,31 +1471,60 @@ export const titleSourceRouteToken = () => catalogSeriesToken;
 
 // The page's chapter list for a catalog series. Kept per title, so open source panels and the
 // chosen season survive re-renders; starts on the season of the next chapter to watch.
+function sameTitleChapterLayout(before, after) {
+  return before.length === after.length && before.every((season, index) => {
+    const next = after[index];
+    return season.season === next.season && season.count === next.count
+      && season.episodes.length === next.episodes.length
+      && season.episodes.every((episode, position) => {
+        const candidate = next.episodes[position];
+        return episode.id === candidate.id && episode.episode === candidate.episode
+          && episode.released === candidate.released;
+      });
+  });
+}
+
 function titleSeriesView(subject, meta) {
-  if (catalogSeriesView?.routeKey === titleView.routeKey && catalogSeriesView.meta.id === meta.id) {
-    catalogSeriesView.meta = { ...titleCatalogMeta(subject), runtime: meta.runtime || "" };
-    return catalogSeriesView;
+  const prior = catalogSeriesView?.routeKey === titleView.routeKey && catalogSeriesView.meta.id === meta.id
+    ? catalogSeriesView : null;
+  const freshMeta = { ...titleCatalogMeta(subject), runtime: meta.runtime || "" };
+  if (prior && prior.catalogSeasons === meta.seasons) {
+    prior.meta = freshMeta;
+    return prior;
   }
   const listed = (meta.seasons || []).filter((item) => Array.isArray(item.episodes) && item.episodes.length);
   const seasons = [...listed.filter((item) => item.season > 0), ...listed.filter((item) => item.season === 0)];
+  // The shared metadata cache preserves its last complete list after an empty
+  // upstream response. Preserve that same known chapter view here.
+  if (prior && (!seasons.length || sameTitleChapterLayout(prior.seasons, seasons))) {
+    prior.meta = freshMeta;
+    prior.catalogSeasons = meta.seasons;
+    if (seasons.length) prior.seasons = seasons;
+    return prior;
+  }
   if (!seasons.length) return null;
+  // Changed chapter numbering/count/availability can invalidate source and
+  // pack classification. Retire the old view before exposing the new mapping.
+  if (prior) ++catalogSeriesToken;
   const nextCode = String((subject.series ? seriesNextUp(subject.series) : null)?.episode?.code || "").toUpperCase();
-  const initial = seasons.find((item) => nextCode.startsWith(`S${String(item.season).padStart(2, "0")}E`)) || seasons[0];
+  const initial = seasons.find((item) => item.season === prior?.season)
+    || seasons.find((item) => nextCode.startsWith(`S${String(item.season).padStart(2, "0")}E`)) || seasons[0];
   const nextIndex = initial.episodes.findIndex((episode) => chapterCode(initial.season, episode.episode) === nextCode);
   catalogSeriesView = {
     routeKey: titleView.routeKey,
-    meta: { ...titleCatalogMeta(subject), runtime: meta.runtime || "" },
+    meta: freshMeta,
+    catalogSeasons: meta.seasons,
     seasons,
     season: initial.season,
-    shown: Math.max(CHAPTER_PAGE, nextIndex + 12),
+    shown: prior?.season === initial.season ? prior.shown : Math.max(CHAPTER_PAGE, nextIndex + 12),
     sources: new Map(),
     seasonPacks: new Map(),
     packsActive: false,
     // Films AniList links to this anime (set on each render) and whether their tab is open.
     movies: [],
-    moviesActive: false,
+    moviesActive: Boolean(prior?.moviesActive),
     // ?section=manga opens a feature section first (once; the chips change it after).
-    featureSection: titleView.featureSection || null,
+    featureSection: prior ? prior.featureSection : titleView.featureSection || null,
     busy: false,
   };
   return catalogSeriesView;

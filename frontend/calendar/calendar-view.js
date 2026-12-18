@@ -1,7 +1,9 @@
 // Read-only release schedule. Public title matches are display-only and do not
 // authorize progress writes; airing dates do not imply playable streams.
-import { artworkFallback, escapeHtml, icon } from "../ui/ui.js";
-import { renderCalendarSurface } from "./calendar-surface.js";
+import { artworkFallback } from "../ui/ui.js";
+import { paintCalendarSurface, renderCalendarSurface } from "./calendar-surface.js";
+
+export { paintCalendarSurface };
 
 const CALENDAR_PANEL_WIDTH_KEY = "lvl-calendar-panel-width-v1";
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
@@ -51,13 +53,32 @@ const preferProviderDuplicate = (current, next) => {
   if (next.date !== current.date) return String(next.date || "") > String(current.date || "");
   return String(next.episodeTitle || "") > String(current.episodeTitle || "");
 };
-const episodeWatched = (series, code) => {
-  const marks = (series.sources || []).map((entry) => entry.watchedChapters?.[code]);
-  if (marks.includes(false)) return false; // Manual undo has priority.
-  if (marks.includes(true)) return true;
-  return (series.sources || []).some((entry) => (entry.episodes || []).some((episode) =>
-    String(episode.code || "").toUpperCase() === code && episode.progress?.finished === true));
-};
+
+// Local catalog refreshes ask about every chapter. Public schedules may
+// ask about only one, so don't index a show's entire history for them.
+function finishedEpisodes(series) {
+  const finished = new Set();
+  for (const source of series.sources || []) {
+    if (!Array.isArray(source.episodes)) continue;
+    for (const episode of source.episodes) {
+      if (episode?.progress?.finished === true) finished.add(String(episode.code || "").toUpperCase());
+    }
+  }
+  return finished;
+}
+
+function episodeWatched(series, code, finished) {
+  let marked = false;
+  for (const source of series.sources || []) {
+    const mark = source.watchedChapters?.[code];
+    if (mark === false) return false; // Manual undo wins across all sources.
+    if (mark === true) marked = true;
+  }
+  if (marked) return true;
+  if (finished) return finished.has(code);
+  return (series.sources || []).some(source => Array.isArray(source.episodes) && source.episodes.some(episode =>
+    episode?.progress?.finished === true && String(episode.code || "").toUpperCase() === code));
+}
 
 /** Catalog metadata has a trustworthy date but normally NO airing hour. */
 export function calendarLibraryEvents(seriesList = [], chapterLists = new Map()) {
@@ -65,6 +86,8 @@ export function calendarLibraryEvents(seriesList = [], chapterLists = new Map())
   for (const series of seriesList) {
     if (series.type === "movie" || !/^tt\d{5,12}$/.test(String(series.catalogId || ""))) continue;
     const list = chapterLists.get(series.catalogId);
+    if (!list) continue;
+    let finished;
     const specials = (list?.seasons || []).filter((item) => item.season === 0)
       .flatMap((item) => (item.episodes || []).map((episode) => ({ ...episode, season: 0 })));
     for (const episode of [...(list?.chapters || []), ...specials]) {
@@ -73,12 +96,13 @@ export function calendarLibraryEvents(seriesList = [], chapterLists = new Map())
       const code = chapterCode(episode.season, episode.episode);
       const key = `${series.catalogId}:${code}`;
       if (events.has(key)) continue;
+      finished ??= finishedEpisodes(series);
       events.set(key, {
         id: key, catalogId: series.catalogId, seriesKey: series.key, title: series.title,
         episodeTitle: String(episode.name || "").slice(0, 180), code,
         date: episode.released, time: null, artwork: series.coverUrl || "",
         thumbnail: episode.thumbnail || "", type: series.mediaKind === "anime" ? "anime" : "series",
-        source: "Catalog air date", verifiedTime: false, watched: episodeWatched(series, code),
+        source: "Catalog air date", verifiedTime: false, watched: episodeWatched(series, code, finished),
         preview: false,
       });
     }
@@ -89,15 +113,20 @@ export function calendarLibraryEvents(seriesList = [], chapterLists = new Map())
 const comparableTitle = (title) => String(title || "").normalize("NFKD").toLowerCase()
   .replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 
+function collectAniListIds(source, ids) {
+  if (String(source.externalSource || "").toUpperCase() === "ANILIST") ids.add(String(source.externalId || ""));
+  if (source.anilistId) ids.add(String(source.anilistId));
+  if (source.anilist?.anilistId) ids.add(String(source.anilist.anilistId));
+  for (const season of source.anilist?.seasons || []) if (season.anilistId) ids.add(String(season.anilistId));
+  for (const link of [...(source.anilistManualLinks || []), ...(source.anilistAutoLinks || [])])
+    if (link.anilistId) ids.add(String(link.anilistId));
+}
+
 export function calendarAniListIds(library = []) {
   const ids = new Set();
-  for (const series of library) for (const source of [series, ...(series.sources || [])]) {
-    if (String(source.externalSource || "").toUpperCase() === "ANILIST") ids.add(String(source.externalId || ""));
-    if (source.anilistId) ids.add(String(source.anilistId));
-    if (source.anilist?.anilistId) ids.add(String(source.anilist.anilistId));
-    for (const season of source.anilist?.seasons || []) if (season.anilistId) ids.add(String(season.anilistId));
-    for (const link of [...(source.anilistManualLinks || []), ...(source.anilistAutoLinks || [])])
-      if (link.anilistId) ids.add(String(link.anilistId));
+  for (const series of library) {
+    collectAniListIds(series, ids);
+    for (const source of series.sources || []) collectAniListIds(source, ids);
   }
   return [...ids].filter((id) => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)))
     .map(Number).sort((a, b) => a - b).slice(0, 300);
@@ -119,13 +148,8 @@ export function calendarMatchLibrary(events = [], library = []) {
     const tmdbIds = new Set();
     const sources = [series, ...(series.sources || [])];
     for (const source of sources) {
-      if (String(source.externalSource || "").toUpperCase() === "ANILIST") animeIds.add(String(source.externalId || ""));
-      if (source.anilistId) animeIds.add(String(source.anilistId));
+      collectAniListIds(source, animeIds);
       if (String(source.externalSource || "").toUpperCase() === "TMDB") tmdbIds.add(String(source.externalId || "").replace(/^movie:/, ""));
-      if (source.anilist?.anilistId) animeIds.add(String(source.anilist.anilistId));
-      for (const season of source.anilist?.seasons || []) if (season.anilistId) animeIds.add(String(season.anilistId));
-      for (const link of [...(source.anilistManualLinks || []), ...(source.anilistAutoLinks || [])])
-        if (link.anilistId) animeIds.add(String(link.anilistId));
       if (source.tmdbId) tmdbIds.add(String(source.tmdbId));
     }
     assign(byCatalog, series.catalogId, series);
@@ -207,30 +231,6 @@ export function calendarBestSource(payload) {
   const name = rawName.length > 42 ? `${rawName.slice(0, 41).trimEnd()}…` : rawName || "Torrent source";
   const peers = Number(best?.peers);
   return `Best source: ${name} - ${Number.isFinite(peers) && peers >= 0 ? `${Math.floor(peers)} reported peers` : "Peers unavailable"}`;
-}
-
-// Keep decoded poster nodes alive while schedule updates replace their cards.
-// Matching on the original artwork URL also preserves a successfully loaded
-// fallback after the primary image failed.
-export function paintCalendarSurface(root, markup, doc = typeof document === "undefined" ? null : document) {
-  if (!doc?.createElement || !root?.replaceChildren || !root.querySelectorAll) {
-    root.innerHTML = markup;
-    return;
-  }
-  const template = doc.createElement("template");
-  template.innerHTML = markup;
-  const imageKey = (img) => `${img.dataset.calendarImageKey}\0${img.dataset.calendarImageSource}\0${img.parentElement?.className || ""}`;
-  const oldImages = new Map();
-  for (const img of root.querySelectorAll("img[data-calendar-image-key]")) {
-    const key = imageKey(img);
-    if (!oldImages.has(key)) oldImages.set(key, []);
-    oldImages.get(key).push(img);
-  }
-  for (const img of template.content.querySelectorAll("img[data-calendar-image-key]")) {
-    const previous = oldImages.get(imageKey(img))?.shift();
-    if (previous) img.replaceWith(previous);
-  }
-  root.replaceChildren(template.content);
 }
 
 export function createCalendarView({

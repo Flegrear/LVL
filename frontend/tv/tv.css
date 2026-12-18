@@ -1,0 +1,240 @@
+/* This sheet loads only in the native Android TV WebView. */
+.lvl-tv {
+  --tv-focus: #fff;
+  --tv-focus-ink: #000;
+  --tv-focus-contrast: #101010;
+  --tv-focus-width: 1.5px;
+  --tv-action-outline: none;
+  --tv-primary-fill: var(--tv-focus-contrast);
+  --tv-primary-ink: var(--tv-focus);
+  --tv-primary-edge: inset 0 0 0 1px rgba(255, 255, 255, .65);
+}
+.lvl-tv :where(button, a[href], input, textarea, select, summary, [contenteditable]:not([contenteditable="false"]),
+  [role="button"], [role="tab"], [role^="menuitem"], [role="switch"], [role="checkbox"],
+  [role="radio"], [role="combobox"], [role="slider"], [role="spinbutton"], [role="option"]
+):focus:not(:where(:disabled, [aria-disabled="true"])) {
+  outline: var(--tv-focus-width) solid var(--tv-focus) !important;
+  outline-offset: calc(-1 * var(--tv-focus-width)) !important;
+  box-shadow: none !important;
+}
+/* The field's ordinary border must not join its focus rim. Do not style options
+   or the native popup, or override the visual checked state of a switch. */
+.lvl-tv :is(select, .android-select-trigger, textarea, input:not([type]),
+  input:is([type="search"], [type="text"], [type="password"], [type="number"], [type="email"], [type="tel"], [type="url"])
+):focus { border-color: transparent !important; }
+.lvl-tv .storage-input:has(input:focus) {
+  outline: var(--tv-focus-width) solid var(--tv-focus);
+  outline-offset: calc(-1 * var(--tv-focus-width));
+}
+.lvl-tv .storage-input > input:focus { outline: none !important; }
+.lvl-tv :is(.ui-switch, .ui-check) > input:focus { outline: none !important; }
+.lvl-tv :is(.ui-switch, .ui-check) > input:focus + :is(.ui-switch__track, .ui-check__box) {
+  outline: var(--tv-focus-width) solid var(--tv-focus) !important;
+  outline-offset: 1px !important;
+}
+.lvl-tv :is(button, a[href], [role="button"], [role="menuitem"], .ui-tab,
+  input:is([type="button"], [type="submit"], [type="reset"])
+):focus:not(:where(
+  :disabled, [aria-disabled="true"], .is-loading, [aria-pressed], [aria-checked], [aria-current]:not([aria-current="false"]),
+  [aria-expanded="true"], [aria-haspopup="menu"], [aria-haspopup="listbox"], [aria-haspopup="true"],
+  [role="combobox"], [role="slider"], [role="switch"], [role="checkbox"], [role="radio"],
+  [role="option"], [role="menuitemcheckbox"], [role="menuitemradio"], [aria-selected]:not(.ui-tab),
+  .player-tool.is-active, .ui-card__hit:has(.ui-card__media), .ui-card__body.ui-card__hit
+)) {
+  background-color: var(--tv-action-fill, var(--tv-focus)) !important;
+  color: var(--tv-action-ink, var(--tv-focus-ink)) !important;
+  border-color: transparent !important;
+  outline: var(--tv-action-outline) !important;
+  outline-offset: calc(-1 * var(--tv-focus-width)) !important;
+  box-shadow: var(--tv-action-edge, none) !important;
+}
+/* Primary/solid buttons already start white. Invert the same focus treatment. */
+.lvl-tv :is(.ui-btn--primary, .ui-icon-btn--solid, #compat-play, .floating-player-play,
+  .comic-detail-hero__resume .ui-btn, .dictation-play) {
+  --tv-action-fill: var(--tv-primary-fill);
+  --tv-action-ink: var(--tv-primary-ink);
+  --tv-action-edge: var(--tv-primary-edge);
+}
+.lvl-tv :is(.ui-icon-btn[aria-pressed="true"], .ui-chip[aria-pressed="true"], .player-tool.is-active):focus {
+  outline-color: var(--tv-on-light-rim, var(--tv-focus-contrast)) !important;
+}
+.lvl-tv :is(button, a[href], [role="button"], [role="menuitem"], .ui-tab):focus > :is(.ui-icon, svg, .ui-tab__count) {
+  color: inherit;
+}
+.lvl-tv :is(.section-home-button, .sidebar-brand-link):focus > img { filter: invert(1); }
+
+/* The underline marks selection, independent of where the remote focus is. */
+.lvl-tv .ui-tab {
+  padding-inline: 12px;
+  border-radius: 9px;
+}
+.lvl-tv .ui-tab::after {
+  inset-inline: 12px;
+  bottom: 7px;
+}
+.lvl-tv .ui-tab:focus::after { background-color: currentColor; }
+/* Preserve the sidebar's distinction between focus and the current page. */
+.lvl-tv .side-nav .nav-btn:focus {
+  outline: var(--tv-action-outline) !important;
+}
+.lvl-tv .side-nav .nav-btn:focus::before {
+  content: "";
+  position: absolute;
+  inset-block: 12px;
+  inset-inline-start: 3px;
+  inline-size: 3px;
+  border-radius: 999px;
+  background: currentColor;
+  pointer-events: none;
+}
+/* Draw only one subtle border over the poster. The separate + keeps its own focus. */
+.lvl-tv :is(.ui-card__hit:has(.ui-card__media), .ui-card__body.ui-card__hit):focus {
+  outline: var(--tv-action-outline) !important;
+}
+.lvl-tv .ui-card__hit:focus .ui-card__media {
+  transition: none;
+  box-shadow: none !important;
+}
+.lvl-tv .ui-card__hit:focus .ui-card__img { filter: brightness(1.18); }
+.lvl-tv .ui-card:not(.ui-card--wide) .ui-card__hit:focus .ui-card__shade { opacity: .3; }
+.lvl-tv .ui-card__hit:focus .ui-card__media::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  border: 1px solid rgba(255, 255, 255, .84);
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .6);
+  pointer-events: none;
+}
+.lvl-tv .ui-card__body.ui-card__hit:focus .ui-card__title {
+  color: var(--tv-focus);
+  text-decoration: underline 2px;
+  text-underline-offset: 2px;
+}
+@media (forced-colors: active) {
+  .lvl-tv {
+    --tv-focus: Highlight;
+    --tv-focus-ink: HighlightText;
+    --tv-focus-width: 2px;
+    --tv-action-outline: 2px solid Highlight;
+    --tv-primary-fill: Highlight;
+    --tv-primary-ink: HighlightText;
+    --tv-primary-edge: none;
+    --tv-on-light-rim: Highlight;
+  }
+  .lvl-tv .ui-tab[aria-selected="true"]::after {
+    background-color: transparent;
+    border-block-end: 2px solid currentColor;
+  }
+  .lvl-tv .ui-card__hit:focus .ui-card__media::after { content: none; }
+}
+.lvl-tv :is(.view, .side-nav, .home-shelf__track, dialog) { scroll-padding: 16px; }
+.lvl-tv :is(button, a[href], input, summary) { scroll-margin: 12px; }
+.lvl-tv .video-frame.controls-hidden #compat-controls {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Measure the bar itself: the chapter rail can leave it much narrower than
+   the window, and fullscreen doesn't use the normal player-column sizing. */
+.lvl-tv #compat-controls {
+  container: tv-player-bar / inline-size;
+  row-gap: 8px;
+  padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right));
+}
+.lvl-tv #compat-controls .player-control-row {
+  position: relative;
+  flex-flow: row nowrap;
+  justify-content: flex-start;
+  gap: clamp(3px, .75cqi, 7px);
+}
+.lvl-tv #compat-controls .player-control-row > :is(#player-float, #player-pip, #player-theater, .player-control-spacer) {
+  display: none !important;
+}
+.lvl-tv #compat-controls #player-fullscreen[data-tooltip]::after {
+  left: auto;
+  right: 0;
+  transform: translateY(4px);
+}
+.lvl-tv #compat-controls #player-fullscreen[data-tooltip]:hover::after { transform: translateY(0); }
+.lvl-tv #compat-controls .player-now-playing {
+  display: flex;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  max-inline-size: none;
+  margin-inline: 0;
+  overflow: hidden;
+}
+.lvl-tv #compat-controls .player-sync-status { max-inline-size: 100px; padding-inline: 3px; }
+.lvl-tv #compat-controls .player-playback-metrics {
+  flex-wrap: nowrap;
+  gap: clamp(4px, .8cqi, 8px);
+  margin-inline: 0;
+}
+.lvl-tv #compat-controls .player-volume {
+  display: flex !important;
+  flex: 0 0 clamp(42px, 9cqi, 96px);
+  inline-size: auto;
+}
+.lvl-tv #compat-controls #player-volume[data-tv-adjusting] { background: #303030; border-radius: 5px; }
+.lvl-tv #compat-controls #compat-progress[data-tv-adjusting]:focus {
+  outline-width: 3px !important;
+  border-radius: 6px;
+}
+.lvl-tv #compat-controls #player-transfer-stats:not([hidden]) {
+  display: inline-flex !important;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+@container tv-player-bar (max-width: 780px) {
+  .lvl-tv #compat-controls .player-control-row > .player-tool { inline-size: 30px; block-size: 32px; }
+  .lvl-tv #compat-controls #compat-play { flex-basis: 34px; inline-size: 34px; block-size: 34px; }
+  .lvl-tv #compat-controls #player-transfer-stats:not([hidden]) {
+    place-content: center;
+    place-items: center;
+    inline-size: 25px;
+    block-size: 28px;
+    border-radius: 5px;
+  }
+  .lvl-tv #compat-controls #player-transfer-stats::before { content: "⇅" / ""; font-size: 16px; }
+  .lvl-tv #compat-controls #player-transfer-stats > :is(.player-transfer-down, #player-uploaded) { display: none; }
+  .lvl-tv #compat-controls #player-transfer-stats:focus::after {
+    content: attr(aria-label) / "";
+    position: absolute;
+    inset-block-end: calc(100% + 6px);
+    inset-inline-end: 0;
+    z-index: 3;
+    background: #141414;
+    color: white;
+    padding: 5px 7px;
+    border-radius: 4px;
+  }
+  .lvl-tv #compat-controls #player-transfer-stats:focus .player-transfer-progress { visibility: hidden; }
+}
+@container tv-player-bar (max-width: 540px) {
+  /* Give the controls priority. The timestamp rides next to (not over) the
+     scrubber on narrow video columns; no second line of icons is needed. */
+  .lvl-tv #compat-controls .player-timeline-row { padding-inline-end: min(110px, 24cqi); }
+  .lvl-tv #compat-controls .compat-time {
+    position: absolute;
+    inset-inline-end: 0;
+    inset-block-end: calc(100% + 12px);
+    font-size: 10px;
+  }
+  .lvl-tv #compat-controls .player-control-row > .player-tool { inline-size: 26px; block-size: 30px; }
+  .lvl-tv #compat-controls .player-speed-trigger { min-inline-size: 30px; }
+  .lvl-tv #compat-controls .player-sync-status { max-inline-size: 36px; }
+  .lvl-tv #compat-controls #player-transfer-stats:focus::after { inset-block-end: calc(100% + 22px); }
+}
+@container tv-player-bar (max-width: 440px) {
+  .lvl-tv #compat-controls .player-control-row { gap: 2px; }
+  .lvl-tv #compat-controls .player-control-row > .player-tool { inline-size: 24px; }
+  .lvl-tv #compat-controls .player-volume { flex-basis: 36px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lvl-tv :focus { transition: none !important; }
+}
+
+/* The real DOM order matches the remote's visible left and right anchors. */
+.lvl-tv #compat-controls .player-control-row > #player-fullscreen { margin-inline-start: auto; }

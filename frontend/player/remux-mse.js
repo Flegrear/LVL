@@ -1041,7 +1041,7 @@ export function createRemuxMseSession({video, url, windowUrl, onFailure, isCurre
       });
       const restoreSignal = AbortSignal.any([signal, restoreRequest.signal]);
       const requestSignal = AbortSignal.any([restoreSignal, AbortSignal.timeout(8000)]);
-      response = await fetchImpl(`${windowUrl}?${query}`,
+      response = await fetchImpl(`${windowUrl}${windowUrl.includes("?") ? "&" : "?"}${query}`,
         { signal: requestSignal, cache: 'no-store' });
       if (!isActive() || serial !== windowSerial || !response.ok ||
         response.headers.get('X-LVL-Window-Producer') !== producerToken ||

@@ -29,6 +29,11 @@ data class Playback(
     val title: String = "",
     /** The Watch page shows a video, also while it's still loading. */
     val videoOpen: Boolean = false,
+    val volumeWatch: Boolean = false,
+    val volumeOwner: Int = 0,
+    val volumeMuted: Boolean = false,
+    val volumeBoost: Int = PhoneVolumeSteps.NORMAL,
+    val volumeCanBoost: Boolean = false,
 ) {
     companion object {
         fun parse(json: String): Playback = try {
@@ -43,6 +48,12 @@ data class Playback(
                 rate = o.optDouble("rate", 1.0).toFloat().takeIf { it > 0f } ?: 1f,
                 title = o.optString("title").take(200),
                 videoOpen = o.optBoolean("videoOpen"),
+                volumeWatch = o.optBoolean("volumeWatch"),
+                volumeOwner = o.optInt("volumeOwner").coerceAtLeast(0),
+                volumeMuted = o.optBoolean("volumeMuted"),
+                volumeBoost = o.optInt("volumeBoost", PhoneVolumeSteps.NORMAL)
+                    .coerceIn(PhoneVolumeSteps.NORMAL, PhoneVolumeSteps.MAX_BOOST),
+                volumeCanBoost = o.optBoolean("volumeCanBoost"),
             )
         } catch (_: Exception) {
             Playback()

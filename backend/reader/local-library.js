@@ -171,6 +171,8 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
   let timer = null;
   let scanning = null;
   let scanEpoch = 0;
+  let scanStopped = false;
+  let scanDrain = null;
   let scanRunner = null;
   const debounce = new Map();
   const folderGenerations = new Map();
@@ -207,7 +209,7 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
     legacyTokenGroups.get(row.series_key).add(
       localSeriesKeyFor(row.series, row.path, row.folder, row.anilist_hint));
   }
-  const liveFolder = (root, generation) => (folderGenerations.get(root) || 0) === generation && Boolean(q.folderPresent.get(root));
+  const liveFolder = (root, generation) => !scanStopped && (folderGenerations.get(root) || 0) === generation && Boolean(q.folderPresent.get(root));
   const deleteFileHistory = (id) => {
     q.forgetResumeFile.run(id);
     q.deleteProgress.run(id);
@@ -326,26 +328,58 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
   };
   // Some older reader paths (including explicit bulk unread) still write the
   // legacy row. Honor it only for the same owner and only if actually newer.
+  const newerShadow = (legacy, scoped, owner) => legacy?.work_id === owner
+    && (!scoped || Number(legacy.updated_at) > Number(scoped.updated_at));
   const currentRemote = (id, workId) => {
     const scoped = q.remoteProgress.get(workId, id);
     const legacy = q.progress.get(id);
-    return legacy?.work_id === workId && (!scoped || Number(legacy.updated_at) > Number(scoped.updated_at))
-      ? legacy : scoped;
+    return newerShadow(legacy, scoped, workId) ? legacy : scoped;
   };
   const reconcileLegacy = (id, workId) => {
     const scoped = q.remoteProgress.get(workId, id);
     const legacy = q.progress.get(id);
-    if (legacy?.work_id === workId && (!scoped || Number(legacy.updated_at) > Number(scoped.updated_at)))
+    if (newerShadow(legacy, scoped, workId))
       q.remoteReplace.run(workId, id, legacy.page, legacy.pages, legacy.finished, legacy.updated_at);
   };
 
-  async function ensureDefaultFolder() {
+  function progressOf(workId) {
+    const owner = String(workId);
+    const existing = q.progressOf.all(owner);
+    const scoped = new Map(q.remoteProgressOf.all(owner).map(row => [row.file_id, row]));
+    const local = [];
+    for (const row of existing) {
+      if (!EXT_CHAPTER_ID.test(row.file_id)) local.push(row);
+      else if (newerShadow(row, scoped.get(row.file_id), owner)) scoped.set(row.file_id, row);
+    }
+    return [...local, ...scoped.values()];
+  }
+
+  function resumeProgress(owner, session) {
+    // For a saved reader, look up just its exact position instead of loading
+    // the work's full history. An absent row still resumes that reader at zero.
+    if (session) {
+      if (EXT_CHAPTER_ID.test(session.file_id)) return currentRemote(session.file_id, owner);
+      const local = q.progress.get(session.file_id);
+      return local?.work_id === owner ? local : q.remoteProgress.get(owner, session.file_id);
+    }
+    let latest = null;
+    for (const row of progressOf(owner)) {
+      if (!latest || (Number(row.updated_at) - Number(latest.updated_at)
+        || String(row.file_id).localeCompare(String(latest.file_id))) > 0) latest = row;
+    }
+    return latest;
+  }
+
+  async function ensureDefaultFolder(epoch = scanEpoch) {
+    if (scanStopped || epoch !== scanEpoch) return false;
     // Create it for a fresh installation, but do not silently recreate a
     // previously scanned missing root: an empty replacement could prune saved
     // files before the original folder becomes accessible again.
     if (!q.folders.all().some((folder) => folder.path === defaultFolder))
       await fs.mkdir(defaultFolder, { recursive: true });
+    if (scanStopped || epoch !== scanEpoch) return false;
     q.addFolder.run(defaultFolder, 1, now());
+    return true;
   }
 
   // Bounded walk: archives, and folders that directly contain images (one chapter or volume each).
@@ -510,6 +544,7 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
           const unique = [...new Map(candidates.map((row) => [row.id || row.file_id, row])).values()];
           const missing = [];
           for (const row of unique) if (!(await fs.stat(row.path).catch(() => null))) missing.push(row);
+          if (!liveFolder(root, generation)) return { folder: root, files: 0, error: "Folder removed", complete: false, errors: [] };
           if (missing.length === 1 && !q.file.get(id)) {
             id = missing[0].id;
             movedProof = missing[0];
@@ -657,15 +692,18 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
   // Pending files are matched per series: a manual override first, then the
   // ComicInfo AniList link, then an exact title/alias match from search(name).
   // Anything else becomes a local-only title in the Library.
-  async function matchPending({ search, ensureLibrary }) {
+  async function matchPending({ search, ensureLibrary, epoch = scanEpoch }) {
+    if (scanStopped || epoch !== scanEpoch) return [];
     const groups = new Map();
     for (const row of q.pending.all()) if (!groups.has(row.series_key)) groups.set(row.series_key, row);
     const results = [];
     for (const [key, row] of groups) {
+      if (scanStopped || epoch !== scanEpoch) break;
       const generation = folderGenerations.get(row.folder) || 0;
       const stillPending = () => {
+        if (scanStopped || epoch !== scanEpoch || !liveFolder(row.folder, generation)) return false;
         const current = q.file.get(row.id);
-        return liveFolder(row.folder, generation) && current?.folder === row.folder &&
+        return current?.folder === row.folder &&
           current.series_key === key && current.match === "pending";
       };
       if (!stillPending()) continue;
@@ -737,10 +775,11 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
   }
 
   async function scanAll(options = {}) {
+    if (scanStopped) return { folders: [], matched: [], cancelled: true };
     if (scanning) return scanning;
     const epoch = scanEpoch;
     scanning = (async () => {
-      await ensureDefaultFolder();
+      await ensureDefaultFolder(epoch);
       if (epoch !== scanEpoch) return { folders: [], matched: [], cancelled: true };
       const folders = [];
       for (const folder of q.folders.all()) {
@@ -748,8 +787,8 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
         folders.push(await scanFolder(folder.path));
       }
       if (epoch !== scanEpoch) return { folders, matched: [], cancelled: true };
-      const matched = await matchPending(options);
-      return { folders, matched };
+      const matched = await matchPending({ ...options, epoch });
+      return { folders, matched, ...(epoch !== scanEpoch ? { cancelled: true } : {}) };
     })().finally(() => { scanning = null; });
     return scanning;
   }
@@ -952,32 +991,15 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
       if (done && row.work_id) q.markRead.run(row.work_id, row.id, row.volume_end || row.volume, row.chapter_end || row.chapter, now());
       return fileView(row);
     },
-    progressOf: (workId) => {
-      const owner = String(workId);
-      const existing = q.progressOf.all(owner);
-      const scoped = new Map(q.remoteProgressOf.all(owner).map((row) => [row.file_id, row]));
-      for (const row of existing.filter((item) => EXT_CHAPTER_ID.test(item.file_id))) {
-        const prior = scoped.get(row.file_id);
-        if (!prior || Number(row.updated_at) > Number(prior.updated_at)) scoped.set(row.file_id, row);
-      }
-      return [...existing.filter((row) => !EXT_CHAPTER_ID.test(row.file_id)), ...scoped.values()];
-    },
+    progressOf,
     // A saved reader takes precedence over numeric chapter order and imported
     // timestamps. Older installations still have a deterministic progress-only
     // fallback, so no progress row or source selection is migrated or discarded.
     resumeTarget(workId) {
       const owner = String(workId);
       if (!WORK_ID.test(owner)) return null;
-      const existing = q.progressOf.all(owner);
-      const scoped = new Map(q.remoteProgressOf.all(owner).map((row) => [row.file_id, row]));
-      for (const row of existing.filter((item) => EXT_CHAPTER_ID.test(item.file_id))) {
-        const prior = scoped.get(row.file_id);
-        if (!prior || Number(row.updated_at) > Number(prior.updated_at)) scoped.set(row.file_id, row);
-      }
-      const all = [...existing.filter((row) => !EXT_CHAPTER_ID.test(row.file_id)), ...scoped.values()];
       const session = q.resumeOf.get(owner);
-      const row = session ? all.find((item) => item.file_id === session.file_id) : [...all].sort((a, b) =>
-        Number(b.updated_at) - Number(a.updated_at) || String(b.file_id).localeCompare(String(a.file_id)))[0];
+      const row = resumeProgress(owner, session);
       if (!session && !row) return null;
       return {
         readerId: String(session?.file_id || row.file_id),
@@ -1055,6 +1077,9 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
     },
     start({ search, ensureLibrary } = {}) {
       if (timer) return;
+      if (scanDrain) throw new Error("The previous comic scan is still draining");
+      scanStopped = false;
+      const epoch = scanEpoch;
       const run = () => scanAll({ search, ensureLibrary }).catch((problem) => log.warn?.("Comic scan failed:", problem?.message));
       scanRunner = run;
       timer = setInterval(run, RESCAN_MS);
@@ -1063,10 +1088,13 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
       // The default folder is created by the first scan on a new profile.
       // Install its watcher only after that creation has finished.
       void run().then(() => {
-        if (timer) for (const folder of q.folders.all()) attachWatcher(folder.path);
+        if (timer && epoch === scanEpoch && !scanStopped) for (const folder of q.folders.all()) attachWatcher(folder.path);
       });
     },
     stop() {
+      if (scanDrain) return scanDrain;
+      if (scanStopped) return Promise.resolve({ drained: true });
+      scanStopped = true;
       clearInterval(timer);
       timer = null;
       scanRunner = null;
@@ -1076,6 +1104,13 @@ export function createLocalLibrary({ db, dataRoot, now = Date.now, log = console
       for (const folder of [...watchers.keys()]) detachWatcher(folder);
       for (const folder of q.folders.all())
         folderGenerations.set(folder.path, (folderGenerations.get(folder.path) || 0) + 1);
+      // No new scan is admitted until the old incarnation has relinquished
+      // its filesystem/provider work. Fences above precede every late SQL.
+      if (!scanning) return Promise.resolve({ drained: true });
+      scanDrain = Promise.resolve(scanning).then(
+        () => ({ drained: true }), () => ({ drained: true }),
+      ).finally(() => { scanDrain = null; });
+      return scanDrain;
     },
   };
 }

@@ -52,6 +52,15 @@
     <link rel="stylesheet" href="/ui.css" />
     <link rel="stylesheet" href="/calendar.css" />
     <link rel="stylesheet" href="/frontend/phone/phone.css" />
+    <script>
+      if (/(?:^|\s)LVL-Android-TV\/1(?:\s|$)/.test(navigator.userAgent)) {
+        document.documentElement.classList.add("lvl-tv");
+        const tvStyles = document.createElement("link");
+        tvStyles.rel = "stylesheet";
+        tvStyles.href = "/frontend/tv/tv.css";
+        document.head.append(tvStyles);
+      }
+    </script>
     <style>
       /* Android keeps chapter watched actions in the long-press menu. */
       html.lvl-android .title-mark-watched { display: none !important; }
@@ -1045,5 +1054,8 @@
       });
     </script>
     <script type="module" src="/app.js"></script>
+    <script type="module">
+      if (document.documentElement.classList.contains("lvl-tv")) import("/frontend/tv/tv-remote.js");
+    </script>
   </body>
 </html>

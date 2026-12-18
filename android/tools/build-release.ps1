@@ -12,6 +12,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+. (Join-Path $root 'scripts\release-owner.ps1')
 if ($SkipStage) { throw 'Retained Android staging cannot establish release source provenance; fresh staging is required.' }
 if (-not $ReviewedCommit -or -not $CandidateVersion) {
   throw 'Signed Android release requires explicit -ReviewedCommit and -CandidateVersion.'
@@ -40,17 +41,36 @@ if (-not $gradle -or -not (Get-Command $gradle -ErrorAction SilentlyContinue)) {
 if (-not (Test-Path -LiteralPath $signer -PathType Leaf)) { throw "Android build-tools 37 apksigner is missing at $signer" }
 if (-not (Test-Path -LiteralPath $aapt -PathType Leaf)) { throw "Android build-tools 37 aapt2 is missing at $aapt" }
 if (-not (Test-Path -LiteralPath $sdk -PathType Container)) { throw "Android SDK is missing at $sdk" }
+$gradleVersion = (& $gradle --version) -join "`n"
+if ($LASTEXITCODE -ne 0 -or $gradleVersion -notmatch '(?m)^Gradle 9\.8\.2\s*$') { throw 'Release requires exact Gradle 9.8.2' }
+$sdkRevision = Get-Content -LiteralPath (Join-Path $sdk 'build-tools\37.0.0\source.properties') -Raw
+if ($sdkRevision -notmatch '(?m)^Pkg\.Revision\s*=\s*37\.0\.0\s*$') { throw 'Release requires exact Android build-tools 37.0.0' }
 $env:ANDROID_HOME = $sdk
 $env:ANDROID_SDK_ROOT = $sdk
 if (-not $env:GRADLE_USER_HOME) { $env:GRADLE_USER_HOME = Join-Path $root 'build\gradle-home' }
 
+$owner = Enter-LvlReleaseOwner $root
 Push-Location $root
 try {
+  foreach ($generated in @('build\android-stage', 'build\android-gradle', 'tmp\android-batch\release')) {
+    $candidate = Assert-LvlBuildPath (Join-Path $root $generated) $root
+    if (Test-Path -LiteralPath $candidate) { Assert-LvlOrdinaryTree $candidate }
+  }
+  $evidenceDir = Join-Path $root 'tmp\android-batch\release'
+  New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
+  $evidence = Assert-LvlBuildPath (Join-Path $evidenceDir 'signature-evidence.json') $root
+  if (Test-Path -LiteralPath $evidence) { throw 'Existing release evidence retained; choose a fresh owned release workspace' }
+  $out = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
+  $out = Assert-LvlBuildPath $out $root
+  if (-not ($out.StartsWith((Join-Path $root 'tmp') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+            $out.StartsWith((Join-Path $root 'build') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase))) {
+    throw 'Android release output must be under this worktree tmp or build'
+  }
   & node android/tools/release-check.mjs
   if ($LASTEXITCODE -ne 0) { throw 'Native Android release source validation failed' }
   & node android/stage-app.mjs --release --abi arm64-v8a --abi x86_64 --reviewed-commit $ReviewedCommit --candidate-version $CandidateVersion
   if ($LASTEXITCODE -ne 0) { throw 'Android release staging failed' }
-  & node android/tools/release-check.mjs --stage-dir (Join-Path $root 'build\android-stage') --version $version --reviewed-commit $ReviewedCommit
+  & node android/tools/final-release-check.mjs --stage-dir (Join-Path $root 'build\android-stage') --version $version --reviewed-commit $ReviewedCommit
   if ($LASTEXITCODE -ne 0) { throw 'Staged Android release content failed validation' }
   # A release APK must be produced from a clean package output, not reused
   # incremental ZIP state from an earlier (possibly debug) Gradle invocation.
@@ -61,6 +81,7 @@ try {
   $metadata = Get-Content -LiteralPath (Join-Path $apkDir 'output-metadata.json') -Raw | ConvertFrom-Json
   if ($metadata.applicationId -cne 'io.github.flegrear.lvl' -or $metadata.variantName -cne 'release' -or $metadata.elements.Count -ne 2) { throw 'Invalid Android release split metadata' }
   $hashes = @{}
+  $finalApks = @{}
   $foundAbis = @()
   $verifiedApks = @()
   foreach ($element in $metadata.elements) {
@@ -84,15 +105,18 @@ try {
     $match = [regex]::Match($signature, '(?im)^(?:V[234](?:\.\d+)? Signer:|Signer #\d+) certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$')
     if (-not $match.Success -or $match.Groups[1].Value.Replace(':','').ToLowerInvariant() -cne $cert) { throw "Unexpected signing certificate for $abi" }
     if ($signature -notmatch '(?im)^Verified using v[23] scheme.*:\s*true\s*$') { throw "APK signature scheme v2/v3 was not verified for $abi" }
-    & node android/tools/release-check.mjs --stage-dir (Join-Path $root 'build\android-stage') --version $version --reviewed-commit $ReviewedCommit --apk $apk
-    if ($LASTEXITCODE -ne 0) { throw "Signed APK payload differs from staged reviewed release: $abi" }
+    $badgingFile = Assert-LvlBuildPath (Join-Path $evidenceDir "badging-$abi.txt") $root
+    if (Test-Path -LiteralPath $badgingFile) { throw "Existing APK metadata evidence retained: $abi" }
+    [IO.File]::WriteAllText($badgingFile, $badging, [Text.UTF8Encoding]::new($false))
+    $verified = (& node android/tools/final-release-check.mjs --stage-dir (Join-Path $root 'build\android-stage') --version $version --reviewed-commit $ReviewedCommit --apk $apk --abi $abi --badging-file $badgingFile --dependencies-file (Join-Path $root 'build\android-gradle\app\release-dependencies.json') --dependencies-dir (Join-Path $root 'build\android-gradle\app\release-dependency-inputs')) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $verified.ok -or -not $verified.apk) { throw "Signed APK payload differs from staged reviewed release: $abi" }
     $hashes[$abi] = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($verified.apk.sha256 -cne $hashes[$abi]) { throw "APK bytes changed after verification: $abi" }
+    $finalApks[$abi] = $verified.apk
     $verifiedApks += $apk
   }
-  $evidenceDir = Join-Path $root 'tmp\android-batch\release'
-  New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
-  $evidence = Join-Path $evidenceDir 'signature-evidence.json'
-  [ordered]@{version=$version;reviewedCommit=$ReviewedCommit;signerSha256=$cert;apks=$hashes} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $evidence -Encoding utf8
+  $proof = [ordered]@{format='lvl-android-signature-evidence-v2';version=$version;versionCode=$versionCode;reviewedCommit=$ReviewedCommit;signerSha256=$cert;apks=$hashes;finalApks=$finalApks}
+  [IO.File]::WriteAllText($evidence, ($proof | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
   # Gradle also writes optional baselineProfiles/*.dm build metadata. Give the
   # strict asset packager only the APKs whose identity and signature we checked.
   $verifiedApkDir = Join-Path $evidenceDir 'verified-apks'
@@ -105,11 +129,11 @@ try {
   foreach ($verifiedApk in $verifiedApks) {
     Copy-Item -LiteralPath $verifiedApk -Destination (Join-Path $verifiedApkDir (Split-Path -Leaf $verifiedApk))
   }
-  $out = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
   $assetsArgs = @('android/tools/release-assets.mjs','--apk-dir',$verifiedApkDir,'--out-dir',$out,'--version',$version,'--evidence',$evidence)
   & node @assetsArgs
   if ($LASTEXITCODE -ne 0) { throw 'Android release asset packaging failed' }
   Write-Host "Android release assets created in $out"
 } finally {
   Pop-Location
+  Exit-LvlReleaseOwner $owner
 }

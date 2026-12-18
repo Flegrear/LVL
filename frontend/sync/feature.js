@@ -93,6 +93,33 @@ const recoveryActions = (status) => {
 const stat = (label, value, note = "") => `<div class="ui-stat"><span class="ui-stat__label">${esc(label)}</span><span class="ui-stat__value">${esc(value)}</span>`
   + (note ? `<span class="ui-stat__note">${esc(note)}</span>` : "") + "</div>";
 
+export function syncSizeRecoveryMarkup(detail) {
+  if (!detail || !["preapply", "prepared"].includes(detail.phase)
+    || (detail.phase === "preapply") !== (detail.reason === "local_limit")
+    || !Number.isSafeInteger(detail.chunk) || detail.chunk < 1
+    || !Number.isSafeInteger(detail.chunks) || detail.chunks < detail.chunk || detail.chunks > 999999
+    || !Number.isSafeInteger(detail.records) || detail.records < 1 || detail.records > 2000
+    || !Number.isSafeInteger(detail.limitBytes) || detail.limitBytes < 1 || detail.limitBytes > 64 * 1024 * 1024)
+    return "";
+  const reasons = {
+    local_limit: "This operation has not uploaded any change files. The local size check refused it.",
+    missing: "No matching remote file was found. LVL cannot establish whether an earlier upload succeeded.",
+    different: "The original remote file contains different records. LVL cannot acknowledge or replace it.",
+    unreadable: "The original remote file could not be verified within the safety limits.",
+    changed: "The remote file changed during verification. LVL cannot acknowledge that version.",
+    provider_limit: "GitHub refused the file size and no matching committed file could be verified.",
+  };
+  if (!Object.hasOwn(reasons, detail.reason)) return "";
+  const heading = detail.phase === "prepared" ? "Pending immutable sync needs recovery" : "Local sync size limit reached";
+  const guidance = detail.phase === "prepared"
+    ? "Keep the original private repository and this recovery journal. Do not delete or overwrite remote files, repartition the journal, or downgrade LVL. Retry after the original file or size issue is resolved; share these numbers with support if needed."
+    : "Keep the local edits and recovery journal. Retry after resolving the size issue through normal Library edits or a compatible recovery build. Do not downgrade or delete sync history.";
+  return `<div class="sync-panel" data-sync-size-recovery><p class="settings-hint"><strong>${esc(heading)}</strong> · Chunk ${detail.chunk} of ${detail.chunks} · ${detail.records} records · Local limit ${detail.limitBytes} bytes</p>`
+    + `<p class="settings-hint">${esc(reasons[detail.reason])} ${esc(guidance)}</p>`
+    + `<p class="settings-hint">Archiving preserves the pending sync locally; it does not complete publication. Restore the archive and reconnect the original account before continuing.</p>`
+    + action("Archive pending sync and disconnect", "archive-disconnect", "secondary") + "</div>";
+}
+
 function githubPanel(status, ui) {
   if (status.step === "start") {
     if (!status.appReady || ui.showToken) {
@@ -142,7 +169,31 @@ function githubPanel(status, ui) {
     + `<p class="settings-hint">${repoLink(status)} · ${status.encrypted ? "Encrypted with your passphrase" : "Plain files"} · Checked every 10 s while LVL is open</p>`
     + (problems ? line(problems) : "")
     + line(syncStatusText(status))
-    + `<div class="settings-actions">${action("Sync now", "now", "primary")}</div>` + errorLine(status);
+    + syncSizeRecoveryMarkup(status.sizeRecovery)
+    + (status.destinationConfirmationRequired
+      ? '<p class="settings-hint">An older unfinished sync has no saved repository identity. Review the original private repository before allowing the pending changes to be published.</p>'
+        + action("Review original repository", "bind-destination", "primary")
+      : `<div class="settings-actions">${action(status.sizeRecovery ? "Retry sync" : "Sync now", "now", "primary")}</div>`) + errorLine(status);
+}
+
+// Confirmation is tied to the exact identity returned by the preview, never
+// just the displayed owner/repository name. The backend re-verifies it.
+export async function reviewSyncDestination(request, confirm, stillCurrent = () => true) {
+  const preview = await request("recovery/bind-destination", {});
+  const d = preview?.destination;
+  if (typeof preview?.repo !== "string" || !preview.repo ||
+      !Number.isSafeInteger(d?.accountId) || d.accountId <= 0 ||
+      !Number.isSafeInteger(d?.repositoryId) || d.repositoryId <= 0 ||
+      typeof d?.branch !== "string" || !d.branch || !stillCurrent())
+    throw new Error("The original sync destination could not be verified");
+  const destination = { accountId: d.accountId, repositoryId: d.repositoryId, branch: d.branch };
+  const sure = await confirm({
+    title: "Resume this older pending sync?",
+    confirmLabel: "Confirm original repository",
+    text: `Verify this is the original private repository: ${preview.repo} · branch ${d.branch} · repository ID ${d.repositoryId} · account ID ${d.accountId}. This binds the preserved pending changes to that exact destination. If you are unsure, cancel; your local edits remain safe.`,
+  });
+  if (!sure || !stillCurrent()) return;
+  return request("recovery/bind-destination", { destination });
 }
 
 // The initial browser migration may arrive after sync has already created
@@ -215,6 +266,7 @@ async function call(path, body) {
     error.code = code;
     error.detail = data?.detail || data?.message || code;
     error.recovery = data?.recovery || null;
+    error.sizeRecovery = data?.sizeRecovery || null;
     throw error;
   }
   return data;
@@ -240,6 +292,7 @@ function mount(card, ctx) {
   let inputRevision = 0;
   let actionError = "";
   let recoveryActionError = false;
+  let sizeActionError = false;
   const showActionError = () => {
     if (!actionFeedback) return;
     actionFeedback.hidden = !actionError;
@@ -295,10 +348,12 @@ function mount(card, ctx) {
     statusError = "";
     // A healthy poll can replace an obsolete step. It does not clear
     // a failed action while the user is still working on the same step.
-    if (status.step !== next.step
-      && (!recoveryActionError || status.step === "device" && next.step === "ready")) {
+    if ((sizeActionError && next.step === "ready" && !next.syncing && !next.sizeRecovery && !next.lastError)
+      || (status.step !== next.step
+      && (!recoveryActionError || status.step === "device" && next.step === "ready"))) {
       actionError = "";
       recoveryActionError = false;
+      sizeActionError = false;
       showActionError();
     }
     status = next;
@@ -354,10 +409,11 @@ function mount(card, ctx) {
       if (actionIntent !== intent || !card.isConnected) return;
       const kind = control?.dataset?.sync || form?.dataset?.syncForm;
       const recoveryResolved = ["disconnect", "archive-disconnect", "resume-archive", "token", "now",
-        "bootstrap-keep", "bootstrap-restore"].includes(kind);
+        "bootstrap-keep", "bootstrap-restore", "bind-destination"].includes(kind) && Boolean(next || kind !== "bind-destination");
       if (!recoveryActionError || recoveryResolved) {
         actionError = "";
         recoveryActionError = false;
+        sizeActionError = false;
         showActionError();
       }
       if (next) status = next;
@@ -365,8 +421,11 @@ function mount(card, ctx) {
     } catch (error) {
       if (actionIntent !== intent || !card.isConnected) return;
       actionError = error.message;
+      sizeActionError = Boolean(error.sizeRecovery);
+      if (error.sizeRecovery) status = { ...status, sizeRecovery: error.sizeRecovery };
       recoveryActionError = Boolean(error.recovery?.pending || error.status === 401
-        || ["sync_pending", "sync_account_mismatch", "sync_generation_changed", "sync_in_progress", "signed-out"].includes(error.code));
+        || error.sizeRecovery
+        || ["sync_pending", "sync_account_mismatch", "sync_generation_changed", "sync_in_progress", "sync_destination_changed", "sync_destination_confirmation_required", "signed-out"].includes(error.code));
       showActionError();
       toast(error.message);
     } finally {
@@ -491,6 +550,10 @@ function mount(card, ctx) {
       else if (name === "cancel") return call("github/cancel", {});
       else if (name === "copy") { await navigator.clipboard?.writeText(status.device?.userCode || ""); toast("Code copied"); }
       else if (name === "find") return call("github/find", {});
+      else if (name === "bind-destination") {
+        const owner = intent;
+        return reviewSyncDestination(call, confirmDialog, () => owner === intent && card.isConnected);
+      }
       else if (name === "now") {
         // The core app owns the SQLite CAS queue. Resolve that dependency only
         // through the feature host at click time: importing saved-state here

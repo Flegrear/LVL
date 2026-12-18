@@ -46,14 +46,16 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
-import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
-import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import kotlin.concurrent.thread
 import io.github.flegrear.lvl.readAtMost
+import io.github.flegrear.lvl.BoundedClients
+import io.github.flegrear.lvl.BoundedLineReader
 
 /**
  * Runs Comics extensions for LVL's server on Android. It speaks the desktop extension
@@ -72,7 +74,13 @@ class ExtensionHost(private val context: Context) {
 
     class RequestError(message: String, val status: Int = 400, val code: String? = null) : Exception(message)
 
-    val socketFile = File(context.filesDir, "run/ext-host.sock")
+    // A late Service teardown may overlap the successor's startup. Give each
+    // host its own pathname; never unlink a fixed pathname another host owns.
+    val socketFile = File(context.filesDir, "run/ext-host-${UUID.randomUUID().toString().replace("-", "").take(16)}.sock")
+    private val clients = BoundedClients<LocalSocket>(8)
+    private val writeWatchdog = ScheduledThreadPoolExecutor(1) { task ->
+        Thread(task, "lvl-ext-write-deadline").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val permits = Semaphore(8)
@@ -93,23 +101,38 @@ class ExtensionHost(private val context: Context) {
     @Synchronized
     fun start(): File {
         if (server != null) return socketFile
+        check(!stopped) { "The extension host has stopped" }
         socketFile.parentFile?.mkdirs()
-        socketFile.delete()
+        check(!socketFile.exists()) { "Extension host socket path already exists" }
         val socket = LocalSocket(LocalSocket.SOCKET_STREAM)
-        socket.bind(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
-        val listening = LocalServerSocket(socket.fileDescriptor)
+        var didBind = false
+        val listening = try {
+            socket.bind(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            didBind = true
+            LocalServerSocket(socket.fileDescriptor)
+        } catch (error: Exception) {
+            runCatching { socket.close() }
+            // The pathname was unique to this host; clean only this failed bind.
+            if (didBind) socketFile.delete()
+            throw error
+        }
         bound = socket
         server = listening
         thread(name = "lvl-ext-host", isDaemon = true) {
             while (true) {
                 val client = try { listening.accept() } catch (_: Exception) { break }
                 // Only this app's own processes (LVL's server) may use the extensions.
-                if (client.peerCredentials.uid != Process.myUid()) {
-                    Log.w(TAG, "Refused a connection from uid ${client.peerCredentials.uid}")
+                if (runCatching { client.peerCredentials.uid == Process.myUid() }.getOrDefault(false).not() ||
+                    !clients.admit(client)) {
                     runCatching { client.close() }
                     continue
                 }
-                thread(name = "lvl-ext-host-client", isDaemon = true) { serve(client) }
+                thread(name = "lvl-ext-host-client", isDaemon = true) {
+                    try { serve(client) } finally {
+                        clients.release(client)
+                        runCatching { client.close() }
+                    }
+                }
             }
         }
         Log.i(TAG, "Listening on ${socketFile.absolutePath}")
@@ -126,33 +149,36 @@ class ExtensionHost(private val context: Context) {
         }
         runCatching { server?.close() }
         runCatching { bound?.close() }
+        clients.retire().forEach { runCatching { it.close() } }
+        writeWatchdog.shutdownNow()
+        val hadSocket = bound != null
         server = null
         bound = null
-        socketFile.delete()
         scope.cancel()
+        if (hadSocket) socketFile.delete()
     }
 
     private fun serve(client: LocalSocket) {
         val output = BufferedWriter(OutputStreamWriter(client.outputStream, Charsets.UTF_8))
-        val write = { message: JsonObject ->
-            synchronized(output) {
+        val writer = HostSocketWriter(writeWatchdog,
+            sink = { message ->
                 output.write(message.toString())
                 output.write("\n")
                 output.flush()
-            }
-        }
+            },
+            closeTransport = { client.close() })
+        val write = writer::write
         // Every socket owns its accepted replies. EOF must not abandon queued
         // work or permit a late extension callback to write a second answer.
-        val replies = HostResponseDrain(writer = { message ->
-            runCatching { write(message) }
-            Unit
-        })
+        val replies = HostResponseDrain(writer)
         try {
             write(buildJsonObject { put("ready", true); put("version", PROTOCOL_VERSION) })
-            val input = BufferedReader(InputStreamReader(client.inputStream, Charsets.UTF_8))
-            while (true) {
+            val input = BoundedLineReader(client.inputStream, { client.soTimeout = it },
+                maximumBytes = 4 * 1024 * 1024, lineTimeoutMs = 10_000, idleTimeoutMs = 0)
+            while (clients.owns(client)) {
                 val line = input.readLine() ?: break
                 if (line.isBlank()) continue
+                if (!clients.owns(client)) break
                 val id = runCatching { json.parseToJsonElement(line).jsonObject["id"] }
                     .getOrNull() ?: JsonNull
                 val ticket = replies.admit(id)
@@ -183,7 +209,7 @@ class ExtensionHost(private val context: Context) {
                 }
             }
             canceled.forEach { it.cancel?.invoke() }
-            runCatching { client.close() }
+            writer.abort()
         }
     }
 
@@ -607,56 +633,6 @@ class ExtensionHost(private val context: Context) {
             count
         } ?: throw RequestError("Site verification changed before cookie application", 409, "check-open")
         return buildJsonObject { put("added", added) }
-    }
-}
-
-/**
- * Connection-local reply ownership for protocol v1. The 15-second EOF window
- * is bounded for pending handlers, and the same monitor prevents an already
- * canceled callback from publishing a second response. Socket I/O itself is
- * not a process quiescence or hard network-write deadline.
- */
-internal class HostResponseDrain(
-    private val writer: (JsonObject) -> Unit,
-    private val maximumPending: Int = 64,
-) {
-    init { require(maximumPending > 0) }
-    class Ticket internal constructor(val id: JsonElement) {
-        @Volatile var cancel: (() -> Unit)? = null
-    }
-
-    private val monitor = Object()
-    private val pending = LinkedHashSet<Ticket>()
-    private var accepting = true
-
-    fun admit(id: JsonElement): Ticket? = synchronized(monitor) {
-        if (!accepting || pending.size >= maximumPending) null
-        else Ticket(id).also { pending.add(it) }
-    }
-
-    fun answer(ticket: Ticket, reply: JsonObject): Boolean = synchronized(monitor) {
-        if (!pending.remove(ticket)) return@synchronized false
-        try { writer(reply) } finally { monitor.notifyAll() }
-        true
-    }
-
-    fun finish(timeoutMs: Long, canceled: (Ticket) -> JsonObject): List<Ticket> {
-        require(timeoutMs >= 0L)
-        return synchronized(monitor) {
-            accepting = false
-            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
-            while (pending.isNotEmpty()) {
-                val remaining = deadline - System.nanoTime()
-                if (remaining <= 0L) break
-                monitor.wait(remaining / 1_000_000L, (remaining % 1_000_000L).toInt())
-            }
-            val unfinished = pending.toList()
-            for (ticket in unfinished) {
-                pending.remove(ticket)
-                try { writer(canceled(ticket)) } finally { monitor.notifyAll() }
-            }
-            unfinished
-        }
     }
 }
 

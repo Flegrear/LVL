@@ -535,6 +535,7 @@ export function finishPopupWindow(action) {
   window.clearInterval(popupReportTimer);
   popupReportTimer = null;
   popupReport(action);
+  video.__lvlRetireTorrentPause?.();
   video.pause();
 }
 
@@ -554,7 +555,10 @@ export async function startPopupPlayback() {
   }
   video.playbackRate = playback.rate;
   video.defaultPlaybackRate = playback.rate;
-  if (playback.paused) video.pause();
+  if (playback.paused) {
+    video.__lvlTorrentPauseReason?.("popup-handoff-paused");
+    video.pause();
+  }
   popupReportTimer = window.setInterval(() => { if (frame.classList.contains("has-video")) popupReport(); }, 1000);
   window.addEventListener("pagehide", () => popupReport("close"), { once: true });
 }
@@ -608,7 +612,10 @@ async function openDesktopFloating() {
         // The browser's own window close must not leave invisible audio playing
         // on a hidden Watch route.
         floatingManual = false;
-        if (!viewActive("watch")) video.pause();
+        if (!viewActive("watch")) {
+          video.__lvlRetireTorrentPause?.();
+          video.pause();
+        }
       }, { once: true });
       showSiteFloating(false);
       updateFloatingControls();
@@ -718,6 +725,7 @@ export function wireFloatingPlayer() {
       return;
     }
     floatingManual = false;
+    video.__lvlRetireTorrentPause?.();
     video.pause();
     closeDesktopFloating();
     showSiteFloating(false);

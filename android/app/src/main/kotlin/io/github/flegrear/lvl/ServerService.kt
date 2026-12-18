@@ -129,8 +129,10 @@ class ServerService : Service(), AppUpdater.Server {
     private var pendingClearCache = false
     private var clearingCache = false
     @Volatile private var destroyed = false
-    private val extensionHost by lazy { ExtensionHost(this) }
-    val updater by lazy { AppUpdater(this, this) }
+    private val extensionHostDelegate = lazy { ExtensionHost(this) }
+    private val extensionHost by extensionHostDelegate
+    private val updaterDelegate = lazy { AppUpdater(this, this) { !destroyed && statusService === this } }
+    val updater by updaterDelegate
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -178,9 +180,9 @@ class ServerService : Service(), AppUpdater.Server {
                 .onFailure { Log.e("LVL-Server", "Service teardown failed", it) }
                 .getOrDefault(false)
             if (!stopped) Log.e("LVL-Server", "Node/worker did not terminate within service stop bounds")
-            runCatching { extensionHost.stop() }
+            runCatching { if (extensionHostDelegate.isInitialized()) extensionHost.stop() }
                 .onFailure { Log.e("LVL-Server", "Extension host stop failed", it) }
-            runCatching { updater.stop() }
+            runCatching { if (updaterDelegate.isInitialized()) updater.stop() }
                 .onFailure { Log.e("LVL-Server", "Update bridge stop failed", it) }
             signalReadiness()
         }
@@ -334,7 +336,16 @@ class ServerService : Service(), AppUpdater.Server {
         }
         try {
             check(stopServer()) { "The server hasn't stopped; the update wasn't installed" }
-            change()
+            // A new Service can be created after the old worker released its
+            // Node slot. Reserve that same process-wide slot for the file swap.
+            nodeOwnership.acquire(isStopped = { destroyed || statusService !== this },
+                nowMs = { SystemClock.elapsedRealtime() })
+            try {
+                synchronized(lifecycle) {
+                    check(!destroyed && statusService === this) { "The service has stopped" }
+                    change()
+                }
+            } finally { nodeOwnership.release(null) }
         } finally {
             synchronized(lifecycle) { replacing = false }
             launchServer() // Won't start another Node while the previous child is alive.
@@ -346,17 +357,37 @@ class ServerService : Service(), AppUpdater.Server {
         val child = ProcessBuilder(listOf(node.path) + args).directory(AppFiles.dir(this)).redirectErrorStream(true)
             .apply { environment().apply { put("HOME", filesDir.path); put("TMPDIR", File(filesDir, "tmp").apply { mkdirs() }.path) } }
             .start()
-        child.outputStream.close()
         val output = StringBuilder()
-        val reader = thread(name = "lvl-update-node") {
-            child.inputStream.bufferedReader().forEachLine { line -> synchronized(output) { if (output.length < 64_000) output.appendLine(line) } }
+        try {
+            child.outputStream.close()
+            val reader = thread(name = "lvl-update-node", isDaemon = true) {
+                runCatching {
+                    child.inputStream.reader().use { input ->
+                        val buffer = CharArray(4096)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            synchronized(output) {
+                                val keep = minOf(read, 64_000 - output.length)
+                                if (keep > 0) output.append(buffer, 0, keep)
+                            }
+                        }
+                    }
+                }
+            }
+            val completed = awaitUpdateChild(child, timeoutMs) {
+                Log.e("LVL-Updates", "Update helper still alive after termination request; retaining its owned files")
+            }
+            if (!completed) return -1 to "The update step took too long"
+            reader.join(2000)
+            if (reader.isAlive) return -1 to "The update output did not finish"
+            return child.exitValue() to synchronized(output) { output.toString() }
+        } finally {
+            if (child.isAlive) awaitUpdateChild(child, 0L) {
+                Log.e("LVL-Updates", "Retaining files until the failed update helper exits")
+            }
+            runCatching { child.inputStream.close() }
         }
-        if (!child.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
-            child.destroyForcibly()
-            return -1 to "The update step took too long"
-        }
-        reader.join(2000)
-        return child.exitValue() to synchronized(output) { output.toString() }
     }
 
     private fun confirmWhenStable(child: Child) {
@@ -452,6 +483,10 @@ class ServerService : Service(), AppUpdater.Server {
             nodeOwnership.acquire(isStopped = { destroyed || statusService !== this },
                 nowMs = { SystemClock.elapsedRealtime() })
             ownsNodeGeneration = true
+            // A settled stage is no longer used by a helper. Retire only
+            // proven abandoned stages before storage admission, without
+            // touching the live app, rollback, or an in-flight updater.
+            AppUpdater.recoverStages(filesDir)
             if (clearCache) {
                 try {
                     StorageRecovery.clearCachedVideos(filesDir, PORT) {
@@ -516,6 +551,11 @@ class ServerService : Service(), AppUpdater.Server {
                 }
                 put("LVL_ACCESS_TOKEN", childAccessToken)
                 put("LVL_ANDROID_CHILD_SECRET", identity.childEnvironmentKey)
+                if (isLvlTelevision()) {
+                    put("LVL_TV_EPHEMERAL_TORRENTS", "1")
+                } else {
+                    remove("LVL_TV_EPHEMERAL_TORRENTS")
+                }
                 put("PORT", PORT.toString())
                 put("LANGUAGE_VIDEO_LEARNER_DATA_ROOT", dataDir.path)
                 put("TMPDIR", tmpDir.path)

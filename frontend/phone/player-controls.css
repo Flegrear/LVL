@@ -435,3 +435,110 @@ html.phone-player-ui-ready .phone-player-volume-row #player-volume::-moz-range-t
     --phone-fullscreen-control-gap:3px;
   }
 }
+
+/* The native phone exposes one action row at every width. At 300px the
+   eight cells shrink horizontally, keeping 44px tall button hit areas. */
+html.phone-player-native #video-frame #compat-controls {
+  box-sizing:border-box;
+  padding-inline:max(6px,env(safe-area-inset-left)) max(6px,env(safe-area-inset-right));
+  container:native-phone-player / inline-size;
+  gap:6px;
+}
+html.phone-player-native:not(.phone-player-fullscreen) #video-frame #compat-controls {
+  padding-block-start:22px;
+}
+html.phone-player-native #video-frame #compat-controls .player-control-row {
+  display:grid;
+  grid-auto-flow:column;
+  grid-auto-columns:minmax(0,1fr);
+  align-items:center;
+  justify-items:center;
+  gap:clamp(2px,1vw,6px);
+  width:100%;
+  min-width:0;
+  max-width:none;
+  justify-self:stretch;
+  padding:0;
+  overflow:visible;
+}
+html.phone-player-native #video-frame #compat-controls .player-control-row > button:not([hidden]) {
+  display:grid !important;
+  place-items:center;
+  box-sizing:border-box;
+  width:100%;
+  min-width:0;
+  max-width:48px;
+  height:44px;
+  min-height:44px;
+  max-height:44px;
+  margin:0;
+  padding:0;
+  touch-action:manipulation;
+}
+html.phone-player-native #video-frame #compat-controls .player-control-row > [hidden],
+html.phone-player-native #video-frame #compat-controls > [hidden] {
+  display:none !important;
+}
+html.phone-player-native #video-frame #compat-controls .player-timeline-row {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto;
+  gap:7px;
+  min-width:0;
+  align-items:center;
+}
+html.phone-player-native #video-frame #compat-controls .player-timeline-row > #compat-time {
+  display:inline-block !important;
+  min-width:0;
+  white-space:nowrap;
+  font:600 11px/1.2 var(--font-sans);
+}
+
+html.phone-player-native #video-frame #compat-controls .player-control-row > #player-seek-back { justify-self:start; }
+html.phone-player-native #video-frame #compat-controls .player-control-row > #player-fullscreen { justify-self:end; }
+html.phone-player-native #video-frame #compat-controls .player-control-row > .player-volume { display:none !important; }
+/* Eight 44px controls + 7/8 gaps + one 72px slider; only player width matters. */
+@container native-phone-player (min-width:472px) {
+  html.phone-player-native #video-frame #compat-controls .player-control-row {
+    grid-template-columns:repeat(6,minmax(44px,1fr)) minmax(72px,1.9fr) repeat(2,minmax(44px,1fr));
+  }
+  html.phone-player-native #video-frame #compat-controls .player-control-row > .player-volume {
+    display:flex !important;
+    position:relative;
+    width:100%;
+    min-width:0;
+    align-items:center;
+  }
+  /* The right zone shows hardware boost but cannot request it. The native
+     range occupies only the normal half and mirrors the OS volume steps. */
+  html.phone-player-native #video-frame #compat-controls .player-control-row > .player-volume::after {
+    content:"";
+    position:absolute;
+    inset-inline:50% 0;
+    inset-block-start:50%;
+    transform:translateY(-50%);
+    height:7px;
+    border-inline-start:2px solid rgba(0,0,0,.5);
+    border-start-end-radius:4px;
+    border-end-end-radius:4px;
+    background:linear-gradient(to right,var(--android-volume-boost) 0 var(--phone-boost-display, 0%),
+      var(--android-volume-boost-rest) var(--phone-boost-display, 0%) 100%);
+    pointer-events:none;
+  }
+  html.phone-player-native #video-frame #compat-controls .player-control-row #player-volume {
+    flex:0 0 50%;
+    width:50%;
+    height:44px;
+    --volume-track:linear-gradient(to right,var(--android-volume-base) 0 var(--volume-fill),
+      var(--android-volume-base-rest) var(--volume-fill) 100%);
+  }
+  html.phone-player-native #video-frame #compat-controls .player-control-row #player-volume::-webkit-slider-runnable-track {
+    border-start-end-radius:0;
+    border-end-end-radius:0;
+  }
+  @media (forced-colors: active) {
+    html.phone-player-native #video-frame #compat-controls .player-control-row > .player-volume::after {
+      background:GrayText;
+      border-inline-start-color:CanvasText;
+    }
+  }
+}

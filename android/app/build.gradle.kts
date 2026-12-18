@@ -1,4 +1,6 @@
 import groovy.json.JsonSlurper
+import groovy.json.JsonOutput
+import java.security.MessageDigest
 import javax.inject.Inject
 
 plugins {
@@ -86,6 +88,9 @@ android {
     packaging {
         // Node and FFmpeg run as executables, so they must be extracted to the native library folder.
         jniLibs.useLegacyPackaging = true
+        // These executables are already stripped by the pinned native recipe.
+        // Keep their exact bytes for the signed APK provenance verifier.
+        jniLibs.keepDebugSymbols += setOf("**/libnode_exec.so", "**/libffmpeg_exec.so", "**/libffprobe_exec.so", "**/libquickjs.so", "**/libzstd-kmp.so")
         resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES")
     }
 
@@ -190,3 +195,33 @@ dependencies {
 }
 
 layout.buildDirectory.set(worktree.resolve("build/android-gradle/app"))
+
+// Capture original resolved runtime artifacts before AGP transforms the AARs.
+// The final APK verifier independently checks the QuickJS and Zstd AAR/JNI pins.
+val releaseDependencyReceipt = tasks.register("releaseDependencyReceipt") {
+    val receipt = layout.buildDirectory.file("release-dependencies.json")
+    val snapshot = layout.buildDirectory.dir("release-dependency-inputs")
+    outputs.file(receipt)
+    outputs.dir(snapshot)
+    outputs.upToDateWhen { false }
+    doLast {
+        val directory = snapshot.get().asFile
+        if (!directory.exists()) directory.mkdirs()
+        check(directory.isDirectory && directory.list()?.isEmpty() == true) { "A clean dependency snapshot is required" }
+        val rows = configurations.getByName("releaseRuntimeClasspath").incoming.artifacts.artifacts.map { artifact ->
+            val file = artifact.file
+            val digest = MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            val target = directory.resolve(digest).resolve(file.name)
+            if (!target.exists()) file.copyTo(target)
+            listOf(artifact.id.componentIdentifier.displayName, file.name, digest)
+        }.distinct().sortedBy { it.joinToString("\t") }
+        check(rows.map { it.take(2) }.distinct().size == rows.size) { "Conflicting Android dependency identity" }
+        val out = receipt.get().asFile
+        out.parentFile.mkdirs()
+        out.writeText(JsonOutput.toJson(rows) + "\n")
+    }
+}
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    dependsOn(releaseDependencyReceipt)
+}

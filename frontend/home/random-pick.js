@@ -15,6 +15,7 @@ import { libraryArtCached } from "../watch/episode-navigation.js";
 import { buildLibrarySeries, libraryEntryById, librarySeriesForEntry } from "../library/library-data.js";
 import { openHomeTitle, openLibrarySeries, openTitlePage, titleRoute, titleSubject } from "../title/title-page.js";
 import { resolveAnimeBrowserCatalog } from "./anime-browser.js";
+import { isTvCatalogVideo, tvVideoItems, tvWatchOnly } from "../tv/tv-watch-only.js";
 
 // restoreScroll: Back and Forward return to where the page was scrolled (the title page is
 // opened at its top).
@@ -179,7 +180,7 @@ async function openRandomRecommendedPick(pick, saved, category = "all") {
     const params = new URLSearchParams({ q: pick.title });
     try {
       const searched = await fetchJson(`/api/catalog/search?${params}`);
-      const match = verifiedRandomCatalogMatch(pick, searched?.results);
+      const match = verifiedRandomCatalogMatch(pick, tvVideoItems(searched?.results));
       if (!match || randomSeen(findSavedRandomTitle(saved, {
         imdbId: match.id, title: pick.title, titleAlt: pick.titleAlt,
       }))) return false;
@@ -229,7 +230,9 @@ async function openRandomRecommendation({ category = randomActiveCategory() } = 
       }
     }
     const saved = buildLibrarySeries();
+    const onlyVideo = tvWatchOnly();
     const candidates = (result?.picks || []).filter((pick) => ["movie", "series"].includes(String(pick.type || "").toLowerCase())
+      && (!onlyVideo || isTvCatalogVideo(pick))
       && randomPickMatchesCategory(pick, category)
       && (/^tt\d{5,12}$/.test(String(pick.imdbId || ""))
         || (pick.source === "anilist" && /^https:\/\/anilist\.co\/anime\/\d+/.test(pick.url || ""))

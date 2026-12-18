@@ -276,7 +276,18 @@ export function spreadsFor(pages, { offset = false, wide = null } = {}) {
 export function spreadOf(page, pages, { offset = false, wide = null } = {}) {
   if (pages <= 1 || page <= 0) return [0];
   const at = Math.min(page, pages - 1);
-  return spreadsFor(pages, { offset, wide }).find((group) => group.includes(at)) || [at];
+  // A cover, offset page or wide image breaks the pairing. Only the
+  // previous break and the next page can affect this spread. Resolve on
+  // every call: the reader learns which pages are wide as images load.
+  let first = offset ? 2 : 1;
+  if (at < first || !Number.isInteger(at) || wide?.has(at)) return [at];
+  if (wide && wide.size !== 0) {
+    for (let previous = at - 1; previous >= first; previous--) {
+      if (wide.has(previous)) { first = previous + 1; break; }
+    }
+  }
+  const left = at - (at - first) % 2;
+  return left + 1 < pages && !wide?.has(left + 1) ? [left, left + 1] : [left];
 }
 
 // The visible count is a one-based page identity, even when a spread shows

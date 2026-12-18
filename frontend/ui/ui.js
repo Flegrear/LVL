@@ -493,7 +493,7 @@ export function updateShelf(shelf) {
 
 // A shelf whose content the browser is skipping (content-visibility: auto, off
 // screen) is measured when it is shown; reading it now would lay it out.
-const shelfRendered = (shelf) => shelf.querySelector(".ui-shelf__track")?.checkVisibility?.({ contentVisibilityAuto: true }) !== false;
+const shelfRendered = (shelf) => !!shelf && shelf.querySelector(".ui-shelf__track")?.checkVisibility?.({ contentVisibilityAuto: true }) !== false;
 
 export function updateShelves(shelves) {
   const measured = [...shelves].filter(shelfRendered).map(measureShelf).filter(Boolean);
@@ -512,9 +512,10 @@ function shelfPage(track) {
 
 // Each shelf is measured when the browser has laid out its track (and again when
 // the track's size changes, as on a window resize), so binding never forces a
-// synchronous layout. Observing again re-measures a shelf whose cards changed.
+// synchronous layout. Retire the existing observation before observing again:
+// a same-size track can acquire different scrollWidth when its cards change.
 let shelfSizes = null;
-function watchShelfSize(shelf, track) {
+function watchShelfSize(shelf, track, rebind = false) {
   if (typeof ResizeObserver === "undefined") { updateShelf(shelf); return; }
   shelfSizes ??= new ResizeObserver((entries) => {
     const owners = [];
@@ -529,6 +530,7 @@ function watchShelfSize(shelf, track) {
     // Every shelf is measured before any is updated, so one layout serves all.
     owners.map(measureShelf).filter(Boolean).forEach(applyShelf);
   });
+  if (rebind) shelfSizes.unobserve(track);
   shelfSizes.observe(track);
 }
 
@@ -538,7 +540,7 @@ export function bindShelves(root = document) {
   shelves.forEach((shelf) => {
     const track = shelf.querySelector(".ui-shelf__track");
     if (!track) return;
-    if (shelf.dataset.uiBound === "1") { watchShelfSize(shelf, track); return; }
+    if (shelf.dataset.uiBound === "1") { watchShelfSize(shelf, track, true); return; }
     shelf.dataset.uiBound = "1";
     shelf.addEventListener("click", (event) => {
       const button = event.target.closest("[data-ui-shelf-prev], [data-ui-shelf-next]");
@@ -686,13 +688,51 @@ export function bindHero(hero, { interval = 8000 } = {}) {
   };
 }
 
+// Shared chapter artwork: lazy-load the original still, then the exact
+// secondary episode, then series art, then the labelled placeholder.
+// Failed primary URLs are remembered briefly across chapter list rerenders.
+const failedChapterImages = new Map();
+const CHAPTER_IMAGE_FAILURE_TTL = 5 * 60_000;
+const CHAPTER_IMAGE_FAILURE_LIMIT = 512;
+
+export function chapterArtworkMarkup({ thumbnail = "", imdbId = "", season, episode, title = "", label = "", backdrop = "", poster = "" } = {}) {
+  const alternate = /^tt\d{5,12}$/.test(imdbId) && Number.isSafeInteger(season) && season > 0 && season <= 999
+    && Number.isSafeInteger(episode) && episode > 0 && episode <= 9999
+    ? `/api/catalog/episode-artwork?id=${imdbId}&season=${season}&episode=${episode}` : "";
+  const primary = thumbnail && !(alternate && failedChapterImages.get(thumbnail) > Date.now()) ? thumbnail : "";
+  const image = primary || alternate || backdrop || poster;
+  if (!image) return `<img src="${escapeHtml(artworkFallback(title, { ratio: "wide", label }))}" alt="" />`;
+  const nextEpisode = primary && alternate && alternate !== image ? alternate : "";
+  const backups = [...new Set([backdrop, poster].filter(value => value && value !== image && value !== nextEpisode && value !== thumbnail))];
+  return `<img src="${escapeHtml(image)}" alt="" loading="lazy" decoding="async" data-fallback="wide" data-fallback-title="${escapeHtml(title)}" data-fallback-label="${escapeHtml(label)}"${nextEpisode ? ` data-fallback-episode="${escapeHtml(nextEpisode)}" data-fallback-primary="${escapeHtml(primary)}"` : ""}${backups[0] ? ` data-fallback-src="${escapeHtml(backups[0])}"` : ""}${backups[1] ? ` data-fallback-poster="${escapeHtml(backups[1])}"` : ""} />`;
+}
+
 // Images: a failed responsive variant first retries the exact URL the catalog listed
 // (data-fallback-src); only then does artwork become the monochrome placeholder and a logo
 // give way to the text title.
 function applyImageFallback(img) {
+  const episode = img.dataset.fallbackEpisode;
+  if (episode) {
+    const primary = img.dataset.fallbackPrimary;
+    delete img.dataset.fallbackEpisode;
+    delete img.dataset.fallbackPrimary;
+    if (primary) {
+      failedChapterImages.delete(primary);
+      while (failedChapterImages.size >= CHAPTER_IMAGE_FAILURE_LIMIT) failedChapterImages.delete(failedChapterImages.keys().next().value);
+      failedChapterImages.set(primary, Date.now() + CHAPTER_IMAGE_FAILURE_TTL);
+    }
+    img.removeAttribute("srcset");
+    img.removeAttribute("sizes");
+    img.src = episode;
+    return;
+  }
   const retry = img.dataset.fallbackSrc;
   if (retry) {
     delete img.dataset.fallbackSrc;
+    if (img.dataset.fallbackPoster) {
+      img.dataset.fallbackSrc = img.dataset.fallbackPoster;
+      delete img.dataset.fallbackPoster;
+    }
     img.removeAttribute("srcset");
     img.removeAttribute("sizes");
     img.src = retry;
@@ -708,7 +748,7 @@ function applyImageFallback(img) {
   delete img.dataset.fallback;
   img.removeAttribute("srcset");
   img.removeAttribute("sizes");
-  img.src = artworkFallback(img.dataset.fallbackTitle || "", { ratio });
+  img.src = artworkFallback(img.dataset.fallbackTitle || "", { ratio, label: img.dataset.fallbackLabel || "" });
 }
 
 function markLogoLoaded(img) {

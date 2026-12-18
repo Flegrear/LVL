@@ -18,8 +18,9 @@ import { compareStamps, createClock, newDeviceId, parseStamp } from "../../share
 import { createRegistry } from "../../shared/sync/records.js";
 import { verifiedVideoEpisodeKey, verifiedVideoWorkKey } from "../../shared/sync/video-state.js";
 import { deriveKeyBytes, fromBase64, importKeyBytes, newKdfSettings, passphraseMatches, toBase64 } from "../../shared/sync/crypto.js";
-import { SETTINGS_FILE, createSyncLog, newSettingsFile, readSettingsFile } from "../../shared/sync/log.js";
+import { SETTINGS_FILE, MAX_SYNC_FILE_BYTES, changePath, createSyncLog, newSettingsFile, readSettingsFile } from "../../shared/sync/log.js";
 import { createSyncJournal } from "./journal.js";
+import { APP_STATE_SCHEMA_VERSION } from "../persistence/app-db.js";
 
 const META_KEY = "sync";
 const SYNC_REPO = "lvl-sync";
@@ -32,6 +33,23 @@ const MAX_RETRY_MS = 15 * 60_000;
 const PROGRESS_BATCH_MS = 10_000;
 const RENEW_BEFORE_MS = 5 * 60_000;
 const SNAPSHOT_EVERY = 50;
+const CHANGE_CHUNK_SIZE = 2000; // Existing journal v1 cursor and immutable identity.
+const MAX_SETUP_WORK = 4;
+
+// Only finite numeric metadata and closed enums may reach the size-recovery
+// status/API. Never include a path, account, content, provider body or token.
+export function redactSizeRecovery(value) {
+  if (!value || !["preapply", "prepared"].includes(value.phase)
+    || !["local_limit", "missing", "different", "unreadable", "changed", "provider_limit"].includes(value.reason)
+    || (value.phase === "preapply") !== (value.reason === "local_limit")
+    || !Number.isSafeInteger(value.chunk) || value.chunk < 1
+    || !Number.isSafeInteger(value.chunks) || value.chunks < value.chunk || value.chunks > 999999
+    || !Number.isSafeInteger(value.records) || value.records < 1 || value.records > CHANGE_CHUNK_SIZE
+    || !Number.isSafeInteger(value.limitBytes) || value.limitBytes < 1 || value.limitBytes > MAX_SYNC_FILE_BYTES)
+    return null;
+  const { phase, reason, chunk, chunks, records, limitBytes } = value;
+  return { phase, reason, chunk, chunks, records, limitBytes };
+}
 
 const stable = (value) => (Array.isArray(value) ? `[${value.map(stable).join(",")}]`
   : value && typeof value === "object" ? `{${Object.keys(value).filter((key) => value[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${stable(value[key])}`).join(",")}}`
@@ -95,7 +113,7 @@ const legacyItemHash = (type, value) => {
   return hashOf(value);
 };
 
-export function createSyncService({ db, getMeta, setMeta, github, local, app = {}, repoName = SYNC_REPO, now = Date.now, log = console, timers = { setTimeout, clearTimeout } } = {}) {
+export function createSyncService({ db, getMeta, setMeta, github, local, app = {}, repoName = SYNC_REPO, now = Date.now, log = console, timers = { setTimeout, clearTimeout }, maxWriteBytes, pullBudget } = {}) {
   const records = createRegistry(undefined, { now });
   db.exec("CREATE TABLE IF NOT EXISTS sync_items (item_key TEXT PRIMARY KEY, change_json TEXT NOT NULL, local_hash TEXT)");
   db.exec(`CREATE TABLE IF NOT EXISTS sync_recovery_archive (
@@ -108,7 +126,16 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
   // SQLite writer lock, so their checkpoint must use the raw statement.
   const metaInTransaction = db.prepare(`INSERT INTO app_meta(key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
+  // The fallback raw write joins an already-held transaction. It must not
+  // bypass the app database's downgrade guard (which normally runs after
+  // BEGIN IMMEDIATE).
+  const assertSupportedSchema = () => {
+    const version = Number(getMeta("schema_version"));
+    if (Number.isFinite(version) && version > APP_STATE_SCHEMA_VERSION)
+      throw new Error(`Unsupported newer app-state schema version ${version}; this build supports ${APP_STATE_SCHEMA_VERSION}`);
+  };
   const writeCheckpointLocked = (value) => {
+    assertSupportedSchema();
     try { return setMeta(META_KEY, value); }
     catch (error) {
       // app-db's public setMeta starts its own transaction, which SQLite
@@ -125,10 +152,15 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
   if (needsDevice) save();
   let device = null; // the device sign-in in progress
   let startingDevice = null; // pending device-code request and its connection intent
+  // Logical cancellation is not physical completion (including expensive KDF
+  // and revoked device flows). Retain each admitted producer until settlement.
+  const setupOwners = new Set();
   let running = null;
   let runningOptions = null;
   let timer = null;
+  let timerOwner = null;
   let lastError = "";
+  let sizeRecovery = null;
   let reloadNeeded = 0;
   let repoMissing = false;
   let stopped = false;
@@ -147,26 +179,67 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
   let lastObservedHead = null;
   let progressDeadline = 0;
   const scope = () => `${settings.device}:${settings.repo?.owner || ""}/${settings.repo?.name || ""}:${settings.encrypted ? "encrypted" : "plain"}`;
+  function assertSetupAdmission(transition = false) {
+    if (stopped || closing) throw Object.assign(new Error("Sync service stopped"), { code: "sync_stopped", status: 409 });
+    assertSupportedSchema();
+    if (setupOwners.size >= MAX_SETUP_WORK || (transition && [...setupOwners].some(owner => owner.transition)))
+      throw Object.assign(new Error("Sync setup is busy. Retry after the current request finishes."), { code: "sync_setup_busy", status: 503 });
+  }
+  function ownSetupWork(produce, transition = false) {
+    assertSetupAdmission(transition);
+    const owner = { transition, promise: null };
+    const { promise, resolve, reject } = Promise.withResolvers();
+    owner.promise = promise.finally(() => setupOwners.delete(owner));
+    setupOwners.add(owner);
+    try { resolve(produce()); } catch (error) { reject(error); }
+    return owner.promise;
+  }
+  const drainReceipt = () => ({ drained: !running && setupOwners.size === 0,
+    pending: Number(Boolean(running)) + setupOwners.size });
   // Causal projection proofs belong to the exact device/repository/format
   // scope. A different sign-in cannot inherit another account's accepted HLC.
   const bindLocalCausality = (value = scope()) => local.setCausalScope?.(value);
   bindLocalCausality();
-  const saveCredentials = () => {
+  const generationChanged = () => Object.assign(new Error("Sync checkpoint changed in another process; reload and retry"), { code: "sync_generation_changed", status: 409 });
+  const assertCheckpoint = previous => {
+    assertSupportedSchema();
+    if (getMeta(META_KEY) !== previous) throw generationChanged();
+  };
+  const captureSetupCheckpoint = () => {
+    assertSupportedSchema();
     const previous = getMeta(META_KEY);
+    // Accept equivalent legacy JSON formatting, not a stale in-memory owner.
+    if (previous !== JSON.stringify(settings) && stable(JSON.parse(previous || "{}")) !== stable(settings)) throw generationChanged();
+    return previous;
+  };
+  function saveSetup(next, previous, resetItems = false) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      assertCheckpoint(previous);
+      if (journal.load()) throw generationChanged();
+      if (resetItems) db.exec("DELETE FROM sync_items");
+      writeCheckpointLocked(JSON.stringify(next));
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+    settings = next;
+  }
+  const saveCredentials = (previous) => {
+    assertCheckpoint(previous);
     const updated = JSON.stringify(settings);
     const pending = journal.load();
     if (pending) {
       if (pending.scope !== scope()) throw new Error("Cannot authorize an unfinished sync for a different repository");
       journal.rebindCheckpoint(pending.operationId, previous, updated, () => writeCheckpointLocked(updated));
-    } else setMeta(META_KEY, updated);
+    } else saveSetup(settings, previous);
   };
   const assertEpoch = (epoch) => {
     if (stopped || epoch !== accountEpoch || step() !== "ready")
       throw Object.assign(new Error("Sync account changed while an operation was running; the original journal was preserved"), { code: "sync_account_changed" });
   };
-  const setupAlive = (epoch) => {
+  const setupAlive = (epoch, checkpoint) => {
     if (stopped || closing || epoch !== accountEpoch)
       throw Object.assign(new Error("Sync setup was cancelled or stopped"), { code: "sync_setup_cancelled", status: 409 });
+    if (checkpoint !== undefined) assertCheckpoint(checkpoint);
   };
   const accountMatches = (user) => {
     if (!user?.login) return false;
@@ -185,7 +258,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       throw Object.assign(new Error('Recover the original repository before switching GitHub accounts'), {
         code: 'sync_pending', status: 409,
       });
-    Object.assign(settings, { repo: null, joining: false, encrypted: false, key: '', kdf: null,
+    Object.assign(settings, { repo: null, destination: null, joining: false, encrypted: false, key: '', kdf: null,
       seen: {}, deferredPaths: [], nextSeq: 1, remoteHead: '', snapshotVersion: null });
     storageCache = null;
     lastObservedHead = null;
@@ -209,27 +282,40 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     return "ready";
   };
   const storageFor = () => {
-    const key = `${settings.repo.owner}/${settings.repo.name}`;
+    const key = `${settings.repo.owner}/${settings.repo.name}:${stable(settings.destination)}`;
     const token = settings.token;
     if (storageCache?.key !== key || storageCache?.token !== token)
-      storageCache = { key, token, storage: github.storage({ token: () => token, owner: settings.repo.owner, repo: settings.repo.name }) };
+      storageCache = { key, token, storage: github.storage({ token: () => token, owner: settings.repo.owner, repo: settings.repo.name,
+        destination: settings.destination, accountId: settings.accountId, login: settings.login }) };
     return storageCache.storage;
   };
+  const destinationError = (message) => Object.assign(new Error(message), { status: 409, code: "sync_destination_changed" });
+  const destinationMatches = (a, b) => stable(a ?? null) === stable(b ?? null);
+  function persistDestination(destination, previous, pending = null) {
+    const updated = { ...settings, destination, accountId: destination.accountId };
+    const next = JSON.stringify(updated);
+    if (pending) journal.bindDestination(pending.operationId, previous, next, destination, () => writeCheckpointLocked(next));
+    else {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (getMeta(META_KEY) !== previous || journal.load())
+          throw Object.assign(new Error("Sync checkpoint changed during destination binding"), { code: "sync_generation_changed" });
+        writeCheckpointLocked(next);
+        db.exec("COMMIT");
+      } catch (error) { db.exec("ROLLBACK"); throw error; }
+    }
+    settings = updated;
+    return next;
+  }
 
   // Setup is done: from now on this device syncs (keyBytes only for an encrypted sync).
-  function activate(keyBytes, extra = {}) {
+  function activate(keyBytes, extra = {}, previous = captureSetupCheckpoint()) {
     requireIdle();
     if (stopped || closing) throw Object.assign(new Error("Sync setup stopped"), { code: "sync_setup_cancelled", status: 409 });
-    accountEpoch++;
     const updated = { ...settings, ...extra, active: true, key: keyBytes ? toBase64(keyBytes) : "", seen: {}, nextSeq: 1, joining: false, remoteHead: "" };
     // Initial activation's item reset and metadata must commit as one unit.
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      db.exec("DELETE FROM sync_items");
-      writeCheckpointLocked(JSON.stringify(updated));
-      db.exec("COMMIT");
-    } catch (error) { db.exec("ROLLBACK"); throw error; }
-    settings = updated;
+    saveSetup(updated, previous, true);
+    accountEpoch++;
     comparedMark = null;
     lastObservedHead = null;
     progressDeadline = 0;
@@ -243,40 +329,58 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     if (!settings.expiresAt || now() < settings.expiresAt - RENEW_BEFORE_MS) return;
     if (!settings.refreshToken) throw Object.assign(new Error("The GitHub sign-in ended; sign in again"), { code: "signed-out" });
     const epoch = accountEpoch;
+    const previous = captureSetupCheckpoint();
     const answer = await github.refresh({ clientId: app.clientId, refreshToken: settings.refreshToken });
     assertEpoch(epoch);
+    assertCheckpoint(previous);
     if (!answer.access_token) throw Object.assign(new Error("The GitHub sign-in couldn't renew; sign in again"), { code: "signed-out" });
-    keepToken(answer);
+    keepToken(answer, {}, previous);
   }
   // lvl-sync was cleared or made again (the user can do that on GitHub): lvl-sync.json is
   // written again, and when this device's own files are gone too, it sends all its data
   // again, as on its first sync. Another device's files already there are read as usual.
-  async function recoverStorage(storage, pulled, epoch) {
-    if (!pulled.paths.has(SETTINGS_FILE)) {
-      if (settings.key && !settings.kdf) throw Object.assign(new Error("lvl-sync.json is gone and this device can't write it again; disconnect and set up sync again"), { code: "set-up-again" });
-      const text = settings.key ? await newSettingsFile({ key: await importKeyBytes(fromBase64(settings.key)), kdf: settings.kdf }) : await newSettingsFile();
+  async function recoverSettings(storage, epoch, baseCheckpoint) {
+    if (settings.key && !settings.kdf) throw Object.assign(new Error("lvl-sync.json is gone and this device can't write it again; recover the original sync settings before publishing"), { code: "set-up-again" });
+    // Another device may have recreated settings while we prepared the local
+    // journal or while an earlier attempt was interrupted. Never overwrite it.
+    const verifyExisting = async current => {
+      const remote = readSettingsFile(await storage.read(SETTINGS_FILE, current.version));
       assertEpoch(epoch);
-      try { await storage.write(SETTINGS_FILE, text, {}); }
-      catch (error) {
-        if (error.code !== "conflict") throw error;
-        // A second device may have recreated the settings while this device
-        // was awaiting GitHub. Check the actual winning format and key before
-        // a subsequent append can publish in the wrong cipher.
-        const current = (await storage.list()).find(file => file.path === SETTINGS_FILE);
-        if (!current) throw error;
-        const remote = readSettingsFile(await storage.read(SETTINGS_FILE, current.version));
-        const encrypted = Boolean(settings.key);
-        if (Boolean(remote.encrypted) !== encrypted
-          || (encrypted && (!remote.check || !remote.kdf
-            || !await passphraseMatches(await importKeyBytes(fromBase64(settings.key)), remote.check))))
-          throw Object.assign(new Error("The repository settings changed while recovering; reconnect the original sync before publishing"), {
-            code: "sync_repo_settings_changed", status: 409,
-          });
-      }
+      const encrypted = Boolean(settings.key);
+      if (Boolean(remote.encrypted) !== encrypted
+        || (encrypted && (!remote.check || !remote.kdf
+          || !await passphraseMatches(await importKeyBytes(fromBase64(settings.key)), remote.check))))
+        throw Object.assign(new Error("The repository settings changed while recovering; reconnect the original sync before publishing"), {
+          code: "sync_repo_settings_changed", status: 409,
+        });
+      assertEpoch(epoch);
+    };
+    const found = (await storage.list()).find(file => file.path === SETTINGS_FILE);
+    assertEpoch(epoch);
+    if (found) return verifyExisting(found);
+    const text = settings.key ? await newSettingsFile({ key: await importKeyBytes(fromBase64(settings.key)), kdf: settings.kdf }) : await newSettingsFile();
+    assertEpoch(epoch);
+    try { await storage.write(SETTINGS_FILE, text, { beforeWrite: () => {
+      assertEpoch(epoch);
+      if (getMeta(META_KEY) !== baseCheckpoint)
+        throw Object.assign(new Error("Sync checkpoint advanced before settings recovery"), { code: "sync_generation_changed" });
+    } }); }
+    catch (error) {
+      if (error.code !== "conflict") throw error;
+      // A second device may have recreated the settings while this device
+      // was awaiting GitHub. Check the actual winning format and key before
+      // a subsequent append can publish in the wrong cipher.
+      const current = (await storage.list()).find(file => file.path === SETTINGS_FILE);
+      if (!current) throw error;
+      await verifyExisting(current);
     }
+  }
+
+  function detectStorageReset(pulled) {
     const own = (path) => path.startsWith(`changes/${settings.device}/`) || path === `snapshots/${settings.device}.json`;
-    const mine = Object.keys(settings.seen || {}).filter(own);
-    if (!mine.length || mine.some((path) => pulled.paths.has(path))) return false;
+    const actualPath = (path) => path.replace(/^!(?:rejected|observed):/, "");
+    const mine = Object.keys(settings.seen || {}).filter((path) => own(actualPath(path)));
+    if (!mine.length || mine.some((path) => pulled.paths.has(actualPath(path)))) return false;
     for (const path of mine) delete pulled.seen[path];
     pulled.nextSeq = 1;
     // This remote observation may already be stale when an awaited GitHub
@@ -285,20 +389,20 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     return true;
   }
 
-  function keepToken(answer, extra = {}) {
+  function keepToken(answer, extra, previous) {
     const original = { ...settings };
     Object.assign(settings, extra);
     settings.token = answer.access_token;
     settings.refreshToken = answer.refresh_token || "";
     settings.expiresAt = answer.expires_in ? now() + Number(answer.expires_in) * 1000 : 0;
     storageCache = null;
-    try { saveCredentials(); } catch (error) { settings = original; throw error; }
+    try { saveCredentials(previous); } catch (error) { settings = original; throw error; }
   }
 
   function loadItems() {
     const state = new Map();
     const hashes = new Map();
-    for (const row of db.prepare("SELECT item_key, change_json, local_hash FROM sync_items").all()) {
+    for (const row of db.prepare("SELECT item_key, change_json, local_hash FROM sync_items").iterate()) {
       state.set(row.item_key, JSON.parse(row.change_json));
       if (row.local_hash) hashes.set(row.item_key, row.local_hash);
     }
@@ -346,16 +450,94 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
   const putItem = db.prepare(`INSERT INTO sync_items (item_key, change_json, local_hash) VALUES (?, ?, ?)
     ON CONFLICT(item_key) DO UPDATE SET change_json = excluded.change_json, local_hash = excluded.local_hash`);
 
-  async function publishPrepared(plan, syncLog, epoch = accountEpoch) {
+  const sizeRefusal = (plan, chunk, reason, phase = "prepared") => {
+    const detail = {
+      phase, reason, chunk: chunk + 1,
+      chunks: Math.ceil(plan.outgoing.length / CHANGE_CHUNK_SIZE),
+      records: Math.min(CHANGE_CHUNK_SIZE, plan.outgoing.length - chunk * CHANGE_CHUNK_SIZE),
+      limitBytes: maxWriteBytes ?? MAX_SYNC_FILE_BYTES,
+    };
+    const message = phase === "preapply"
+      ? "Local edits exceed the sync file byte limit; no change files from this operation were uploaded."
+      : "A pending sync chunk exceeds the size limit or could not be safely verified. The immutable journal is retained.";
+    return Object.assign(new Error(message), {
+      code: "sync_record_too_large", status: 413, sizeRecovery: detail,
+    });
+  };
+  const knownVersion = (plan, seq) => {
+    const path = changePath(settings.device, seq);
+    return plan.seen[path] || plan.seen[`!observed:${path}`] || plan.seen[`!rejected:${path}`] || null;
+  };
+
+  async function preflightPrepared(plan, syncLog, recoverExisting = false) {
+    if (!Array.isArray(plan.outgoing) || !Number.isSafeInteger(plan.nextChunk) || plan.nextChunk < 0
+      || plan.nextChunk > Math.ceil(plan.outgoing.length / CHANGE_CHUNK_SIZE)
+      || !Number.isSafeInteger(plan.seq) || plan.seq < 1 || plan.seq < plan.nextChunk + 1)
+      throw Object.assign(new Error("Pending sync has an invalid immutable publication cursor; preserve the journal for recovery"), {
+        code: "sync_invalid_journal", status: 409,
+      });
+    const resolutions = new Map();
+    let seq = plan.seq;
+    for (let chunk = plan.nextChunk, offset = chunk * CHANGE_CHUNK_SIZE; offset < plan.outgoing.length; offset += CHANGE_CHUNK_SIZE, seq++, chunk++) {
+      const changes = plan.outgoing.slice(offset, offset + CHANGE_CHUNK_SIZE);
+      try { syncLog.checkChange(changes, seq); }
+      catch (error) {
+        if (error.code !== "sync_record_too_large") throw error;
+        if (!recoverExisting) throw sizeRefusal(plan, chunk, "local_limit", "preapply");
+        const proof = await syncLog.inspectChange(changes, seq, knownVersion(plan, seq));
+        if (proof.replayed) { resolutions.set(chunk, { version: proof.version }); continue; }
+        // Legacy plaintext can sometimes fit by removing only presentation
+        // whitespace. Preserve device, sequence and every ordered record;
+        // use the ordinary create-only write (never replace an existing blob).
+        if (proof.reason === "missing" && !settings.key && !knownVersion(plan, seq)) {
+          try {
+            syncLog.checkChange(changes, seq, { compact: true });
+            resolutions.set(chunk, { compact: true });
+            continue;
+          } catch (compactError) {
+            if (compactError.code !== "sync_record_too_large") throw compactError;
+          }
+        }
+        throw sizeRefusal(plan, chunk, proof.reason);
+      }
+    }
+    return resolutions;
+  }
+
+  async function publishPrepared(plan, syncLog, epoch = accountEpoch, preflighted = false) {
     assertEpoch(epoch);
     if (plan.scope !== scope()) throw new Error("An unfinished sync belongs to a different repository or device; reconnect to the original sync to recover it");
+    if (!destinationMatches(plan.destination, settings.destination)) throw destinationError("The pending sync belongs to a different destination");
     bindLocalCausality(plan.scope);
     if (plan.baseCheckpoint !== undefined && getMeta(META_KEY) !== plan.baseCheckpoint)
       throw Object.assign(new Error("Sync checkpoint advanced in another process; retry with its current state"), { code: "sync_generation_changed" });
+    // In particular, a legacy pending journal may already have an immutable
+    // write at its current cursor after a lost response. Never re-plan it.
+    const resolutions = preflighted ? new Map() : await preflightPrepared(plan, syncLog, true);
     let seq = plan.seq;
-    for (let offset = plan.nextChunk * 2000; offset < plan.outgoing.length; offset += 2000) {
+    for (let offset = plan.nextChunk * CHANGE_CHUNK_SIZE; offset < plan.outgoing.length; offset += CHANGE_CHUNK_SIZE) {
       if (plan.scope !== scope()) throw new Error("The sync account or repository changed before publication completed");
-      const pushed = await syncLog.push(plan.outgoing.slice(offset, offset + 2000), seq);
+      const changes = plan.outgoing.slice(offset, offset + CHANGE_CHUNK_SIZE);
+      const resolution = resolutions.get(plan.nextChunk);
+      let pushed;
+      if (resolution?.version) {
+        // Recheck after the other preflights and any earlier publication;
+        // don't acknowledge a changed or vanished immutable file.
+        pushed = await syncLog.inspectChange(changes, seq, resolution.version);
+        if (!pushed.replayed) throw sizeRefusal(plan, plan.nextChunk, pushed.reason);
+      } else {
+        try { pushed = await syncLog.push(changes, seq, { compact: resolution?.compact === true }); }
+        catch (error) {
+          if (resolution?.compact && error.code === "sync_immutable_conflict")
+            throw sizeRefusal(plan, plan.nextChunk, error.recoveryReason || "different");
+          if (error.code !== "sync_record_too_large") throw error;
+          // A provider response is not proof that the operation never
+          // committed. A matching readable version can discharge it.
+          pushed = await syncLog.inspectChange(changes, seq, knownVersion(plan, seq));
+          if (!pushed.replayed)
+            throw sizeRefusal(plan, plan.nextChunk, pushed.reason === "missing" ? "provider_limit" : pushed.reason);
+        }
+      }
       assertEpoch(epoch);
       plan.seen[pushed.path] = pushed.version;
       if (seq % SNAPSHOT_EVERY === 0)
@@ -405,7 +587,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     const epoch = accountEpoch;
     await ensureToken();
     assertEpoch(epoch);
-    const baseCheckpoint = getMeta(META_KEY);
+    let baseCheckpoint = getMeta(META_KEY);
     if (baseCheckpoint !== JSON.stringify(settings)) {
       if (generationRetries >= 2) throw Object.assign(new Error("Sync checkpoint keeps changing; retry this operation"), { code: "sync_generation_changed" });
       settings = read();
@@ -417,9 +599,28 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     const prior = journal.load();
     if (prior && prior.scope !== scope())
       throw new Error("An unfinished sync belongs to another device or repository; reconnect to that sync before continuing");
+    if (storage.verifyDestination) {
+      if (prior && !prior.destination)
+        throw Object.assign(new Error("Confirm the original repository identity before resuming this older pending sync"), { status: 409, code: "sync_destination_confirmation_required" });
+      if (prior && !destinationMatches(prior.destination, settings.destination))
+        throw destinationError("The unfinished sync belongs to a different destination");
+      if (!settings.destination || prior) {
+        const verified = await storage.verifyDestination();
+        assertEpoch(epoch);
+        if (settings.destination && !destinationMatches(settings.destination, verified))
+          throw destinationError("The original destination could not be verified");
+        if (!settings.destination) baseCheckpoint = persistDestination(verified, baseCheckpoint);
+      }
+    } else if (settings.destination || prior?.destination) {
+      throw destinationError("The sync adapter cannot verify the bound destination");
+    }
     const key = settings.key ? await importKeyBytes(fromBase64(settings.key)) : null;
     assertEpoch(epoch);
-    const syncLog = createSyncLog({ storage, device: settings.device, key, now });
+    const syncLog = createSyncLog({ storage, device: settings.device, key, now, maxWriteBytes, pullBudget, beforeWrite: () => {
+      assertEpoch(epoch);
+      if (getMeta(META_KEY) !== baseCheckpoint)
+        throw Object.assign(new Error("Sync checkpoint advanced before publication"), { code: "sync_generation_changed" });
+    } });
     if (prior?.phase === "prepared") return publishPrepared(prior, syncLog, epoch);
     const restoring = prior?.phase === "preapply";
     const operationId = restoring ? prior.operationId : crypto.randomUUID();
@@ -443,8 +644,10 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       { retryPaths: settings.deferredPaths || [] })
       : { changes: [], seen: settings.seen || {}, skipped: [], deferred: settings.deferredPaths || [], nextSeq: settings.nextSeq || 1 };
     assertEpoch(epoch);
+    const needsSettings = restoring ? Boolean(prior.needsSettings)
+      : Boolean(pulled.paths && !pulled.paths.has(SETTINGS_FILE));
     const resetOwnFiles = restoring ? Boolean(prior.resetOwnFiles)
-      : pulled.paths ? await recoverStorage(storage, pulled, epoch) : false;
+      : pulled.paths ? detectStorageReset(pulled) : false;
     assertEpoch(epoch);
     for (const change of pulled.changes) {
       const inspected = records.read(change);
@@ -453,7 +656,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     // Full scans must still inspect the remote tree and *actual* local hashes.
     // When nothing has changed, don't create and remove a SQLite journal just
     // to say that the repository was checked.
-    if (!restoring && !resetOwnFiles && settings.hashVersion === 2
+    if (!restoring && !resetOwnFiles && !needsSettings && settings.hashVersion === 2
       && pulled.changes.length === 0 && !(pulled.deferred?.length)
       && stable(pulled.seen) === stable(settings.seen)) {
       const { state, hashes } = loadItems();
@@ -521,11 +724,11 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     // Recover the exact pulled records and original local baseline after any
     // interruption during local application, before another remote read.
     if (!restoring) {
-      try { journal.save({ phase: "preapply", operationId, scope: scope(), startedAt,
+      try { journal.save({ phase: "preapply", operationId, scope: scope(), destination: settings.destination, startedAt,
       remoteChanged, remoteHead: head?.version || null, mark, sendLocal, full: checkedFull,
       pulled: { changes: pulled.changes, seen: pulled.seen, skipped: pulled.skipped,
         deferred: pulled.deferred || [], nextSeq: pulled.nextSeq },
-      pending: [...pending], baseCheckpoint, resetOwnFiles }, baseCheckpoint, (operation) => {
+      pending: [...pending], baseCheckpoint, resetOwnFiles, ...(needsSettings ? { needsSettings: true } : {}) }, baseCheckpoint, (operation) => {
         // Record old hashes, causal changes and local intent before resetting.
         // Both the baseline journal and table deletion share a writer lock.
         if (resetOwnFiles) {
@@ -830,7 +1033,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         applyOtherAtomically: (apply) => journal.applyAndRecord(operationId, apply, localProjection),
       });
     }
-    const plan = { phase: "prepared", schema: 1, operationId, scope: scope(), startedAt, full: checkedFull,
+    const plan = { phase: "prepared", schema: 1, operationId, scope: scope(), destination: settings.destination, startedAt, full: checkedFull,
       baseCheckpoint: restoring ? prior.baseCheckpoint : baseCheckpoint,
       remoteChanged, remoteHead: head?.version || null, mark, sendLocal,
       state: [...state], updates: [...(resetOwnFiles ? state.keys() : keys)].filter((itemKey) => state.has(itemKey)).map((itemKey) =>
@@ -850,8 +1053,14 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       received: applied.size, appliedVideo: [...applied].filter((change) => change.type.startsWith("video.")).length,
       skipped: pulled.skipped, refused: pulled.changes.filter((change) => records.read(change).status === "invalid").length,
       clock: clock.last() };
+    await preflightPrepared(plan, syncLog);
+    // A cleared repository's settings file is also a remote mutation. Do not
+    // recreate it until every exact pending chunk has passed byte preflight.
+    // The preapply journal retains the recovery obligation across interruption.
+    if (needsSettings) await recoverSettings(storage, epoch, plan.baseCheckpoint);
+    assertEpoch(epoch);
     journal.save(plan, plan.baseCheckpoint);
-    return publishPrepared(plan, syncLog, epoch);
+    return publishPrepared(plan, syncLog, epoch, true);
   }
 
   // Every 5 s: send local edits, or ask GitHub for news when the remote check is due.
@@ -897,7 +1106,16 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
   function schedule(ms = CHECK_EVERY_MS) {
     timers.clearTimeout(timer);
     if (stopped || closing) return;
-    timer = timers.setTimeout(() => { void tick().catch(() => null).finally(() => { if (!stopped && step() === "ready") schedule(); }); }, ms);
+    const owner = {};
+    timerOwner = owner;
+    timer = timers.setTimeout(() => {
+      if (timerOwner !== owner || stopped || closing) return;
+      timerOwner = null;
+      const epoch = accountEpoch;
+      void tick().catch(() => null).finally(() => {
+        if (!stopped && !closing && epoch === accountEpoch && !timerOwner && step() === "ready") schedule();
+      });
+    }, ms);
     timer.unref?.();
   }
 
@@ -906,27 +1124,44 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     if (stopped || closing) throw Object.assign(new Error("Sync service stopped"), { code: "sync_stopped", status: 409 });
     // A manual full send must not be swallowed by an already-running, remote-only poll.
     if (running) {
-      if ((full && !runningOptions.full) || (compareLocal && !runningOptions.compareLocal))
-        return running.catch(() => null).then(() => syncNow({ full, compareLocal }));
+      if ((full && !runningOptions.full) || (compareLocal && !runningOptions.compareLocal)) {
+        const epoch = accountEpoch;
+        return running.catch(() => null).then(() => {
+          if (epoch !== accountEpoch) throw generationChanged();
+          return syncNow({ full, compareLocal });
+        });
+      }
       return running;
     }
     if (now() < retryAt && lastError && rateLimited)
       throw Object.assign(new Error("GitHub is rate limited; retry after the reported cooldown"), { code: "rate-limited", retryAt });
+    if ([...setupOwners].some(owner => owner.transition))
+      throw Object.assign(new Error("Sync setup is busy. Retry after the current request finishes."), { code: "sync_setup_busy", status: 503 });
+    return launchSync({ full, compareLocal });
+  }
+
+  function launchSync({ full, compareLocal }) {
     const launchedEpoch = accountEpoch;
     runningOptions = { full, compareLocal };
     const task = syncOnce({ full, compareLocal }).then((result) => {
-      if (!stopped && launchedEpoch === accountEpoch) { lastError = ""; retryAt = 0; rateLimited = false; }
+      if (!stopped && launchedEpoch === accountEpoch) { lastError = ""; sizeRecovery = null; retryAt = 0; rateLimited = false; }
       return result;
     }, (error) => {
       if (!stopped && launchedEpoch === accountEpoch) {
         lastError = String(error.message || error).slice(0, 300);
+        sizeRecovery = redactSizeRecovery(error.sizeRecovery);
         rateLimited = error.code === "rate-limited";
         retryAt = now() + (rateLimited
-          ? Math.max(RETRY_MS, Math.min(MAX_RETRY_MS, Number(error.retryAfterMs) || RATE_LIMITED_RETRY_MS)) : RETRY_MS);
+          ? Math.max(RETRY_MS, Math.min(MAX_RETRY_MS, Number(error.retryAfterMs) || RATE_LIMITED_RETRY_MS))
+          // A large-history refusal can consume the whole read budget.
+          // Do not repeat that scan every 30 seconds; manual retry remains
+          // available and the durable checkpoint is unchanged.
+          : error.code === "sync_history_limit" ? FULL_EVERY_MS : RETRY_MS);
         if (error.code === "signed-out") {
           const before = { ...settings };
+          const previous = captureSetupCheckpoint();
           settings.token = "";
-          try { saveCredentials(); } catch (saveError) { settings = before; throw saveError; }
+          try { saveCredentials(previous); } catch (saveError) { settings = before; throw saveError; }
         }
         log.warn?.("Sync:", lastError);
       }
@@ -948,8 +1183,16 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       authGeneration++;
       return;
     }
+    const timerOwner = {};
+    flow.timerOwner = timerOwner;
     flow.timer = timers.setTimeout(() => {
-      void pollDevice().catch((error) => {
+      if (stopped || closing || device !== flow || flow.generation !== authGeneration
+        || flow.timerOwner !== timerOwner) return;
+      flow.timerOwner = null;
+      // A retired request still consumes admission. Retry this exact flow
+      // later rather than queueing another physical poll.
+      if (setupOwners.size >= MAX_SETUP_WORK) { scheduleDevicePoll(flow); return; }
+      void ownSetupWork(() => pollDevice(flow)).catch((error) => {
         if (stopped || device !== flow || flow.generation !== authGeneration) return;
         lastError = String(error.message || error).slice(0, 300);
         device = null;
@@ -959,9 +1202,10 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     flow.timer.unref?.();
   }
 
-  async function pollDevice() {
-    if (!device) return;
-    const flow = device;
+  async function pollDevice(flow) {
+    if (stopped || closing || device !== flow || flow.generation !== authGeneration) return;
+    const checkpoint = flow.checkpoint;
+    assertCheckpoint(checkpoint);
     if (now() >= flow.expiresAt) { scheduleDevicePoll(flow); return; }
     let answer;
     try { answer = await github.pollDevice({ clientId: app.clientId, deviceCode: flow.deviceCode }); } catch (error) {
@@ -970,7 +1214,8 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       scheduleDevicePoll(flow);
       return;
     }
-    if (stopped || device !== flow || flow.generation !== authGeneration) return;
+    if (stopped || closing || device !== flow || flow.generation !== authGeneration) return;
+    assertCheckpoint(checkpoint);
     if (answer.access_token) {
       let user = null;
       try { user = await github.user(answer.access_token); } catch {
@@ -978,7 +1223,8 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         return;
       }
       // Looking up the account is asynchronous too; cancelling/restarting must win.
-      if (stopped || device !== flow || flow.generation !== authGeneration) return;
+      if (stopped || closing || device !== flow || flow.generation !== authGeneration) return;
+      assertCheckpoint(checkpoint);
       if ((settings.active || journal.load()) && !accountMatches(user)) {
         lastError = "Reconnect with the original GitHub account to recover its pending sync";
         device = null;
@@ -990,7 +1236,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       try {
         discardUnactivatedForeignRepo(user);
         keepToken(answer, { renew: Boolean(answer.refresh_token), login: user.login,
-          accountId: Number.isSafeInteger(Number(user.id)) && Number(user.id) > 0 ? Number(user.id) : null, mode: "app" });
+          accountId: Number.isSafeInteger(Number(user.id)) && Number(user.id) > 0 ? Number(user.id) : null, mode: "app" }, checkpoint);
       } catch (error) { settings = old; accountEpoch++; throw error; }
       device = null;
       authGeneration++;
@@ -1007,6 +1253,40 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     authGeneration++;
   }
 
+  // Internal continuation of the *same* admitted setup owner when a create
+  // races an existing repository. Never recursively acquire another slot.
+  async function findRepo(service) {
+    if (!settings.token) throw Object.assign(new Error("Sign in first"), { status: 400 });
+    if (settings.active) return service.status();
+    requireIdle();
+    const epoch = accountEpoch;
+    const checkpoint = captureSetupCheckpoint();
+    const check = () => { setupAlive(epoch, checkpoint); requireIdle(); };
+    const repos = await github.repositories(settings.token, { app: settings.mode !== "token" });
+    check();
+    const found = repos.find(repo => repo.name.toLowerCase() === repoName.toLowerCase());
+    if (!found) { repoMissing = true; return service.status(); }
+    if (!found.private) throw Object.assign(new Error(`${found.owner}/${found.name} is public. Make it private on GitHub first (Settings › Danger Zone › Change visibility)`), { status: 400 });
+    const candidate = { owner: found.owner, name: found.name };
+    const token = settings.token;
+    const lookupStorage = github.storage({ token: () => token, owner: candidate.owner, repo: candidate.name,
+      accountId: settings.accountId, login: settings.login, repositoryId: found.id });
+    const destination = await lookupStorage.verifyDestination?.();
+    check();
+    const existing = (await lookupStorage.list()).find(file => file.path === SETTINGS_FILE);
+    check();
+    const remote = existing ? readSettingsFile(await lookupStorage.read(SETTINGS_FILE, existing.version)) : null;
+    check();
+    const selected = { repo: candidate, destination, joining: Boolean(existing),
+      encrypted: remote ? (remote.encrypted ?? Boolean(remote.kdf)) : false };
+    if (existing && !selected.encrypted) activate(null, selected, checkpoint);
+    else { saveSetup({ ...settings, ...selected }, checkpoint); accountEpoch++; }
+    storageCache = { key: `${candidate.owner}/${candidate.name}:${stable(destination)}`, token, storage: lookupStorage };
+    lastObservedHead = null;
+    repoMissing = false;
+    return service.status();
+  }
+
   return {
     status() {
       const shown = reloadNeeded;
@@ -1014,13 +1294,17 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         step: step(), appReady: Boolean(app.clientId), installUrl: app.slug ? `https://github.com/apps/${app.slug}/installations/new` : "",
         repoName,
         newRepoUrl: `https://github.com/new?name=${encodeURIComponent(repoName)}&visibility=private&description=LVL%20sync`,
-        login: settings.login || "", renew: Boolean(settings.renew), mode: settings.mode || "app",
+        login: settings.login || "", renew: Boolean(settings.renew), mode: device ? "app" : settings.mode || "app",
         repo: settings.repo ? `${settings.repo.owner}/${settings.repo.name}` : "", joining: Boolean(settings.joining), encrypted: Boolean(settings.encrypted),
         device: device ? { userCode: device.userCode, verificationUri: device.verificationUri, expiresAt: device.expiresAt } : null,
         syncing: Boolean(running), lastSyncAt: settings.lastSyncAt || 0, lastCheckedAt: Math.max(settings.lastSyncAt || 0, lastCheckAt), lastError, sent: settings.sent || 0, received: settings.received || 0,
-        retryAt: rateLimited ? retryAt : 0,
+        retryAt: rateLimited ? retryAt : 0, sizeRecovery,
         skippedFiles: settings.skippedFiles || 0, refused: settings.refused || 0, repoMissing,
         recovery: settings.active && !settings.token ? pendingRecovery() : null,
+        destinationConfirmationRequired: step() === "ready" && !settings.destination && (() => {
+          const pending = journal.load();
+          return Boolean(pending && !pending.destination && pending.scope === scope());
+        })(),
         archivedRecoveries: listArchives(),
         canResumeArchived: !settings.active && !settings.repo && !settings.token && !journal.load() && !running,
         reloadNeeded: shown,
@@ -1030,16 +1314,21 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     pendingRecovery,
     archivedRecoveries: listArchives,
     resumeArchived({ id } = {}) {
+      assertSetupAdmission(true);
+      const checkpoint = captureSetupCheckpoint();
       requireIdle();
       if (settings.active || settings.repo || settings.token)
         throw Object.assign(new Error('Disconnect the current sync before recovering an archived one'), { status: 409 });
       if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id))
         throw Object.assign(new Error('Select a valid local recovery archive'), { status: 400 });
-      const row = db.prepare('SELECT backup_json FROM sync_recovery_archive WHERE id=?').get(id);
-      if (!row) throw Object.assign(new Error('Recovery archive not found'), { status: 404 });
-      const backup = JSON.parse(row.backup_json);
+      let backup;
       db.exec('BEGIN IMMEDIATE');
       try {
+        assertCheckpoint(checkpoint);
+        if (journal.load()) throw generationChanged();
+        const row = db.prepare('SELECT backup_json FROM sync_recovery_archive WHERE id=?').get(id);
+        if (!row) throw Object.assign(new Error('Recovery archive not found'), { status: 404 });
+        backup = JSON.parse(row.backup_json);
         db.exec('DELETE FROM sync_items');
         for (const item of backup.items) putItem.run(item.item_key, item.change_json, item.local_hash);
         db.exec('DELETE FROM sync_journal');
@@ -1049,7 +1338,8 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
       settings = backup.settings;
-      accountEpoch++; authGeneration++; storageCache = null; comparedMark = null;
+      this.cancelDevice();
+      accountEpoch++; storageCache = null; comparedMark = null;
       return this.status();
     },
     async startDevice({ renew = true, replace = false } = {}) {
@@ -1069,20 +1359,22 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         if (running) throw Object.assign(new Error("The old sync publication is still active"), { status: 409 });
       } else requireIdle();
       const startedEpoch = accountEpoch;
+      assertSetupAdmission();
+      const checkpoint = captureSetupCheckpoint();
       const attempt = ++authGeneration;
       if (device?.timer) timers.clearTimeout(device.timer);
       device = null;
-      const promise = (async () => {
+      const promise = ownSetupWork(async () => {
         const answer = await github.startDevice({ clientId: app.clientId, renew: requestedRenew });
         if (stopped || closing || attempt !== authGeneration || startedEpoch !== accountEpoch)
           throw Object.assign(new Error("Sign-in was cancelled while GitHub was responding"), { code: "sync_auth_cancelled", status: 409 });
-        device = { deviceCode: answer.device_code, userCode: answer.user_code, verificationUri: answer.verification_uri,
+        assertCheckpoint(checkpoint);
+        device = { deviceCode: answer.device_code, userCode: answer.user_code, verificationUri: answer.verification_uri, checkpoint,
           generation: attempt, interval: Number(answer.interval) || 5, expiresAt: now() + (Number(answer.expires_in) || 900) * 1000 };
-        settings.mode = "app";
         lastError = "";
         scheduleDevicePoll(device);
         return this.status();
-      })();
+      });
       startingDevice = { generation: attempt, renew: requestedRenew, target, promise };
       try { return await promise; }
       finally { if (startingDevice?.promise === promise) startingDevice = null; }
@@ -1104,10 +1396,15 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         const pending = journal.load();
         if (pending && pending.scope !== scope()) throw new Error("Pending sync belongs to another repository");
       } else requireIdle();
+      assertSetupAdmission();
+      const checkpoint = captureSetupCheckpoint();
       const originalEpoch = accountEpoch;
+      this.cancelDevice();
       const attempt = ++authGeneration;
+      return ownSetupWork(async () => {
       const user = await github.user(token);
-      if (stopped || attempt !== authGeneration || originalEpoch !== accountEpoch) throw new Error("GitHub account changed during sign-in");
+      if (stopped || closing || attempt !== authGeneration || originalEpoch !== accountEpoch) throw new Error("GitHub account changed during sign-in");
+      assertCheckpoint(checkpoint);
       if (recovering) {
         if (running) throw Object.assign(new Error("The old sync publication is still active"), { status: 409 });
         if (!accountMatches(user)) throw rejectAccount();
@@ -1122,7 +1419,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
           accountId: Number.isSafeInteger(Number(user.id)) && Number(user.id) > 0 ? Number(user.id) : null });
         storageCache = null;
         lastObservedHead = null;
-        saveCredentials();
+        saveCredentials(checkpoint);
       } catch (error) {
         settings = previous;
         storageCache = previousCache;
@@ -1130,61 +1427,36 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         throw error;
       }
       return this.status();
+      });
     },
     // Only a repository named lvl-sync, never another one of the account (some are public).
     async findRepo() {
-      if (stopped || closing) throw Object.assign(new Error("Sync service stopped"), { status: 409 });
-      if (!settings.token) throw Object.assign(new Error("Sign in first"), { status: 400 });
-      if (settings.active) return this.status();
-      requireIdle();
-      const originalEpoch = accountEpoch;
-      const repos = await github.repositories(settings.token, { app: settings.mode !== "token" });
-      setupAlive(originalEpoch);
-      requireIdle();
-      const found = repos.find((repo) => repo.name.toLowerCase() === repoName.toLowerCase());
-      if (!found) { repoMissing = true; return this.status(); }
-      if (!found.private) throw Object.assign(new Error(`${found.owner}/${found.name} is public. Make it private on GitHub first (Settings › Danger Zone › Change visibility)`), { status: 400 });
-      // Reading the remote candidate can be slow. Keep the current account
-      // untouched until every read completes; a concurrent sign-in must not
-      // inherit a repository selected with the earlier account's token.
-      const candidate = { owner: found.owner, name: found.name };
-      const token = settings.token;
-      const lookupStorage = github.storage({ token: () => token, owner: candidate.owner, repo: candidate.name });
-      const existing = (await lookupStorage.list()).find((file) => file.path === SETTINGS_FILE);
-      setupAlive(originalEpoch);
-      requireIdle();
-      let remote = null;
-      if (existing) {
-        remote = readSettingsFile(await lookupStorage.read(SETTINGS_FILE, existing.version));
-        setupAlive(originalEpoch);
-        requireIdle();
-      }
-      settings.repo = candidate;
-      storageCache = { key: `${candidate.owner}/${candidate.name}`, token, storage: lookupStorage };
-      lastObservedHead = null;
-      repoMissing = false;
-      settings.joining = Boolean(existing);
-      settings.encrypted = remote ? (remote.encrypted ?? Boolean(remote.kdf)) : false;
-      accountEpoch++;
-      if (existing) {
-        // Another device already syncs here without a passphrase: this device joins at once.
-        if (!settings.encrypted) activate(null);
-      }
-      save();
-      return this.status();
+      return ownSetupWork(() => findRepo(this), true);
     },
     // A new sync in lvl-sync: plain by default; with encrypt, the files are encrypted with the passphrase.
     async startSync({ encrypt = false, passphrase = "" } = {}) {
+      return ownSetupWork(async () => {
       if (stopped || closing) throw Object.assign(new Error("Sync service stopped"), { status: 409 });
       if (!settings.repo) throw Object.assign(new Error("Find the repository first"), { status: 400 });
       if (settings.active || settings.joining) throw Object.assign(new Error("Sync is already configured; use the appropriate join step"), { status: 409 });
       requireIdle();
       const startedEpoch = accountEpoch;
+      let setupCheckpoint = captureSetupCheckpoint();
       const storage = storageFor();
+      if (storage.verifyDestination && !settings.destination) {
+        const verified = await storage.verifyDestination();
+        setupAlive(startedEpoch, setupCheckpoint);
+        requireIdle();
+        setupCheckpoint = persistDestination(verified, setupCheckpoint);
+      }
       const files = await storage.list();
-      setupAlive(startedEpoch);
-      if (files.some((file) => file.path === SETTINGS_FILE)) return this.findRepo();
+      setupAlive(startedEpoch, setupCheckpoint);
+      if (files.some((file) => file.path === SETTINGS_FILE)) return findRepo(this);
       requireIdle();
+      const beforeWrite = () => {
+        setupAlive(startedEpoch, setupCheckpoint);
+        requireIdle();
+      };
       let bytes = null;
       let kdfUsed = null;
       try {
@@ -1192,64 +1464,94 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
           const kdf = newKdfSettings();
           kdfUsed = kdf;
           bytes = await deriveKeyBytes(passphrase, kdf);
-          setupAlive(startedEpoch);
+          setupAlive(startedEpoch, setupCheckpoint);
           const text = await newSettingsFile({ key: await importKeyBytes(bytes), kdf });
-          setupAlive(startedEpoch);
-          await storage.write(SETTINGS_FILE, text, {});
+          beforeWrite();
+          await storage.write(SETTINGS_FILE, text, { beforeWrite });
         } else {
           const text = await newSettingsFile();
-          setupAlive(startedEpoch);
-          await storage.write(SETTINGS_FILE, text, {});
+          beforeWrite();
+          await storage.write(SETTINGS_FILE, text, { beforeWrite });
         }
       } catch (error) {
         // Another device started the sync at the same moment: join that one.
-        if (error.code === "conflict") { setupAlive(startedEpoch); return this.findRepo(); }
+        if (error.code === "conflict") { setupAlive(startedEpoch, setupCheckpoint); return findRepo(this); }
         throw error;
       }
-      setupAlive(startedEpoch);
-      activate(bytes, { encrypted: Boolean(encrypt), kdf: kdfUsed });
+      setupAlive(startedEpoch, setupCheckpoint);
+      activate(bytes, { encrypted: Boolean(encrypt), kdf: kdfUsed }, setupCheckpoint);
       return this.status();
+      }, true);
     },
     // Joining a sync another device encrypted.
     async setPassphrase({ passphrase }) {
+      return ownSetupWork(async () => {
       requireJoiningEncrypted();
       if (stopped || closing) throw Object.assign(new Error("Sync service stopped"), { status: 409 });
       requireIdle();
       const startedEpoch = accountEpoch;
+      const checkpoint = captureSetupCheckpoint();
       const storage = storageFor();
       const existing = (await storage.list()).find((file) => file.path === SETTINGS_FILE);
-      setupAlive(startedEpoch);
+      setupAlive(startedEpoch, checkpoint);
       if (!existing) throw Object.assign(new Error("The encrypted sync was removed; find the repository again"), { status: 409 });
       const remote = readSettingsFile(await storage.read(SETTINGS_FILE, existing.version));
-      setupAlive(startedEpoch);
+      setupAlive(startedEpoch, checkpoint);
       if (!remote.encrypted || !remote.kdf || !remote.check)
         throw Object.assign(new Error("The repository does not contain a valid encrypted sync"), { status: 409 });
       const bytes = await deriveKeyBytes(passphrase, remote.kdf, { existing: true });
-      setupAlive(startedEpoch);
+      setupAlive(startedEpoch, checkpoint);
       requireIdle();
       if (!(await passphraseMatches(await importKeyBytes(bytes), remote.check)))
         throw Object.assign(new Error("That passphrase doesn't match the one used on your other devices"), { status: 400 });
-      setupAlive(startedEpoch);
-      activate(bytes, { kdf: remote.kdf, encrypted: true });
+      setupAlive(startedEpoch, checkpoint);
+      activate(bytes, { kdf: remote.kdf, encrypted: true }, checkpoint);
       return this.status();
+      }, true);
     },
     syncNow,
+    async confirmLegacyDestination({ destination } = {}) {
+      return ownSetupWork(async () => {
+      if (stopped || closing || running || step() !== "ready")
+        throw destinationError("Finish the current sync operation before confirming its original destination");
+      const pending = journal.load();
+      if (!pending || pending.destination || settings.destination || pending.scope !== scope())
+        throw destinationError("There is no unbound legacy sync operation to migrate");
+      const epoch = accountEpoch;
+      const previous = captureSetupCheckpoint();
+      const storage = storageFor();
+      if (!storage.verifyDestination) throw destinationError("The sync adapter cannot verify the original repository");
+      const verified = await storage.verifyDestination();
+      setupAlive(epoch, previous);
+      if (running || getMeta(META_KEY) !== previous || journal.load()?.operationId !== pending.operationId)
+        throw destinationError("Sync changed while verifying its original destination");
+      if (destination === undefined) return { repo: `${settings.repo.owner}/${settings.repo.name}`, destination: verified };
+      if (!destinationMatches(destination, verified)) throw destinationError("The verified destination no longer matches the confirmation");
+      persistDestination(verified, previous, pending);
+      return this.status();
+      }, true);
+    },
     // The timer's step (tests call it with their own clock).
     tick,
     disconnect({ pending = 'reject' } = {}) {
+      if (stopped || closing) throw Object.assign(new Error("Sync service stopped"), { status: 409, code: "sync_stopped" });
+      const checkpoint = captureSetupCheckpoint();
       if (running) throw Object.assign(new Error('Sync is still in progress'), { status: 409 });
-      const preview = pendingRecovery();
-      if (preview.pending && pending !== 'archive')
-        throw Object.assign(new Error('Pending edits require an explicit archive decision before disconnecting'),
-          { status: 409, code: 'sync_pending', recovery: preview });
-      const operation = journal.load();
-      const items = db.prepare('SELECT item_key, change_json, local_hash FROM sync_items').all();
-      const retained = { ...settings, token: '', refreshToken: '', expiresAt: 0 };
-      const archive = { settings: retained, items,
-        operation: operation ? { ...operation, baseCheckpoint: JSON.stringify(retained) } : null };
       const next = { device: settings.device, clock: settings.clock };
       db.exec('BEGIN IMMEDIATE');
       try {
+        assertCheckpoint(checkpoint);
+        // A second process can admit/advance a journal without changing the
+        // checkpoint. Preview and capture its exact rows under the writer lock.
+        const preview = pendingRecovery();
+        if (preview.pending && pending !== 'archive')
+          throw Object.assign(new Error('Pending edits require an explicit archive decision before disconnecting'),
+            { status: 409, code: 'sync_pending', recovery: preview });
+        const operation = journal.load();
+        const items = db.prepare('SELECT item_key, change_json, local_hash FROM sync_items').all();
+        const retained = { ...settings, token: '', refreshToken: '', expiresAt: 0 };
+        const archive = { settings: retained, items,
+          operation: operation ? { ...operation, baseCheckpoint: JSON.stringify(retained) } : null };
         if (preview.pending) db.prepare('INSERT INTO sync_recovery_archive(id, created_at, scope, backup_json) VALUES (?, ?, ?, ?)')
           .run(crypto.randomUUID(), now(), scope(), JSON.stringify(archive));
         journal.clear();
@@ -1259,6 +1561,7 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       } catch (error) { db.exec('ROLLBACK'); throw error; }
       this.cancelDevice();
       timers.clearTimeout(timer);
+      timerOwner = null;
       accountEpoch++;
       settings = next;
       comparedMark = null;
@@ -1269,10 +1572,11 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
       rateLimited = false;
       lastCheckAt = 0;
       lastError = "";
+      sizeRecovery = null;
       return this.status();
     },
     start() {
-      if (closing && !stopped)
+      if (closing && (!stopped || !drainReceipt().drained))
         throw Object.assign(new Error('Sync shutdown is still draining'), { code: 'sync_stopping', status: 409 });
       if (stopped) { accountEpoch++; authGeneration++; }
       closing = false; stopped = false;
@@ -1281,24 +1585,28 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
     // LVL is closing: within a 1.5 s cooperative drain window, wait for an
     // incoming-only poll before flushing the local mark it has not acknowledged.
     // A hung network operation is not proof of durable remote delivery.
-    async stop() {
+    async stop({ timeoutMs = 1500 } = {}) {
       if (stopPromise) return stopPromise;
-      if (stopped) return;
+      if (stopped) return drainReceipt();
       closing = true;
       timers.clearTimeout(timer);
+      timerOwner = null;
       this.cancelDevice();
       const beganAt = performance.now();
       const captured = running;
+      const setup = [...setupOwners].map(owner => owner.promise);
+      const budget = Number.isFinite(timeoutMs) ? Math.max(0, Math.min(1500, timeoutMs)) : 1500;
       // Shutdown's timer must be real time even when the regular scheduler is
       // injected with a deterministic test clock. The entire drain shares one
       // budget, so a cooperative poll cannot add another 1.5 s for flushing.
       const withinBudget = async (task) => {
-        const remaining = Math.max(0, 1500 - (performance.now() - beganAt));
+        const observed = Promise.resolve(task).then(() => true, () => true);
+        const remaining = Math.max(0, budget - (performance.now() - beganAt));
         if (!remaining) return false;
         let timeout;
         try {
           return await Promise.race([
-            Promise.resolve(task).then(() => true, () => true),
+            observed,
             new Promise(resolve => { timeout = setTimeout(() => resolve(false), remaining); }),
           ]);
         } finally { clearTimeout(timeout); }
@@ -1307,21 +1615,20 @@ export function createSyncService({ db, getMeta, setMeta, github, local, app = {
         try {
           // Let a captured incoming-only poll finish before checking the local
           // mark. It never acknowledged the pending playhead's upload.
-          if (captured && !(await withinBudget(captured))) return;
+          if ((captured || setup.length) && !(await withinBudget(Promise.allSettled([...(captured ? [captured] : []), ...setup])))) return;
           if (step() !== 'ready') return;
           let mark = null;
           try { mark = local.mark?.() ?? null; } catch {}
-          if (mark !== null && mark !== comparedMark)
-            await withinBudget(syncOnce({ full: false, compareLocal: true }).catch(() => null));
+          if (mark !== null && mark !== comparedMark && performance.now() - beganAt < budget)
+            await withinBudget(launchSync({ full: false, compareLocal: true }));
         } finally {
           // A response arriving after the deadline cannot apply locally or
           // acknowledge a publication; its journal remains for the next start.
           stopped = true;
           accountEpoch++;
           timers.clearTimeout(timer);
-          if (running === captured) { running = null; runningOptions = null; }
         }
-      })().finally(() => { stopPromise = null; });
+      })().then(drainReceipt).finally(() => { stopPromise = null; });
       return stopPromise;
     },
   };

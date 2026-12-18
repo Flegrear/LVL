@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSetupSourceFile } from '../scripts/release-inputs.mjs';
-import { verifyReviewedInputs, hashFile } from '../scripts/release-provenance.mjs';
+import { verifyReviewedInputs, hashFile, assertUnlinkedPath, acquireSharedBuildLock } from '../scripts/release-provenance.mjs';
 
 const sourceRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const roots = Object.freeze(['assets', 'backend', 'frontend', 'shared']);
@@ -32,7 +32,8 @@ export function releaseSourceFiles(root = sourceRoot) {
     selected.push(entry);
   }
   for (const directory of roots) {
-    if (!fs.statSync(path.join(root, directory)).isDirectory()) throw new Error(`Missing release source: ${directory}`);
+    const stat = fs.lstatSync(path.join(root, directory));
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Missing or linked release source: ${directory}`);
     readChildren(root, directory, selected);
   }
   return selected.sort();
@@ -40,6 +41,11 @@ export function releaseSourceFiles(root = sourceRoot) {
 
 export function stageReleaseSources(root, destination, { reviewedCommit = null, receiptPath = null,
   extraPaths = null } = {}) {
+  assertUnlinkedPath(root);
+  assertUnlinkedPath(destination);
+  if (receiptPath) assertUnlinkedPath(receiptPath);
+  if (fs.existsSync(destination) && fs.readdirSync(destination).length)
+    throw new Error('Release stage must start empty');
   if (Boolean(reviewedCommit) !== Boolean(receiptPath)) {
     throw new Error('Release staging requires both reviewed commit and receipt destination');
   }
@@ -52,6 +58,7 @@ export function stageReleaseSources(root, destination, { reviewedCommit = null, 
   fs.mkdirSync(destination, { recursive: true });
   for (const relative of [...paths, ...helpers]) {
     const output = path.join(destination, relative);
+    assertUnlinkedPath(output);
     fs.mkdirSync(path.dirname(output), { recursive: true });
     fs.copyFileSync(path.join(root, relative), output, fs.constants.COPYFILE_EXCL);
     if (proof) {
@@ -81,8 +88,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     throw new Error('Release staging must remain in the current checkout');
   }
   if (fs.existsSync(real) && fs.readdirSync(real).length) throw new Error('Release stage must start empty');
+  const unlock = acquireSharedBuildLock(sourceRoot);
+  try {
   const selected = stageReleaseSources(sourceRoot, real,
     release ? { reviewedCommit: argv[2], receiptPath: path.resolve(argv[4]) } : {});
   console.log(release ? `Staged ${selected.length} app files verified against ${argv[2]}.`
     : `Development staging: ${selected.length} app files; no release provenance.`);
+  } finally { unlock(); }
 }

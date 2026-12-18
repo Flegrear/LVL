@@ -2,8 +2,10 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import net from "node:net";
-import { port } from "../../server.js";
 import { localMutationAllowed } from "./mutation-admission.js";
+import { readBoundedResponse as readResponseBytes, discardResponseBody } from "../comics/response-body.js";
+
+export const port = Number(process.env.PORT || 4173);
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -90,12 +92,12 @@ export async function readBinaryBody(req, maxBytes) {
   return Buffer.concat(chunks);
 }
 
-// Other websites open in the browser can send requests to 127.0.0.1 too. For the deck, AnkiWeb
-// and clip routes: only local host names are served (a DNS-rebinding page has another Host), and
-// requests that change data must come from this app's own pages.
-export function localRequestRejected(req, res) {
+// Every request is admitted at the HTTP boundary, before routing. A DNS
+// rebinding page has another Host; unsafe browser methods also require the
+// app's origin/fetch metadata or the existing native preflight-safe contract.
+export function localRequestRejected(req, res, listenPort = port) {
   const host = String(req.headers.host || "").toLowerCase();
-  const localHost = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+  const localHost = new Set([`127.0.0.1:${listenPort}`, `localhost:${listenPort}`, `[::1]:${listenPort}`]);
   if (!localHost.has(host)) {
     json(res, 403, { error: "This app only answers on 127.0.0.1" });
     return true;
@@ -105,6 +107,54 @@ export function localRequestRejected(req, res) {
     return true;
   }
   return false;
+}
+
+export function createLocalRequestOwner(dispatch, { listenPort = port, trace } = {}) {
+  const active = new Map();
+  let closing = false;
+  let sequence = 0;
+  let fenceSequence = 0;
+  return {
+    handle(req, res) {
+      if (localRequestRejected(req, res, listenPort)) {
+        trace?.record("refuse", 0, 0, 1);
+        return Promise.resolve();
+      }
+      if (closing) {
+        json(res, 503, { error: "LVL is shutting down" });
+        trace?.record("refuse", 0, fenceSequence, 2);
+        return Promise.resolve();
+      }
+      const label = `http:request:${++sequence}`;
+      // Register before invoking dispatch; socket/response closure does not
+      // release the async handler's ownership of application resources.
+      const task = Promise.resolve().then(() => dispatch(req, res));
+      active.set(label, task);
+      if (!trace) return task.finally(() => active.delete(label));
+      const owner = sequence;
+      const admission = trace.record("admit", owner);
+      let failed = 0;
+      // Preserve the original finally-based ownership/rejection contract.
+      // The diagnostic observer is registered first so it sees the outcome
+      // before the real finally removes ownership.
+      void task.then(value => {
+        try { failed = Number(value?.drained === false); }
+        catch { failed = 1; }
+      }, () => { failed = 1; });
+      return task.finally(() => {
+        active.delete(label);
+        trace.record("settle", owner, admission, failed);
+      });
+    },
+    closeAdmission() {
+      if (!closing) {
+        closing = true;
+        fenceSequence = trace?.record("fence") || 0;
+      }
+      return trace ? fenceSequence : undefined;
+    },
+    pendingWork: () => [...active],
+  };
 }
 
 export function sendStoredFile(req, res, { file, type, bytes }, { cacheControl = "private, max-age=86400", extraHeaders = {} } = {}) {
@@ -135,20 +185,12 @@ export function boundedInteger(value, min = 1, max = 10_000) {
 }
 
 export async function readBoundedResponse(response, maxBytes) {
-  const length = Number(response.headers.get("content-length"));
-  if (Number.isFinite(length) && length > maxBytes) throw Object.assign(new Error("Upstream file is too large"), { statusCode: 413 });
-  if (!response.body) return Buffer.alloc(0);
-
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of response.body) {
-    total += chunk.length;
-    if (total > maxBytes) {
-      throw Object.assign(new Error("Upstream file is too large"), { statusCode: 413 });
-    }
-    chunks.push(Buffer.from(chunk));
+  const message = "Upstream file is too large";
+  try { return await readResponseBytes(response, maxBytes, message); }
+  catch (error) {
+    if (error.message === message) error.statusCode = 413;
+    throw error;
   }
-  return Buffer.concat(chunks);
 }
 
 export function pruneTimedCache(cache, maxEntries = 80) {
@@ -159,8 +201,9 @@ export function pruneTimedCache(cache, maxEntries = 80) {
   while (cache.size > maxEntries) cache.delete(cache.keys().next().value);
 }
 
-export async function fetchUpstreamJson(url, timeoutMs = STREAM_UPSTREAM_TIMEOUT_MS) {
-  const upstream = await fetch(url, {
+export async function fetchUpstreamJson(url, timeoutMs = STREAM_UPSTREAM_TIMEOUT_MS,
+  { maxBytes = 8 * 1024 * 1024, fetchImpl = fetch } = {}) {
+  const upstream = await fetchImpl(url, {
     headers: {
       Accept: "application/json",
       "User-Agent": "LVL/0.1",
@@ -169,11 +212,14 @@ export async function fetchUpstreamJson(url, timeoutMs = STREAM_UPSTREAM_TIMEOUT
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!upstream.ok) {
+    await discardResponseBody(upstream);
     const error = new Error(`Upstream request failed with HTTP ${upstream.status}`);
     error.statusCode = 502;
     throw error;
   }
-  const payload = await upstream.json().catch(() => null);
+  const bytes = await readBoundedResponse(upstream, maxBytes);
+  let payload;
+  try { payload = JSON.parse(bytes.toString("utf8")); } catch { payload = null; }
   if (!payload || typeof payload !== "object") {
     const error = new Error("Upstream provider returned invalid JSON");
     error.statusCode = 502;

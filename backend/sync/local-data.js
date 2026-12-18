@@ -121,9 +121,16 @@ export function createLocalData({ appState, db, recs, log = console }) {
     }
   }
 
-  function exportRatings(out) {
+  // A causal apply needs one canonical app row on each side of the write.
+  // Use the same projection as full export, but look it up by primary key
+  // inside the savepoint. A rating's imported/local type still comes from
+  // its actual provenance, never from the requested wire type.
+  function exportRatings(out, id) {
     if (!tableExists("rec_ratings")) return;
-    for (const row of db.prepare("SELECT * FROM rec_ratings WHERE source = 'app'").all()) {
+    const rows = id === undefined
+      ? db.prepare("SELECT * FROM rec_ratings WHERE source = 'app'").all()
+      : db.prepare("SELECT * FROM rec_ratings WHERE source = 'app' AND rating_key = ?").all(id);
+    for (const row of rows) {
       const provenance = row.provenance_json ? JSON.parse(row.provenance_json) : null;
       out.push({ type: provenance?.source === "anilist" ? "rating.imported" : "rating.lvl", id: row.rating_key, value: pick({
         catalogId: row.catalog_id, seriesKey: row.series_key, season: row.season, title: row.title, kind: row.kind,
@@ -364,7 +371,7 @@ export function createLocalData({ appState, db, recs, log = console }) {
   // display title alias, or an unrelated row's change counter.
   const projectionOf = (change) => {
     const out = [];
-    if (change.type.startsWith("rating.")) exportRatings(out);
+    if (change.type.startsWith("rating.")) exportRatings(out, change.id);
     else comics.export(out);
     const row = out.find(item => item.type === change.type && item.id === change.id);
     return row ? records.clean(change.type, row.value) : null;

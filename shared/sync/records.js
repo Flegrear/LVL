@@ -144,8 +144,11 @@ export function createRegistry(types = RECORD_TYPES, { now = Date.now } = {}) {
   function clean(type, value) {
     const out = {};
     for (const [key, field] of Object.entries(value)) {
-      const rule = type.fields[key];
-      if (!rule) { out[key] = field; continue; }
+      const rule = Object.hasOwn(type.fields, key) ? type.fields[key] : null;
+      if (!rule) {
+        Object.defineProperty(out, key, { value: field, enumerable: true, writable: true, configurable: true });
+        continue;
+      }
       const [kind, limits] = Array.isArray(rule) ? rule : [rule];
       if (field !== undefined && field !== null && CHECKS[kind](field, limits)) out[key] = field;
     }
@@ -157,23 +160,29 @@ export function createRegistry(types = RECORD_TYPES, { now = Date.now } = {}) {
   function read(raw) {
     if (!isPlainObject(raw) || typeof raw.type !== "string" || !TYPE_NAME.test(raw.type)) return { status: "invalid", reason: "not a change" };
     if (typeof raw.id !== "string" || !raw.id || raw.id.length > MAX_ID || /[\u0000-\u001f\u007f]/.test(raw.id)) return { status: "invalid", reason: "bad id" };
-    const stamp = parseStamp(raw.at);
+    const stamp = typeof raw.at === "string" ? parseStamp(raw.at) : null;
     if (!stamp || !DEVICE_ID.test(stamp.device)) return { status: "invalid", reason: "bad stamp" };
-    if (!Number.isInteger(raw.schema) || raw.schema < 1) return { status: "invalid", reason: "bad schema" };
+    if (!Number.isSafeInteger(raw.schema) || raw.schema < 1) return { status: "invalid", reason: "bad schema" };
     if (raw.value !== null && !isPlainObject(raw.value)) return { status: "invalid", reason: "bad value" };
-    if (raw.value !== null && byteSize(raw.value) > MAX_VALUE_BYTES) return { status: "invalid", reason: "value too large" };
+    try {
+      if (raw.value !== null && byteSize(raw.value) > MAX_VALUE_BYTES) return { status: "invalid", reason: "value too large" };
+    } catch { return { status: "invalid", reason: "unreadable value" }; }
     const change = { type: raw.type, id: raw.id, at: raw.at, schema: raw.schema, value: raw.value };
     // Validate the complete shape before deferring. A malformed future record
     // must not keep an otherwise valid immutable file on permanent retry.
     const future = stamp.ms > now() + MAX_AHEAD_MS;
-    const type = types[raw.type];
+    const type = Object.hasOwn(types, raw.type) ? types[raw.type] : null;
     if (!type) return { status: future ? "future" : "unknown", change };
     if (!type.id.test(raw.id)) return { status: "invalid", reason: `bad ${raw.type} id` };
     if (raw.schema > type.schema) return { status: future ? "future" : "newer", change };
     let value = raw.value;
-    for (let from = raw.schema; value !== null && from < type.schema; from += 1) value = type.upgrades[from](value);
+    try {
+      for (let from = raw.schema; value !== null && from < type.schema; from += 1) value = type.upgrades[from](value);
+      if (value !== null && (!isPlainObject(value) || byteSize(value) > MAX_VALUE_BYTES))
+        return { status: "invalid", reason: "invalid upgraded value" };
+    } catch { return { status: "invalid", reason: "unreadable upgraded value" }; }
     const cleaned = value === null ? null : clean(type, value);
-    const missing = cleaned && (type.required || []).find((field) => !(field in cleaned));
+    const missing = cleaned && (type.required || []).find((field) => !Object.hasOwn(cleaned, field));
     if (missing) return { status: "invalid", reason: `bad or missing ${missing}` };
     return { status: future ? "future" : "ok", change: { ...change, schema: type.schema, value: cleaned } };
   }
@@ -181,18 +190,24 @@ export function createRegistry(types = RECORD_TYPES, { now = Date.now } = {}) {
   // A change made on this device. previous: the current change for the same item, if any;
   // fields it has that this LVL doesn't list (from a newer LVL) are kept in the new value.
   function make({ type: name, id, value, at, previous = null }) {
-    const type = types[name];
+    const type = Object.hasOwn(types, name) ? types[name] : null;
     if (!type) throw new Error(`Unknown sync type ${name}`);
     if (typeof id !== "string" || !type.id.test(id) || id.length > MAX_ID) throw new Error(`Invalid ${name} id: ${String(id).slice(0, 80)}`);
-    if (!parseStamp(at)) throw new Error("A change needs a clock stamp");
+    if (typeof at !== "string" || !parseStamp(at)) throw new Error("A change needs a clock stamp");
     if (value !== null && !isPlainObject(value)) throw new Error(`A ${name} value must be an object or null`);
     let next = value === null ? null : clean(type, value);
     if (next && isPlainObject(previous?.value)) {
-      for (const [key, field] of Object.entries(previous.value)) if (!(key in type.fields) && !(key in next)) next[key] = field;
+      for (const [key, field] of Object.entries(previous.value)) {
+        if (!Object.hasOwn(type.fields, key) && !Object.hasOwn(next, key))
+          Object.defineProperty(next, key, { value: field, enumerable: true, writable: true, configurable: true });
+      }
     }
     if (next && byteSize(next) > MAX_VALUE_BYTES)
       throw tooLarge(`The ${name} value is too large to sync. Its local changes were retained.`);
-    return { type: name, id, at, schema: type.schema, value: next };
+    const change = { type: name, id, at, schema: type.schema, value: next };
+    const result = read(change);
+    if (result.status === "invalid") throw new Error(`Invalid ${name} change: ${result.reason}`);
+    return change;
   }
 
   // Merges changes into state (a Map of "type id" -> change). Returns the "ok" changes that

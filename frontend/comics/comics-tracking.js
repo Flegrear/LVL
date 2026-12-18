@@ -5,7 +5,7 @@
 // when AniList progress sync is on (the same choices as video).
 import { buttonMarkup, escapeHtml, shelfMarkup, toast } from "../ui/ui.js";
 import { t } from "../ui/ui-i18n.js";
-import { comicCardMarkup, loadLibrary } from "./comics-render.js";
+import { comicCardMarkup, refreshLibraryAfterWrite } from "./comics-render.js";
 import { sourceLanguages } from "./comics-sources.js";
 
 const ANILIST = "https://graphql.anilist.co";
@@ -71,7 +71,7 @@ export async function anilistSettingsSection(holder, ctx) {
       const response = await fetch("/api/comics/library/import", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lists: data?.MediaListCollection?.lists || [] }), signal: AbortSignal.timeout(60_000) });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error);
-      await loadLibrary({ force: true });
+      await refreshLibraryAfterWrite();
       ctx.refreshLibrary?.();
       toast(t("{count} manga imported from AniList", { count: result.imported }));
     } catch (error) { toast(error.message); } finally { button.disabled = false; }

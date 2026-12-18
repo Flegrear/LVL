@@ -25,6 +25,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.WindowInsets
@@ -67,6 +68,7 @@ class MainActivity : Activity() {
     }
 
     private val base = "http://127.0.0.1:${ServerService.PORT}"
+    private val isTelevision by lazy { isLvlTelevision() }
     private val main = Handler(Looper.getMainLooper())
     private val chrome = LvlChromeClient()
     private lateinit var root: FrameLayout
@@ -170,6 +172,15 @@ class MainActivity : Activity() {
         ServerService.start(this)
         startup("service_launch_requested")
         controls = PlaybackControls(this) { command, value -> sendMedia(command, value) }
+        if (!isTelevision) {
+            val audio = getSystemService(AudioManager::class.java)
+            if (audio != null) phoneVolumeKeys = PhoneVolumeKeys(audio, main, ::phoneVolumePlayback) { request ->
+                val page = web
+                if (page != null && currentlyAuthenticated() && isLocalUri(Uri.parse(page.url.orEmpty()))) {
+                    page.evaluateJavascript("window.lvlAndroid && window.lvlAndroid.phoneVolume($request)", null)
+                }
+            }
+        }
 
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         status = TextView(this).apply {
@@ -217,7 +228,18 @@ class MainActivity : Activity() {
         // Android 15+ draws apps edge to edge; until the UI handles safe areas itself, keep it
         // clear of the system bars, cutouts and the keyboard. Fullscreen video and
         // picture-in-picture use the whole window.
+        var tvImeShown = false
         root.setOnApplyWindowInsetsListener { view, insets ->
+            if (isTelevision) {
+                val showingIme = insets.isVisible(WindowInsets.Type.ime())
+                if (tvImeShown && !showingIme && navigationStarted && currentlyAuthenticated()) {
+                    val browser = web
+                    if (browser != null && isLocalUri(Uri.parse(browser.url.orEmpty()))) {
+                        browser.evaluateJavascript("window.dispatchEvent(new Event('lvl-tv-ime-hidden'))", null)
+                    }
+                }
+                tvImeShown = showingIme
+            }
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
             if (customView == null && !inPictureInPicture && !appFullscreen && !readerImmersive) view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             else view.setPadding(0, 0, 0, 0)
@@ -270,7 +292,9 @@ class MainActivity : Activity() {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.userAgentString = settings.userAgentString + " LVL-Android/" +
-                packageManager.getPackageInfo(packageName, 0).versionName
+                packageManager.getPackageInfo(packageName, 0).versionName +
+                (if (isTelevision) " LVL-Android-TV/1" else "")
+            if (isTelevision) isFocusableInTouchMode = true
             webViewClient = LvlWebViewClient()
             webChromeClient = chrome
             nativeBridgeSupported = TrustedWebBridge.install(this, base,
@@ -280,6 +304,14 @@ class MainActivity : Activity() {
                         if (args.length() == 1 && args.opt(0) is String && authorized()) {
                             val current = Uri.parse(browser.url.orEmpty())
                             if (isLocalUri(current)) watchRecovery.receive(args.getString(0), current.path)
+                        }
+                    } else if (action == "phoneMediaVolume") {
+                        if (args.length() == 2 && args.opt(0) is Int && args.opt(1) is Int) {
+                            val owner = args.getInt(0)
+                            val percent = args.getInt(1)
+                            if (owner > 0 && percent in -1..100) runOnUiThread {
+                                if (authorized()) phoneVolumeKeys?.slider(owner, percent)
+                            }
                         }
                     } else nativeOperations.dispatch(action, args)
                 },
@@ -638,6 +670,7 @@ class MainActivity : Activity() {
         if (browser.visibility == View.VISIBLE) return
         browser.visibility = View.VISIBLE
         statusBox.visibility = View.GONE
+        if (isTelevision) browser.requestFocus()
         startup("webview_visible")
     }
 
@@ -645,6 +678,7 @@ class MainActivity : Activity() {
         super.onStart()
         stopped = false
         visible = true
+        phoneVolumeKeys?.listen(true)
         // Proof expiry already disables the native bridge/navigation. The
         // verifier distinguishes a slow live child from an exited generation
         // and owns any page-covering decision.
@@ -660,6 +694,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         stopped = true
         visible = false
+        phoneVolumeKeys?.listen(false)
         if (readerImmersive) setReaderImmersive(false)
         // Closing the picture-in-picture window stops the activity: pause instead of playing unseen.
         if (inPictureInPicture || SystemClock.uptimeMillis() - pictureInPictureEndedAt < 1500) sendMedia("pause", null)
@@ -683,6 +718,8 @@ class MainActivity : Activity() {
         pendingSignInChild = null
         freshProof.revoke()
         try { unregisterReceiver(mediaReceiver) } catch (_: IllegalArgumentException) {}
+        phoneVolumeKeys?.listen(false)
+        phoneVolumeKeys = null
         controls.release()
         web?.destroy()
         web = null
@@ -742,7 +779,8 @@ class MainActivity : Activity() {
             setReaderImmersive(false)
             return
         }
-        if (appFullscreen) {
+        val tvFullscreen = isTelevision && appFullscreen
+        if (appFullscreen && !tvFullscreen) {
             setAppFullscreen(false)
             return
         }
@@ -752,10 +790,13 @@ class MainActivity : Activity() {
         }
         val child = authenticatedChild
         val generation = waitGeneration
-        if (!canNavigateLocally(child, generation)) return
-        val browser = web ?: return
-        val route = browser.url ?: return
-        if (!isLocalUri(Uri.parse(route))) return
+        val browser = web
+        val route = browser?.url
+        if (browser == null || route == null || !isLocalUri(Uri.parse(route)) ||
+            !canNavigateLocally(child, generation)) {
+            if (tvFullscreen) setAppFullscreen(false)
+            return
+        }
         val documentId = mainFrameAttemptId
         // The page closes a dialog, menu or fullscreen first; only then does Back leave the page.
         browser.evaluateJavascript("(function(){try{return window.lvlAndroid ? window.lvlAndroid.back() === true : null}catch(e){return null}})()") { handled ->
@@ -764,6 +805,12 @@ class MainActivity : Activity() {
             if (intent != localNavigationIntent || web !== browser || stopped ||
                 documentId != mainFrameAttemptId || browser.url != route ||
                 !canNavigateLocally(child, generation)) return@evaluateJavascript
+            // TV Back dismisses a focused overlay/range before leaving native
+            // fullscreen. A fullscreen Back never also navigates the app history.
+            if (tvFullscreen) {
+                if (handled != "true" && appFullscreen) setAppFullscreen(false)
+                return@evaluateJavascript
+            }
             if (handled != "false") return@evaluateJavascript
             val history = browser.copyBackForwardList()
             val index = history.currentIndex
@@ -791,6 +838,24 @@ class MainActivity : Activity() {
     }
 
     private var lastPlayback = Playback()
+    private var phoneVolumeKeys: PhoneVolumeKeys? = null
+
+    private fun phoneVolumePlayback(): Playback? {
+        val page = web ?: return null
+        val uri = Uri.parse(page.url.orEmpty())
+        if (!visible || stopped || !hasWindowFocus() || inPictureInPicture || customView != null ||
+            readerImmersive || !currentlyAuthenticated() || page.visibility != View.VISIBLE ||
+            !isLocalUri(uri) || uri.path != "/watch") return null
+        return lastPlayback.takeIf { it.videoOpen && it.volumeWatch && it.volumeOwner > 0 }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        phoneVolumeKeys?.dispatch(event) == true || super.dispatchKeyEvent(event)
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) phoneVolumeKeys?.reset() else phoneVolumeKeys?.refresh()
+    }
 
     // The player's fullscreen in the app (android-bridge.js): the page lays the video over the
     // whole window (html.android-fullscreen) and the app hides the system bars and turns the
@@ -815,7 +880,7 @@ class MainActivity : Activity() {
                 systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             }
             // Turned by the user: it follows the phone, so turning it upright leaves fullscreen.
-            if (!byRotation) requestedOrientation = fullscreenOrientation(lastPlayback)
+            if (!byRotation && !isTelevision) requestedOrientation = fullscreenOrientation(lastPlayback)
         } else {
             fullscreenByRotation = false
             rotationArmed = resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
@@ -866,9 +931,10 @@ class MainActivity : Activity() {
     private fun onPlayback(playback: Playback) {
         val before = fullscreenOrientation(lastPlayback)
         lastPlayback = playback
+        phoneVolumeKeys?.playback(playback)
         controls.update(playback)
         val after = fullscreenOrientation(playback)
-        if ((customView != null || (appFullscreen && !fullscreenByRotation)) && after != before) requestedOrientation = after
+        if (!isTelevision && (customView != null || (appFullscreen && !fullscreenByRotation)) && after != before) requestedOrientation = after
         // Leaving the player (or closing the video) leaves fullscreen.
         if (appFullscreen && !playback.videoOpen) setAppFullscreen(false)
     }

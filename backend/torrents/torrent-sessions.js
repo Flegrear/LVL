@@ -4,6 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import FSChunkStore from "fs-chunk-store";
 import { createStorageGuardedStore } from "./storage-guarded-store.js";
+import { TvRollingStore, tvRollingStore, TV_TORRENT_BUFFER_BYTES, TV_EPHEMERAL_TORRENTS } from "./tv-rolling-store.js";
 import { maybeTrackWholeSourceStoreClass } from "../media/whole-source-backing.js";
 import { createTorrentSourceRetirementFence } from "./source-retirement-fence.js";
 import { dropSpeechTapes } from "../media/speech-tape.js";
@@ -25,7 +26,9 @@ import { PLAYER_DISK_RESERVE_BYTES } from "../persistence/storage.js";
 import { runStorageOperation } from "../persistence/storage-api.js";
 
 const MAX_MAGNET_LENGTH = 16 * 1024;
-const MAX_TORRENT_SESSIONS = 4;
+const ANDROID_TORRENTS = process.platform === "android";
+const TV_EPHEMERAL = TV_EPHEMERAL_TORRENTS;
+const MAX_TORRENT_SESSIONS = TV_EPHEMERAL ? 2 : 4;
 // Each POST receives an independent authority. Only the backend can determine
 // when the final borrower has gone; bounded by a session's existing idle TTL.
 const MAX_SESSION_LEASES = 256;
@@ -178,7 +181,7 @@ const MAX_TORRENT_SIDECAR_BYTES = 64 * 1024 * 1024;
 const MAX_TORRENT_PATH_LENGTH = 512;
 
 const TORRENT_SLOW_METADATA_MS = 20 * 1000;
-const KEEP_DOWNLOADS = process.platform === "android";
+const KEEP_DOWNLOADS = ANDROID_TORRENTS && !TV_EPHEMERAL;
 const RESUME_TORRENT_FILE = "lvl-resume.torrent";
 const RESUME_BITFIELD_FILE = "lvl-resume.bitfield";
 const RESUME_SAVE_MS = 15_000;
@@ -455,7 +458,7 @@ export async function removeTorrentSession(id, { deleteFiles = false } = {}) {
   // A disconnected response may have released openStreams before its
   // FFmpeg and recorder have physically retired. Keep the directory and
   // admission slot fenced until their exact receipts settle.
-  if (KEEP_DOWNLOADS && !await awaitTorrentProducerRetirements(session))
+  if (ANDROID_TORRENTS && !await awaitTorrentProducerRetirements(session))
     throw Error("Foreground remux retirement unproven");
   // Stop only the background conversion for this session; it may still be
   // reading selected pieces through an internal local HTTP stream.
@@ -467,8 +470,7 @@ export async function removeTorrentSession(id, { deleteFiles = false } = {}) {
   // Keys are SHA-256 cache identities. Session-scoped cleanup follows each
   // associated start; unused islands are bounded globally and on Settings OFF.
   if (!progressiveStarts.size) progressiveIslandStarts.clear();
-  closeProgressiveReadyListeners(id);
-  await remuxSegmentCache.dropSession(id, KEEP_DOWNLOADS ? { requireDrained: true } : undefined);
+  await remuxSegmentCache.dropSession(id, ANDROID_TORRENTS ? { requireDrained: true } : undefined);
   invalidateSpeechWindowSession(session);
   streamHealth.clear(session);
   internalReaderRoles.clear(session);
@@ -493,6 +495,10 @@ export async function removeTorrentSession(id, { deleteFiles = false } = {}) {
   })();
   session.disposalPromise = finished;
   if (pendingHash) pendingTorrentDisposals.set(pendingHash, finished);
+  // All physical fences/receipts are now published. Notification-only
+  // listeners own no media lease; retire them synchronously before waiting
+  // for any source/producer disposal, even if it stalls.
+  closeProgressiveReadyListeners(id, session);
   try {
     await finished;
     pendingDirectoryDisposals.delete(id);
@@ -514,6 +520,12 @@ function pruneExpiredTorrentLeases(session, now = Date.now()) {
   for (const [token, expiresAt] of session.leases) {
     if (!Number.isFinite(expiresAt) || expiresAt <= now) session.leases.delete(token);
   }
+  // Storage/capacity may have pruned the numeric authority first. The pause
+  // transition state is never independent authority and is bounded by leases.
+  for (const token of session.leasePauseStates?.keys() || [])
+    if (!session.leases.has(token)) session.leasePauseStates.delete(token);
+  for (const token of session.mediaOwners?.keys() || [])
+    if (!session.leases.has(token)) session.mediaOwners.delete(token);
   return session.leases.size;
 }
 
@@ -577,7 +589,12 @@ export async function releaseTorrentSessionLease(id, leaseToken, incarnation, { 
   if (session.leases.size === 1 && (Number(session.openStreams) || 0) > 0)
     return { status: 409, error: "torrent_session_in_use" };
   session.leases.delete(leaseToken);
-  if (session.leases.size > 0) return { status: 204 };
+  const releasedPause = session.leasePauseStates?.delete(leaseToken);
+  session.mediaOwners?.delete(leaseToken);
+  if (session.leases.size > 0) {
+    if (releasedPause) scheduleSessionExpiry(session);
+    return { status: 204 };
+  }
   session.finalLeaseReleased = KEEP_DOWNLOADS;
   // A source the user replaced (another source of the same episode, or a
   // pick that never played) stops downloading now instead of being kept for
@@ -590,7 +607,7 @@ export async function releaseTorrentSessionLease(id, leaseToken, incarnation, { 
   }
   // An HTTP Range reader may have just ended, while the player is decoding
   // buffered data. Keep the exact incarnation until its finite grace expires.
-  if (torrentSessionHasActiveBorrower(session)) {
+  if (!session.ephemeral && torrentSessionHasActiveBorrower(session)) {
     scheduleSessionExpiry(session);
     return { status: 204 };
   }
@@ -659,6 +676,8 @@ function rollbackUnreportedTorrentLease(lease) {
   if (!session || session.closing || session.incarnation !== lease.incarnation ||
       !session.leases?.has(lease.leaseToken)) return null;
   session.leases.delete(lease.leaseToken);
+  session.leasePauseStates?.delete(lease.leaseToken);
+  session.mediaOwners?.delete(lease.leaseToken);
   if (torrentSessionHasActiveBorrower(session)) {
     if (session.leases.size === 0) scheduleSessionExpiry(session);
     return null;
@@ -683,41 +702,240 @@ function acquireTorrentSessionLease(session) {
   return { leaseToken, incarnation: session.incarnation };
 }
 
-// Only the exact direct response's fenced byte-progress callback may call
+// Private foreground playback adoption. A generation identifies one actual
+// attachment of this lease/file. Minting or rotating it never renews a lease.
+export function setTorrentMediaOwner(id, input) {
+  const { leaseToken, incarnation, fileIndex, generation } = input || {};
+  if (typeof leaseToken !== "string" || typeof incarnation !== "string" ||
+      !/^[0-9a-f-]{36}$/i.test(leaseToken) || !/^[0-9a-f-]{36}$/i.test(incarnation) ||
+      !Number.isSafeInteger(fileIndex) || fileIndex < 0 ||
+      !Number.isSafeInteger(generation) || generation < 0)
+    return { status: 400, error: "invalid_torrent_media_owner" };
+  if (mediaAdmissionsClosed()) return { status: 503, error: "media_shutdown" };
+  const session = torrentSessions.get(id), now = Date.now();
+  if (!session || session.closing || session.incarnation !== incarnation)
+    return { status: 410, error: "torrent_lease_retired" };
+  pruneExpiredTorrentLeases(session, now);
+  if (!session.leases?.has(leaseToken))
+    return { status: 410, error: "torrent_lease_retired" };
+  const file = session.torrent?.files?.[fileIndex];
+  if (session.state !== "ready" || session.torrent?.destroyed || !file ||
+      typeof file.name !== "string" || !VIDEO_EXTENSIONS.has(path.extname(file.name).toLowerCase()) ||
+      !Number.isSafeInteger(file.length) || file.length <= 0 || file.length > MAX_TORRENT_VIDEO_BYTES)
+    return { status: 409, error: "torrent_media_owner_file_unavailable" };
+  const owners = session.mediaOwners ||= new Map();
+  const previous = owners.get(leaseToken), pause = session.leasePauseStates?.get(leaseToken);
+  for (const bound of [previous, pause]) {
+    if (bound && (bound.fileIndex !== fileIndex || bound.file !== file || bound.torrent !== session.torrent ||
+        bound.fileName !== file.name || bound.fileLength !== file.length))
+      return { status: 409, error: "torrent_media_owner_file_mismatch" };
+  }
+  if (previous && generation < previous.generation)
+    return { status: 409, error: "torrent_media_owner_stale" };
+  if (previous && generation === previous.generation)
+    return { status: 200, payload: { generation, mediaOwner: previous.mediaOwner } };
+  const mediaOwner = crypto.randomUUID();
+  owners.set(leaseToken, { generation, mediaOwner, fileIndex, file, torrent: session.torrent,
+    fileName: file.name, fileLength: file.length });
+  return { status: 200, payload: { generation, mediaOwner } };
+}
+
+// Capture once, before any async route admission. Only arm on the actual
+// successful media body. Neither upstream producer bytes nor an open cache
+// handle prove that this independent HTTP consumer accepted any bytes.
+export function captureTorrentMediaProgress(session, fileIndex, url, req, res) {
+  if (req.method !== "GET" || req.aborted || res.destroyed || res.writableEnded ||
+      url?.searchParams?.has("lvl_reader") || url?.searchParams?.getAll("mediaOwner").length !== 1)
+    return null;
+  const mediaOwner = url.searchParams.get("mediaOwner");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(mediaOwner)) return null;
+  const incarnation = session.incarnation;
+  const match = [...(session.mediaOwners || [])].find(([, owner]) => owner.mediaOwner === mediaOwner);
+  if (!match) return null;
+  const [leaseToken, owner] = match;
+  const current = () => {
+    const deadline = session.leases?.get(leaseToken);
+    return !req.aborted && !res.destroyed && !res.writableEnded && !res.writableFinished &&
+      torrentSessions.get(session.id) === session && !session.closing && !mediaAdmissionsClosed() &&
+      session.state === "ready" && session.incarnation === incarnation && !session.torrent?.destroyed &&
+      session.mediaOwners?.get(leaseToken) === owner && owner.fileIndex === fileIndex &&
+      owner.torrent === session.torrent && owner.file === session.torrent?.files?.[fileIndex] &&
+      owner.fileName === owner.file.name && owner.fileLength === owner.file.length &&
+      Number.isFinite(deadline) && deadline > Date.now();
+  };
+  if (!current()) return null;
+  let armed = false;
+  return () => {
+    if (armed || !current() || typeof res.write !== "function") return;
+    armed = true;
+    const original = res.write, own = Object.getOwnPropertyDescriptor(res, "write");
+    let retired = false;
+    const retire = () => {
+      if (retired) return;
+      retired = true;
+      req.off("aborted", retire);
+      res.off("finish", retire);
+      res.off("close", retire);
+      if (res.write === write) {
+        if (own) Object.defineProperty(res, "write", own);
+        else delete res.write;
+      }
+    };
+    function write(...args) {
+      // Preserve Node's original receiver/overloads, error and backpressure.
+      // A false return still accepts this chunk into its writable queue.
+      const result = original.apply(this, args);
+      const chunk = args[0];
+      // The optional observation must not turn accepted media into an HTTP
+      // error even if attribution unexpectedly fails.
+      try {
+        if (!retired && this === res && typeof result === "boolean" &&
+            chunk instanceof Uint8Array && chunk.byteLength > 0 && current())
+          renewTorrentLeaseAfterMediaProgress(session, fileIndex, leaseToken, incarnation, mediaOwner);
+      } catch { /* No credit. Preserve the original response. */ }
+      return result;
+    }
+    res.write = write;
+    req.once("aborted", retire);
+    res.once("finish", retire);
+    res.once("close", retire);
+  };
+}
+
+// Explicit, finite pause ownership, not a heartbeat. Keep the effective
+// deadline in the existing numeric lease Map so direct-source admission,
+// capacity, storage, cancellation and acquisition replay agree. A window
+// can be reused but never extended by repeated pause/resume commands; only
+// exact adopted media progress after resume re-arms it.
+export function setTorrentLeasePause(id, input) {
+  const { leaseToken, incarnation, fileIndex, sequence, paused } = input || {};
+  if (typeof leaseToken !== "string" || typeof incarnation !== "string" ||
+      !/^[0-9a-f-]{36}$/i.test(leaseToken) || !/^[0-9a-f-]{36}$/i.test(incarnation) ||
+      !Number.isSafeInteger(fileIndex) || fileIndex < 0 ||
+      !Number.isSafeInteger(sequence) || sequence <= 0 || typeof paused !== "boolean")
+    return { status: 400, error: "invalid_torrent_pause_transition" };
+  if (mediaAdmissionsClosed()) return { status: 503, error: "media_shutdown" };
+  const session = torrentSessions.get(id), now = Date.now();
+  if (!session || session.closing || session.incarnation !== incarnation)
+    return { status: 410, error: "torrent_lease_retired" };
+  pruneExpiredTorrentLeases(session, now);
+  const deadline = session.leases?.get(leaseToken);
+  if (!Number.isFinite(deadline) || deadline <= now)
+    return { status: 410, error: "torrent_lease_retired" };
+  const file = session.torrent?.files?.[fileIndex];
+  if (session.state !== "ready" || session.torrent?.destroyed || !file ||
+      typeof file.name !== "string" || !VIDEO_EXTENSIONS.has(path.extname(file.name).toLowerCase()) ||
+      !Number.isSafeInteger(file.length) || file.length <= 0 || file.length > MAX_TORRENT_VIDEO_BYTES)
+    return { status: 409, error: "torrent_pause_file_unavailable" };
+  const adopted = session.mediaOwners?.get(leaseToken);
+  if (adopted && (adopted.fileIndex !== fileIndex || adopted.file !== file || adopted.torrent !== session.torrent ||
+      adopted.fileName !== file.name || adopted.fileLength !== file.length))
+    return { status: 409, error: "torrent_pause_file_mismatch" };
+  const states = session.leasePauseStates ||= new Map();
+  let state = states.get(leaseToken);
+  const receipt = () => ({ status: 200, payload: {
+    sequence: state.sequence, paused: state.paused, expiresAt: session.leases.get(leaseToken),
+  } });
+  if (state) {
+    if (state.fileIndex !== fileIndex || state.file !== file || state.torrent !== session.torrent ||
+        state.fileName !== file.name || state.fileLength !== file.length)
+      return { status: 409, error: "torrent_pause_file_mismatch" };
+    if (sequence < state.sequence || (sequence === state.sequence && paused !== state.paused))
+      return { status: 409, error: "torrent_pause_transition_stale" };
+    if (sequence === state.sequence) return receipt();
+    if (paused === state.paused) { state.sequence = sequence; return receipt(); }
+  } else {
+    // A resume arriving before its older pause must still fence that pause;
+    // it grants no lease time and consumes no pause window.
+    state = { fileIndex, file, torrent: session.torrent, fileName: file.name, fileLength: file.length,
+      sequence, paused: false, ordinaryDeadline: deadline, windowDeadline: null };
+    states.set(leaseToken, state);
+    if (!paused) return receipt();
+  }
+  if (paused) {
+    if (state.windowDeadline !== null && state.windowDeadline <= now)
+      return { status: 409, error: "torrent_pause_window_exhausted" };
+    if (state.windowDeadline === null) {
+      state.ordinaryDeadline = deadline;
+      state.windowDeadline = now + 65 * 60_000 + ACTIVE_STREAM_GAP_MS;
+    }
+    session.leases.set(leaseToken, Math.max(state.ordinaryDeadline, state.windowDeadline));
+  } else {
+    // Preserve an unexpired ordinary deadline. After a long pause permit only
+    // the remaining bounded recovery grace, not a new ordinary 30-minute TTL.
+    session.leases.set(leaseToken, Math.max(state.ordinaryDeadline,
+      Math.min(state.windowDeadline, now + ACTIVE_STREAM_GAP_MS)));
+  }
+  state.sequence = sequence;
+  state.paused = paused;
+  scheduleSessionExpiry(session);
+  return receipt();
+}
+
+// Only an exact media response's accepted byte-progress callback may call
 // this. Preserve the existing abandonment TTL; do not renew on status,
 // headers, reader creation, or a watchdog. An expired lease is never revived.
-export function renewTorrentLeaseAfterMediaProgress(session, fileIndex, leaseToken, incarnation) {
+export function renewTorrentLeaseAfterMediaProgress(session, fileIndex, leaseToken, incarnation, mediaOwner = undefined) {
   const now = Date.now(), deadline = session.leases?.get(leaseToken);
   if (torrentSessions.get(session.id) !== session || session.closing || session.state !== "ready"
     || session.torrent?.destroyed || mediaAdmissionsClosed() || session.incarnation !== incarnation
     || !(session.activeStreamFiles?.get(fileIndex) > 0)
     || !Number.isFinite(deadline) || deadline <= now) return false;
+  const pause = session.leasePauseStates?.get(leaseToken);
+  if (pause && (pause.fileIndex !== fileIndex || pause.torrent !== session.torrent ||
+      pause.file !== session.torrent?.files?.[fileIndex] ||
+      pause.fileName !== pause.file.name || pause.fileLength !== pause.file.length)) return false;
+  const adopted = session.mediaOwners?.get(leaseToken);
+  // Legacy strict-original authorization remains independent from credit.
+  // Once adopted, a stale/absent/conflicting handle cannot re-arm the lease;
+  // do not make the existing strict media gate reject otherwise valid bytes.
+  if (adopted || mediaOwner !== undefined) {
+    if (!adopted || adopted.mediaOwner !== mediaOwner || adopted.fileIndex !== fileIndex ||
+        adopted.torrent !== session.torrent || adopted.file !== session.torrent?.files?.[fileIndex] ||
+        adopted.fileName !== adopted.file.name || adopted.fileLength !== adopted.file.length) return true;
+  }
+  // Buffered/in-flight bytes during an explicitly paused window cannot
+  // transform the bounded reservation into an indefinite one.
+  if (pause?.paused) return true;
   // Limit writes to one per existing active-stream grace interval, without
   // reducing a valid longer deadline or changing any other borrower's lease.
   if (deadline < now + TORRENT_SESSION_TTL_MS - ACTIVE_STREAM_GAP_MS)
     session.leases.set(leaseToken, now + TORRENT_SESSION_TTL_MS);
+  if (pause) {
+    pause.ordinaryDeadline = session.leases.get(leaseToken);
+    pause.windowDeadline = null;
+  }
   return true;
 }
 
 export function scheduleSessionExpiry(session) {
   clearTimeout(session.expiryTimer);
-  session.expiryTimer = setTimeout(() => {
+  const now = Date.now(), incarnation = session.incarnation;
+  // Keep the ordinary timer cadence, but do not overshoot a shorter remaining
+  // live deadline after a resume or the last slice of a long pause.
+  const latest = Math.max(0, ...Array.from(session.leases?.values() || [])
+    .filter(expiry => Number.isFinite(expiry) && expiry > now));
+  const delay = latest > now ? Math.min(TORRENT_SESSION_TTL_MS, latest - now) : TORRENT_SESSION_TTL_MS;
+  const timer = setTimeout(() => {
     // A recycled Android download ID may now name another incarnation.
     // Only the timer of the still-owned object may expire that incarnation.
-    if (torrentSessions.get(session.id) !== session || session.closing) return;
+    if (torrentSessions.get(session.id) !== session || session.closing ||
+        session.incarnation !== incarnation || session.expiryTimer !== timer) return;
     // Streaming may use a sequence of short Range requests. Do not retire a
     // playing episode in the gap between two verified media readers just
     // because its original POST lease has reached its finite abandonment TTL.
     const recentMediaRead = Number(session.lastStreamAt) > 0
       && Date.now() - session.lastStreamAt < TORRENT_SESSION_TTL_MS;
-    if ((Number(session.openStreams) || 0) > 0 || recentMediaRead) {
+    const liveLeases = pruneExpiredTorrentLeases(session);
+    if (liveLeases > 0 || (Number(session.openStreams) || 0) > 0 || recentMediaRead) {
       scheduleSessionExpiry(session);
       return;
     }
     void removeTorrentSession(session.id).catch(error => {
       console.warn(`Torrent expiry cleanup unconfirmed ${session.id}:`, error.message);
     });
-  }, TORRENT_SESSION_TTL_MS);
+  }, delay);
+  session.expiryTimer = timer;
   session.expiryTimer.unref?.();
 }
 
@@ -778,7 +996,10 @@ export function sessionPayload(session) {
   const bench = KEEP_DOWNLOADS && session.state === "ready"
     && session.infoHash === "b6d0745446fb127d45e5dfd5273e0c380ce2e6a9" && torrent.infoHash === session.infoHash
     && session.preferredFileIndex === 0;
-  return {
+  // WebTorrent's progress getters scan the same pieces as downloaded.
+  // Reuse the synchronous snapshot; never cache progress across polls.
+  const torrentDownloaded = torrent.downloaded;
+  const payload = {
     id: session.id,
     state: session.state,
     error: session.error || null,
@@ -786,11 +1007,17 @@ export function sessionPayload(session) {
     infoHash: torrent.infoHash || session.infoHash,
     name: torrent.name || session.displayName || "Resolving torrent…",
     length: torrent.length || 0,
+    ...(session.ephemeral ? {
+      storageMode: "ephemeral",
+      bufferBytes: tvRollingStore(torrent)?.bytes ?? 0,
+      bufferLimitBytes: TV_TORRENT_BUFFER_BYTES,
+      bufferPiecesEvicted: tvRollingStore(torrent)?.evicted ?? 0,
+    } : {}),
     preferredFileIndex: Number.isInteger(session.preferredFileIndex) ? session.preferredFileIndex : null,
     numPeers: torrent.numPeers || 0,
     ...(bench ? { benchRequestScheduler: benchRequestSchedulerPayload(session) } : {}),
-    progress: torrent.progress || 0,
-    downloaded: Number(torrent.downloaded) || (torrent.files || []).reduce((sum, file) => sum + (Number(file.downloaded) || 0), 0),
+    progress: (torrent.length ? torrentDownloaded / torrent.length : 0) || 0,
+    downloaded: Number(torrentDownloaded),
     uploaded: Number(torrent.uploaded) || 0,
     downloadSpeed: Number(torrent.downloadSpeed) || 0,
     uploadSpeed: Number(torrent.uploadSpeed) || 0,
@@ -802,16 +1029,17 @@ export function sessionPayload(session) {
       const cachedProbe = getCachedMediaProbe(session.id, index);
       const needsTranscode = cachedProbe?.compatibility?.defaultNeedsTranscode
         ?? (!DIRECT_VIDEO_EXTENSIONS.has(ext) || /(?:h\.?265|hevc|x265)/i.test(file.name));
+      const downloaded = file.downloaded;
       return {
         index,
         name: file.name,
         path: file.path,
         length: file.length,
-        downloaded: file.downloaded,
-        progress: file.progress,
+        downloaded,
+        progress: file.length ? downloaded / file.length : 0,
         // Unlike downloaded/progress (which can include partial, not-yet-
         // verified piece bytes), done is WebTorrent's hash-verified file EOF.
-        verifiedComplete: file.done === true && Number(file.downloaded) === Number(file.length),
+        verifiedComplete: file.done === true && Number(downloaded) === Number(file.length),
         video: VIDEO_EXTENSIONS.has(ext),
         needsTranscode,
         type: file.type || mime[ext] || "application/octet-stream",
@@ -824,6 +1052,9 @@ export function sessionPayload(session) {
       };
     }),
   };
+  if (!payload.downloaded)
+    payload.downloaded = payload.files.reduce((sum, file) => sum + (Number(file.downloaded) || 0), 0);
+  return payload;
 }
 
 function shouldRetryErroredTorrentSession(session, preferredFileIndex) {
@@ -837,7 +1068,7 @@ function selectPreferredTorrentDownload(session) {
   // ordinary file selection, a stalled/failed player leaves no demand for its
   // remaining episode pieces even if dozens of peers are connected.
   // Select exactly the validated, playable episode, never an entire pack.
-  if (session?.state !== "ready" || session.safety?.ok !== true) return;
+  if (session?.state !== "ready" || session.safety?.ok !== true || session.ephemeral) return;
   const files = session.torrent?.files || [];
   const index = Number.isInteger(session.preferredFileIndex)
     ? session.preferredFileIndex : -1;
@@ -945,9 +1176,9 @@ export async function createTorrentSession(req, res) {
   // after the public Map entry disappears. Never reuse a quarantined slot.
   const occupied = (requestedOrphan = null) => occupiedTorrentSessionSlots(
     torrentSessions, pendingDirectoryDisposals, pendingTorrentObjects, torrentClient.torrents, requestedOrphan);
-  const requestedOrphan = KEEP_DOWNLOADS && torrentClient.torrents.find(candidate =>
+  const requestedOrphan = ANDROID_TORRENTS && torrentClient.torrents.find(candidate =>
     candidate.infoHash?.toLowerCase() === infoHash) || null;
-  if (KEEP_DOWNLOADS && occupied(requestedOrphan) >= MAX_TORRENT_SESSIONS && pendingTorrentDisposals.size) {
+  if (ANDROID_TORRENTS && occupied(requestedOrphan) >= MAX_TORRENT_SESSIONS && pendingTorrentDisposals.size) {
     const results = await Promise.allSettled([...pendingTorrentDisposals.values()]);
     if (results.some(result => result.status === "rejected")) {
       send(503, { error: "Torrent cleanup was not confirmed. Restart the app before retrying." });
@@ -956,11 +1187,11 @@ export async function createTorrentSession(req, res) {
   }
   if (canceled()) { send(410, { error: "torrent_acquisition_cancelled" }); return; }
   if (mediaAdmissionsClosed()) { send(503, { error: "media_shutdown" }); return; }
-  if (!KEEP_DOWNLOADS && torrentSessions.size >= MAX_TORRENT_SESSIONS) {
+  if (!ANDROID_TORRENTS && torrentSessions.size >= MAX_TORRENT_SESSIONS) {
     send(429, { error: `Maximum of ${MAX_TORRENT_SESSIONS} active torrent sessions reached` });
     return;
   }
-  if (KEEP_DOWNLOADS && occupied(requestedOrphan) >= MAX_TORRENT_SESSIONS) {
+  if (ANDROID_TORRENTS && occupied(requestedOrphan) >= MAX_TORRENT_SESSIONS) {
     const observedReaderCount = session => streamHealth.snapshot(session).activeReaderCount;
     const victim = oldestIdleTorrentSession(torrentSessions, Date.now(), ACTIVE_STREAM_GAP_MS, observedReaderCount);
     // No await between exact owner/readers recheck and synchronous retirement fence.
@@ -1022,15 +1253,15 @@ export async function createTorrentSession(req, res) {
     send(503, { error: "media_shutdown" });
     return;
   }
-  const capacity = await storage.liveLimits({ fresh: true });
+  const capacity = TV_EPHEMERAL ? null : await storage.liveLimits({ fresh: true });
   if (canceled()) { send(410, { error: "torrent_acquisition_cancelled" }); return; }
   if (mediaAdmissionsClosed()) { send(503, { error: "media_shutdown" }); return; }
-  if (capacity.disk.playerFreeBytes === null || capacity.disk.playerFreeBytes <= PLAYER_DISK_RESERVE_BYTES
-      || capacity.disk.playerBudgetMaxBytes === 0) {
+  if (capacity && (capacity.disk.playerFreeBytes === null || capacity.disk.playerFreeBytes <= PLAYER_DISK_RESERVE_BYTES
+      || capacity.disk.playerBudgetMaxBytes === 0)) {
     send(507, { error: "Device out of storage. Clear cached videos and retry.", code: "device_out_of_storage" });
     return;
   }
-  try { fs.mkdirSync(torrentRoot, { recursive: true }); }
+  try { if (!TV_EPHEMERAL) fs.mkdirSync(torrentRoot, { recursive: true }); }
   catch (error) {
     if (error?.code === "ENOSPC" || error?.code === "EDQUOT") {
       send(507, { error: "Device out of storage. Clear cached videos and retry.", code: "device_out_of_storage" });
@@ -1042,12 +1273,12 @@ export async function createTorrentSession(req, res) {
 
   // No credit or inference at the actual add boundary: orphan disposal has
   // now completed, and all physical/quarantined slots must fit under four.
-  if (KEEP_DOWNLOADS && occupied() >= MAX_TORRENT_SESSIONS) {
+  if (ANDROID_TORRENTS && occupied() >= MAX_TORRENT_SESSIONS) {
     send(429, { error: `Maximum of ${MAX_TORRENT_SESSIONS} active torrent sessions reached` });
     return;
   }
   let torrent;
-  const guardedStore = createStorageGuardedStore(FSChunkStore, {
+  const guardedStore = TV_EPHEMERAL ? null : createStorageGuardedStore(FSChunkStore, {
     reserve: bytes => storage.reserveTorrentWrite(bytes, id),
     reclaim: bytes => requestStorageRoom(bytes),
   });
@@ -1056,7 +1287,8 @@ export async function createTorrentSession(req, res) {
       path: path.join(torrentRoot, id),
       addUID: true,
       deselect: true,
-      store: maybeTrackWholeSourceStoreClass(guardedStore),
+      store: TV_EPHEMERAL ? TvRollingStore : maybeTrackWholeSourceStoreClass(guardedStore),
+      ...(TV_EPHEMERAL ? { storeCacheSlots: 0 } : {}),
       destroyStoreOnDestroy: !KEEP_DOWNLOADS,
       announce: fallbackTrackersForMagnet(magnet),
       ...(resume?.bitfield?.length ? { bitfield: resume.bitfield } : {}),
@@ -1080,7 +1312,7 @@ export async function createTorrentSession(req, res) {
   })();
   const session = {
     id, torrent, requestScheduler: null, peerManager: null,
-    infoHash, displayName, state: "resolving", error: null,
+    infoHash, displayName, state: "resolving", error: null, ephemeral: TV_EPHEMERAL,
     incarnation: crypto.randomUUID(), leases: new Map(), preferredFileIndex,
     expiryTimer: null, slowTimer: null,
   };
@@ -1117,7 +1349,7 @@ export async function createTorrentSession(req, res) {
   try {
     // Browser/Windows torrents retain the original scheduling. Guard the
     // lifecycle for synchronous events emitted during either attachment.
-    if (session.state !== "error" && KEEP_DOWNLOADS && typeof attachTorrentRequestScheduler === "function") {
+    if (session.state !== "error" && ANDROID_TORRENTS && typeof attachTorrentRequestScheduler === "function") {
       session.requestScheduler = attachTorrentRequestScheduler(torrent, {
         enabled: true,
         ...(infoHash === "b6d0745446fb127d45e5dfd5273e0c380ce2e6a9" && preferredFileIndex === 0
@@ -1157,6 +1389,16 @@ export async function createTorrentSession(req, res) {
       handleTorrentError(new Error(`Torrent rejected: ${safety.reason}`));
       return;
     }
+    if (session.ephemeral) {
+      try {
+        const store = tvRollingStore(torrent);
+        if (!store) throw Error("The streaming buffer could not be initialized.");
+        store.prepare();
+      } catch (error) {
+        handleTorrentError(error);
+        return;
+      }
+    }
     session.state = "ready";
     session.error = null;
     selectPreferredTorrentDownload(session);
@@ -1193,7 +1435,7 @@ export async function createTorrentSession(req, res) {
   send(202, { ...sessionPayload(session), ...acquired, reused: false });
   });
   });
-  if (KEEP_DOWNLOADS) await withTorrentDirectoryFence("admission:torrent", admit);
+  if (ANDROID_TORRENTS) await withTorrentDirectoryFence("admission:torrent", admit);
   else await admit();
   } finally {
     // Drop the exact token synchronously before settling duplicate waiters.
@@ -1270,8 +1512,8 @@ export function getTorrentSession(id) {
   if (!session) return null;
   session.lastUsedAt = Date.now();
   // Generic status/file reads have no ownership authority. Only a new
-  // acquisition or exact fenced direct media progress can extend a lease;
-  // anonymous GET polls cannot pin abandoned borrowers.
+  // acquisition, exact fenced direct media progress or an explicit bounded
+  // pause transition can extend a lease; anonymous GETs cannot pin borrowers.
   return session;
 }
 
@@ -1299,7 +1541,8 @@ export function trackOpenStream(session, res, fileIndex = null) {
 }
 
 // A video bigger than the player storage limit can't be kept while it plays.
-export function rejectOversizeVideo(res, file) {
+export function rejectOversizeVideo(res, file, session) {
+  if (session?.ephemeral && tvRollingStore(session.torrent)) return false;
   const limit = storage.limits().playerBytes;
   if (Number(file?.length) <= limit) return false;
   if (Number(file?.length) > storage.currentPlayerBudgetMaxBytes()) {

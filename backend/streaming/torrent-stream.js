@@ -17,8 +17,9 @@ import {
 } from "../../server.js";
 import { json, localRequestRejected, methodNotAllowed } from "../app/http-helpers.js";
 import {
-  internalTorrentSource, rejectOversizeVideo, safeTorrentRelativePath, trackOpenStream,
+  internalTorrentSource, rejectOversizeVideo, safeTorrentRelativePath, trackOpenStream, captureTorrentMediaProgress,
 } from "../torrents/torrent-sessions.js";
+import { tvRollingStore } from "../torrents/tv-rolling-store.js";
 import { getCachedMediaProbe, probeTorrentFile, isCurrentNativeMediaProbe, nativeCopyProbeGeneration, isCurrentNativeDirectSource, noteNativeDirectMediaProgress } from "../media/torrent-probe.js";
 import { originalSourceStreamEvidence } from "../../shared/media/source-video-evidence.js";
 
@@ -156,21 +157,30 @@ export function emitProgressiveReady(event) {
   const payload = `event: ready\ndata: ${JSON.stringify({id:event.id})}\n\n`;
   for (const entry of [...clients]) {
     try {
-      if (entry.res.destroyed || entry.res.writableEnded) clients.delete(entry);
+      if (entry.res.destroyed || entry.res.writableEnded) forgetProgressiveReadyListener(event.identityKey, clients, entry);
       else entry.res.write(payload);
-    } catch { clients.delete(entry); }
+    } catch { forgetProgressiveReadyListener(event.identityKey, clients, entry); }
   }
-  if (!clients.size) progressiveReadyListeners.delete(event.identityKey);
+  if (!clients.size && progressiveReadyListeners.get(event.identityKey) === clients)
+    progressiveReadyListeners.delete(event.identityKey);
 }
-export function closeProgressiveReadyListeners(sessionId = null) {
+export function closeProgressiveReadyListeners(sessionId = null, expectedSession = null) {
   for (const [key, clients] of progressiveReadyListeners) {
     for (const entry of [...clients]) {
-      if (sessionId && entry.sessionId !== sessionId) continue;
-      clients.delete(entry);
-      if (!entry.res.destroyed && !entry.res.writableEnded) entry.res.end();
+      if ((sessionId && entry.sessionId !== sessionId) ||
+          (expectedSession && entry.session !== expectedSession)) continue;
+      forgetProgressiveReadyListener(key, clients, entry);
+      try {
+        if (!entry.res.destroyed && !entry.res.writableEnded) entry.res.end();
+      } catch { try { entry.res.destroy(); } catch {} }
     }
-    if (!clients.size) progressiveReadyListeners.delete(key);
+    if (!clients.size && progressiveReadyListeners.get(key) === clients) progressiveReadyListeners.delete(key);
   }
+}
+function forgetProgressiveReadyListener(key, clients, entry) {
+  if (entry.remove) entry.remove();
+  else clients.delete(entry);
+  if (!clients.size && progressiveReadyListeners.get(key) === clients) progressiveReadyListeners.delete(key);
 }
 
 function parseRange(rangeHeader, length) {
@@ -203,6 +213,7 @@ function parseRange(rangeHeader, length) {
 // resolve this internally, but optional *local-only* FFmpeg index inputs must
 // use the exact same physical path. Never fall back to a network reader here.
 function localVerifiedTorrentInputPath(session, fileIndex) {
+  if (session?.ephemeral) return null;
   const torrent=session?.torrent, file=torrent?.files?.[fileIndex];
   const relative=String(file?.path||file?.name||"");
   const hash=String(torrent?.infoHash||session?.infoHash||"").toLowerCase();
@@ -227,6 +238,11 @@ function equivalentIndexedAudioMode(media,audioIndex,audioMode) {
     && channels >= 1 && channels <= 2 ? "stereo" : audioMode;
 }
 export async function serveIndexedSeek(req, res, session, fileIndex, url, statusOnly = false) {
+  if (session.ephemeral) {
+    json(res, statusOnly ? 200 : 404, { status: "disabled", error: "Persistent video cache is disabled in TV streaming mode" }); return;
+  }
+  const armMediaProgress = !statusOnly && url.searchParams.has("mediaOwner")
+    ? captureTorrentMediaProgress(session, fileIndex, url, req, res) : null;
   const file = session.torrent?.files?.[fileIndex];
   if (!file || !VIDEO_EXTENSIONS.has(path.extname(file.name).toLowerCase())) {
     json(res, 404, { error: "Video not found" }); return;
@@ -342,10 +358,16 @@ export async function serveIndexedSeek(req, res, session, fileIndex, url, status
   trackOpenStream(session, res, fileIndex);
   res.writeHead(range ? 206 : 200, { ...common, "Content-Length": size,
     ...(range ? { "Content-Range": `bytes ${range.start}-${range.end}/${saved.bytes}` } : {}) });
+  armMediaProgress?.();
   stream.pipe(res);
 }
 
 export async function serveProgressiveSeek(req, res, session, fileIndex, url, statusOnly = false) {
+  if (session.ephemeral) {
+    json(res, statusOnly ? 200 : 404, { status: "disabled", error: "Persistent video cache is disabled in TV streaming mode" }); return;
+  }
+  const armMediaProgress = !statusOnly && !url.pathname.endsWith('/progressive/events') && url.searchParams.has("mediaOwner")
+    ? captureTorrentMediaProgress(session, fileIndex, url, req, res) : null;
   const file = session.torrent?.files?.[fileIndex];
   if (!file || !VIDEO_EXTENSIONS.has(path.extname(file.name).toLowerCase())) {
     json(res, 404, { error: "Video not found" }); return;
@@ -384,20 +406,23 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
     res.writeHead(200, {'Content-Type':'text/event-stream; charset=utf-8',
       'Cache-Control':'no-store', 'Connection':'keep-alive',
       'X-Content-Type-Options':'nosniff'});
-    // An authenticated paused Watch may retain this notification connection
-    // without an active video Range reader. Keep its torrent UUID alive while
-    // this bounded EventSource is open; close releases the normal TTL lease.
-    trackOpenStream(session,res,fileIndex);
-    const entry={sessionId:session.id,res};
-    clients.add(entry);
-    res.write(': verified-sections\n\n');
+    // Notifications do not consume media or own a torrent borrower. The
+    // ordinary exact lease (including an explicit pause) and actual media
+    // readers protect playback; reconnecting SSE cannot extend abandonment.
+    const entry={sessionId:session.id,session,res};
     const remove=()=>{
       clients.delete(entry);
+      req.off('aborted',remove);
+      res.off('close',remove);
       if (!clients.size && progressiveReadyListeners.get(key) === clients)
         progressiveReadyListeners.delete(key);
     };
+    entry.remove=remove;
+    clients.add(entry);
     req.once('aborted',remove);
     res.once('close',remove);
+    try { res.write(': verified-sections\n\n'); }
+    catch { remove(); if (!res.destroyed) res.destroy(); }
     return;
   }
   if (statusOnly) {
@@ -494,12 +519,17 @@ export async function serveProgressiveSeek(req, res, session, fileIndex, url, st
     const stream = reader.handle.createReadStream({ autoClose: false });
     res.once("close", () => stream.destroy());
     res.writeHead(200, headers);
+    armMediaProgress?.();
     await pipeline(stream, res);
   } catch { if (!res.destroyed) res.destroy(); }
   finally { await reader.release(); }
 }
 
 export function streamTorrentFile(req, res, session, fileIndex, requestUrl = null) {
+  if (req.aborted || res.destroyed) {
+    if (!res.destroyed) res.destroy();
+    return;
+  }
   if (session.state !== "ready") {
     json(res, 425, { error: "Torrent metadata is still resolving" });
     return;
@@ -517,10 +547,16 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
     json(res, 413, { error: `Selected video is too large (max ${Math.round(MAX_TORRENT_VIDEO_BYTES / 1024 / 1024 / 1024)} GB)` });
     return;
   }
-  if (rejectOversizeVideo(res, file)) return;
+  if (rejectOversizeVideo(res, file, session)) return;
 
   const directToken=requestUrl?.searchParams?.get("originalDirect");
   const explicitDirect=directToken!=null || requestUrl?.searchParams?.getAll("video")?.includes("copy");
+  const hasMediaOwner = requestUrl?.searchParams?.has("mediaOwner");
+  const mediaOwner = requestUrl?.searchParams?.has("lvl_reader") ? null : hasMediaOwner
+    ? (requestUrl.searchParams.getAll("mediaOwner").length === 1
+      ? requestUrl.searchParams.get("mediaOwner") : null) : undefined;
+  const armMediaProgress = !explicitDirect && hasMediaOwner
+    ? captureTorrentMediaProgress(session, fileIndex, requestUrl, req, res) : null;
   const directOwnerCurrent=()=>!explicitDirect || (session.torrent?.files?.[fileIndex]===file && isCurrentNativeDirectSource(session,fileIndex,directToken));
   if (explicitDirect) {
     if (requestUrl.searchParams.getAll("originalDirect").length!==1
@@ -556,35 +592,49 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
   // response headers so a failed Range cannot claim a successful partial 206.
   let stream;
   try {
-    stream = range ? file.createReadStream(range) : file.createReadStream();
-  } catch {
+    stream = session.ephemeral
+      ? tvRollingStore(session.torrent).open(file, range || undefined)
+      : range ? file.createReadStream(range) : file.createReadStream();
+  } catch (error) {
+    if (error?.code === "tv_readers_busy") {
+      json(res, 429, { error: "The TV streaming buffer is busy. Retry in a moment." }, { "Retry-After": "1" });
+      return;
+    }
     json(res, 503, { error: "Torrent reader unavailable" });
     return;
   }
 
+  if (req.aborted || res.destroyed) {
+    stream.destroy();
+    if (!res.destroyed) res.destroy();
+    return;
+  }
   if (!directOwnerCurrent()) { stream.destroy(); json(res,409,{error:"Original direct source owner expired"}); return; }
   const pipeTorrentReader = () => {
     // Only server-issued, scoped opaque tags identify LVL-owned FFmpeg/FFprobe
     // readers. Anonymous browser/direct readers remain unknown. This role is
     // diagnostic data, NEVER authorization or torrent scheduling priority.
     const observedRange = range || { start: 0, end: file.length - 1 };
+    const expectedBytes = observedRange.end - observedRange.start + 1;
+    let readBytes = 0;
     const role = typeof internalReaderRoles === "undefined" ? "unknown"
       : internalReaderRoles.classify(session, fileIndex, requestUrl?.searchParams?.get("lvl_reader"));
     const healthReader = typeof streamHealth !== "undefined"
       ? streamHealth.begin(session, { fileIndex, ...observedRange, role }) : null;
+    stream.on("data", (chunk) => {
+      readBytes += chunk?.length || 0;
+      healthReader?.progress(chunk?.length);
+    });
     if (healthReader) {
-      stream.on("data", (chunk) => healthReader.progress(chunk?.length));
-      stream.once("end", () => healthReader.end("complete"));
       stream.once("error", () => healthReader.end("error"));
-      stream.once("close", () => healthReader.end("cancel"));
+      stream.once("close", () => healthReader.end(req.aborted || res.destroyed ? "cancel" : "error"));
     }
     const traceReader = typeof playbackTrace !== "undefined" && playbackTrace.enabled(session.id)
       ? playbackTrace.reader(session.id, fileIndex, observedRange) : null;
     if (traceReader) {
       stream.once("data", () => traceReader.firstByte());
-      stream.once("end", () => traceReader.end("complete"));
       stream.once("error", () => traceReader.end("error"));
-      stream.once("close", () => traceReader.end("cancel"));
+      stream.once("close", () => traceReader.end(req.aborted || res.destroyed ? "cancel" : "error"));
     }
     trackOpenStream(session, res, fileIndex);
     // A browser changing src closes the response, but an already-complete GET
@@ -597,8 +647,12 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
       // destroy call that cancels the WebTorrent piece iterator.
       healthReader?.end(res.writableFinished ? "complete" : "cancel");
       traceReader?.end(res.writableFinished ? "complete" : "cancel");
-      stream.destroy();
       detach();
+      stream.destroy();
+      // An aborted request can precede the response's close event. A stalled
+      // iterator may never emit close after destroy; retire the HTTP lease
+      // independently instead of leaving the response waiting on it.
+      if (!res.destroyed && !res.writableFinished) res.destroy();
     };
     const detach = () => {
       req.off("aborted", stop);
@@ -606,15 +660,32 @@ export function streamTorrentFile(req, res, session, fileIndex, requestUrl = nul
     };
     req.once("aborted", stop);
     res.once("close", stop);
-    stream.once("end", detach);
-    stream.once("close", detach);
+    stream.once("end", () => {
+      detach();
+      // EOF alone does not prove that the advertised full or partial HTTP
+      // representation was read. Report short reads as errors and never
+      // finish the response normally with a mismatching Content-Length.
+      const exact = readBytes === expectedBytes;
+      healthReader?.end(exact ? "complete" : "error");
+      traceReader?.end(exact ? "complete" : "error");
+      if (!exact && !res.destroyed) res.destroy();
+    });
+    stream.once("close", () => {
+      detach();
+      // Readable.pipe does not end its destination on premature source close.
+      // Fail the incomplete HTTP body and release its session/file lease.
+      if (!stream.readableEnded && !res.destroyed && !res.writableFinished) res.destroy();
+    });
     stream.on("error", () => res.destroy());
     if (explicitDirect) {
       void pipeOwnedMediaResponse(stream,req,res,directOwnerCurrent,
-        bytes=>noteNativeDirectMediaProgress(session,fileIndex,directToken,bytes)).catch(()=>{
+        bytes=>noteNativeDirectMediaProgress(session,fileIndex,directToken,bytes,mediaOwner)).catch(()=>{
         if (!res.destroyed) res.destroy();
       });
-    } else stream.pipe(res);
+    } else {
+      armMediaProgress?.();
+      stream.pipe(res);
+    }
   };
 
   if (range) {
@@ -805,7 +876,10 @@ export async function copiedSeekOriginEndpoint(req, res, session, fileIndex, url
 }
 
 export async function serveRemuxWarmWindow(req,res,session,fileIndex,requestUrl){
+  if(session.ephemeral){json(res,404,{error:"Persistent video cache is disabled in TV streaming mode"});return;}
   if(req.method!=="GET")return methodNotAllowed(res,["GET"]);
+  const armMediaProgress = requestUrl.searchParams.has("mediaOwner")
+    ? captureTorrentMediaProgress(session, fileIndex, requestUrl, req, res) : null;
   const file=session.torrent?.files?.[fileIndex];
   if(!file){
     json(res,404,{error:"Torrent video unavailable"});return;
@@ -853,6 +927,7 @@ export async function serveRemuxWarmWindow(req,res,session,fileIndex,requestUrl)
       "X-LVL-Window-Source-Generation":window.sourceGeneration,
     });
     trackOpenStream(session,res,fileIndex);
+    armMediaProgress?.();
     await pipeline(Readable.from(segments()),res);
   }catch{
     if(!res.destroyed)res.destroy();

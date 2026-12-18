@@ -69,6 +69,28 @@ function withTimeout(promise, ms) {
   ]);
 }
 
+// A drain has a single real deadline and an explicit result. A rejected hook
+// or an unfinished route/start is not proof that its resources are safe to close.
+export async function drainFeatureWork(tasks, timeoutMs) {
+  const pending = new Set(tasks.map(([label]) => label));
+  const failures = [];
+  const work = tasks.map(async ([label, task]) => {
+    try {
+      const receipt = await task;
+      if (receipt?.drained === false) failures.push(label);
+    } catch { failures.push(label); }
+    finally { pending.delete(label); }
+  });
+  let timer;
+  try {
+    await Promise.race([
+      Promise.all(work),
+      new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, timeoutMs)); }),
+    ]);
+  } finally { clearTimeout(timer); }
+  return { drained: pending.size === 0 && failures.length === 0, pending: [...pending], failures: [...failures] };
+}
+
 export function createServerFeatureHost(features = [], { coreAssets = new Map(), log = console } = {}) {
   const { prefixes } = validateServerFeatures(features, { coreAssets });
   const byId = new Map(features.map((feature) => [feature.id, feature]));
@@ -86,6 +108,22 @@ export function createServerFeatureHost(features = [], { coreAssets = new Map(),
   let startup = null;
   let generation = 0;
   const pendingStarts = new Map();
+  const activeRoutes = new Map();
+  const stopHooks = new Map();
+  let nextRoute = 0;
+  let stopping = null;
+  let stopReceipt = null;
+
+  function stopInstance(id, instance) {
+    // An aborted startup may create resources after its first stop begins.
+    // Serialize the compensating stop with that initial stop, and include
+    // both in the tracked start/stop tasks.
+    const previous = stopHooks.get(id);
+    const task = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() => instance.stop?.());
+    stopHooks.set(id, task);
+    void task.finally(() => { if (stopHooks.get(id) === task) stopHooks.delete(id); }).catch(() => {});
+    return task;
+  }
 
   function featureForPath(pathname) {
     for (const [prefix, id] of prefixes) {
@@ -101,6 +139,10 @@ export function createServerFeatureHost(features = [], { coreAssets = new Map(),
 
     // ctx: { db, getMeta, setMeta, dataRoot, port, root, json, readJsonBody, methodNotAllowed, rejectNonLocal }
     init(ctx = {}) {
+      if ((instances.size && !stopped) || (stopping && !stopReceipt?.drained) || activeRoutes.size || pendingStarts.size || stopHooks.size)
+        throw new Error("Previous server feature generation has not drained");
+      stopping = null;
+      stopReceipt = null;
       for (const pending of pendingStarts.values()) pending.controller.abort();
       pendingStarts.clear();
       helpers = ctx;
@@ -133,7 +175,11 @@ export function createServerFeatureHost(features = [], { coreAssets = new Map(),
         return true;
       }
       if (typeof instance.handle !== "function") return false;
-      return Boolean(await instance.handle(req, res, url));
+      const label = `${feature.id}:request:${++nextRoute}`;
+      const task = Promise.resolve().then(() => instance.handle(req, res, url));
+      activeRoutes.set(label, task);
+      try { return Boolean(await task); }
+      finally { activeRoutes.delete(label); }
     },
 
     start() {
@@ -156,13 +202,13 @@ export function createServerFeatureHost(features = [], { coreAssets = new Map(),
           let started;
           try { started = Promise.resolve(instance.start({ signal: controller.signal })); }
           catch (error) { started = Promise.reject(error); }
-          const completion = started.then(() => {
+          const completion = started.then(async () => {
             if (stopped || owner !== generation || controller.signal.aborted) {
               // An uncooperative hook may finish after stop or timeout.
               // Compensate for resources it created after its original stop.
-              void withTimeout(Promise.resolve().then(() => instance.stop?.()), STOP_TIMEOUT_MS)
-                .catch(error => log.warn?.(`Feature "${id}" late cleanup failed:`, error?.message || error));
-              return;
+              // The cleanup remains part of this start's tracked completion,
+              // even when the host's overall shutdown deadline expires.
+              return stopInstance(id, instance);
             }
             if (lifecycle.get(id) === "starting") lifecycle.set(id, "ready");
           }, (error) => {
@@ -189,22 +235,23 @@ export function createServerFeatureHost(features = [], { coreAssets = new Map(),
       return run;
     },
 
-    async stop({ timeoutMs = STOP_TIMEOUT_MS } = {}) {
+    stop({ timeoutMs = STOP_TIMEOUT_MS } = {}) {
+      if (stopping) return stopping;
       stopped = true;
       generation += 1;
       for (const id of instances.keys()) lifecycle.set(id, "stopped");
       for (const record of pendingStarts.values()) record.controller.abort();
-      // Give cooperative start hooks a bounded opportunity to finish before
-      // stopping their resources; uncooperative late completions are cleaned up
-      // in their own completion handler above.
-      await Promise.all([...pendingStarts.values()].map(record => withTimeout(record.completion, timeoutMs)));
-      await Promise.all([...instances].map(async ([id, instance]) => {
-        try {
-          await withTimeout(Promise.resolve().then(() => instance.stop?.()), timeoutMs);
-        } catch (error) {
-          log.warn?.(`Feature "${id}" stop hook failed:`, error?.message || error);
-        }
-      }));
+      const tasks = [
+        ...[...pendingStarts].map(([id, record]) => [`${id}:start`, record.completion]),
+        ...activeRoutes,
+        ...[...instances].map(([id, instance]) => [`${id}:stop`, stopInstance(id, instance)]),
+      ];
+      stopping = drainFeatureWork(tasks, timeoutMs).then(receipt => {
+        stopReceipt = receipt;
+        if (!receipt.drained) log.warn?.("Feature shutdown incomplete", receipt);
+        return receipt;
+      });
+      return stopping;
     },
   });
 }

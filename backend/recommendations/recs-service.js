@@ -7,7 +7,7 @@
  * Picks that are a later season are shown as their first season, and each pick is matched to
  * a title in the catalog so it opens on its page.
  */
-import { DETAILS_BATCH, bestAniListMatch, createAniListClient, normalizeAniListList, verifyAuthenticatedAniListSession } from "../integrations/anilist.js";
+import { DETAILS_BATCH, createAniListClient, normalizeAniListList, verifyAuthenticatedAniListSession } from "../integrations/anilist.js";
 import { createTmdbClient } from "../integrations/tmdb.js";
 import { fetchLetterboxdFeed, readLetterboxdExport } from "../integrations/letterboxd.js";
 import { fitCurve, linkStrength, mergeRatings, ratingScale, ratingSignal, recommend, roundScore } from "./recommend.js";
@@ -21,7 +21,6 @@ const CANDIDATE_DETAILS = 150;
 const PICK_LIMIT = 24;
 const ITEM_MAX_AGE = 30 * DAY;
 const MAP_RETRY = 7 * DAY;
-const LETTERBOXD_MATCHES_PER_REFRESH = 60;
 const KINDS = new Set(["anime", "anime-movie", "movie", "series"]);
 const TV_LIKE = new Set(["TV", "ONA", "TV_SHORT"]);
 // "Part 2", "Cour 2", "2nd cour": a continuation of the season before it.
@@ -29,18 +28,23 @@ const PART = /\b(?:part|cour)\s*(?:\d+|ii|iii|iv)\b|\b\d+(?:st|nd|rd|th)\s+cour\
 
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 const MATCH_CONCURRENCY = 4;
+const MAX_ACTIVE_WORK = 8;
 
 /** Runs work(item) for every item, at most `limit` at a time. */
 async function eachLimit(items, limit, work) {
   let next = 0;
+  let failed = false;
   const runner = async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const item = items[next];
       next += 1;
-      await work(item);
+      try { await work(item); }
+      catch (error) { failed = true; throw error; }
     }
   };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, runner));
+  const outcomes = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, runner));
+  const failure = outcomes.find(outcome => outcome.status === "rejected");
+  if (failure) throw failure.reason;
 }
 const normalize = (value) => String(value || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 
@@ -94,33 +98,22 @@ export function bestCatalogMatch(results = [], { titles = [], year = null, movie
   return bestScore >= 4 && bestById.size === 1 ? bestById.values().next().value : null;
 }
 
-function confirmedAniListMatch(results, rating) {
-  const movie = rating.kind === "anime-movie";
-  const found = bestAniListMatch(results, { title: rating.title, year: rating.year, movie });
-  if (!found) return null;
-  const names = [found.title?.english, found.title?.romaji, found.title?.native, ...(found.synonyms || [])];
-  if (!names.some((name) => normalize(name) === normalize(rating.title))) return null;
-  if (rating.year && found.seasonYear && Math.abs(rating.year - found.seasonYear) > 1) return null;
-  if (movie ? found.format !== "MOVIE" : !TV_LIKE.has(found.format)) return null;
-  return found;
-}
-
-// An imported score has a stable AniList media ID, but its title is not proof
-// that an unrelated local IMDb work owns it. Require the independent, exact
-// provider→catalog crosswalk already stored on that media ID.
-function confirmedImportedAniListId(rating, imported, items) {
-  if (!/^tt\d{5,12}$/.test(String(rating.catalogId || ""))
-    || rating.season !== null) return null;
-  const movie = rating.kind === "anime-movie";
-  const matches = imported.filter((entry) => {
-    const item = items.get(entry.itemId);
-    if (!item || item.imdbId !== rating.catalogId) return false;
-    if (movie ? item.format !== "MOVIE" : !TV_LIKE.has(item.format)) return false;
-    // The graph's season number is mutable; never use it to authorize
-    // ownership of a local season-specific rating.
-    return true;
-  });
-  return matches.length === 1 ? matches[0].itemId : null;
+// Catalog lookups must use an exact provider crosswalk, not a title or
+// mutable season ordinal. Count rows, not IDs: even two imports pointing at
+// the same media are ambiguous, so neither one gets rating authority.
+function indexImportedAniList(imported, items) {
+  const shows = new Map();
+  const movies = new Map();
+  for (const { itemId } of imported) {
+    const item = items.get(itemId);
+    if (!item?.imdbId) continue;
+    const matches = item.format === "MOVIE" ? movies : TV_LIKE.has(item.format) ? shows : null;
+    if (matches) matches.set(item.imdbId, matches.has(item.imdbId) ? null : itemId);
+  }
+  return rating => {
+    if (rating.season !== null || !/^tt\d{5,12}$/.test(String(rating.catalogId || ""))) return null;
+    return (rating.kind === "anime-movie" ? movies : shows).get(rating.catalogId) ?? null;
+  };
 }
 
 export function createRecsService({ store, searchCatalog = async () => [], anilist = createAniListClient(), verifyAuthenticatedAniList = verifyAuthenticatedAniListSession, tmdbFactory = (key) => createTmdbClient({ key }), letterboxdFeed = fetchLetterboxdFeed, now = Date.now, log = console } = {}) {
@@ -134,7 +127,22 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
   const eligibleRatings = () => store.ratingsForRecommendations?.() || store.ratings().filter((entry) => entry.accountId !== "legacy:unverified");
   let revision = 0;
   let authenticatedImportAttempt = 0;
-  const authenticatedImports = new Set();
+  // Logical supersession does not retire the underlying producer. Keep
+  // all admitted owners, including retired generations, until settlement.
+  const activeWork = new Set();
+  function assertWorkAdmission() {
+    if (stopped) throw fail("Recommendations service has stopped", 503);
+    if (activeWork.size >= MAX_ACTIVE_WORK)
+      throw fail("Recommendations service is busy. Retry shortly.", 503);
+  }
+  function ownWork(produce) {
+    try { assertWorkAdmission(); } catch (error) { return Promise.reject(error); }
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const run = promise.finally(() => { activeWork.delete(run); });
+    activeWork.add(run);
+    try { resolve(produce()); } catch (error) { reject(error); }
+    return run;
+  }
   const stale = () => fail("Account or cache changed during the update; the previous request was superseded", 409);
   const ensureCurrent = (state) => { if (stopped || state.revision !== revision || state.cancelled) throw stale(); };
   const invalidate = ({ cleared = false } = {}) => {
@@ -161,13 +169,15 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     return Boolean(known?.imdbId && known.imdbId !== catalogId);
   };
 
-  async function uniqueCatalogMatch(titles, options) {
+  async function uniqueCatalogMatch(titles, options, verify = () => {}) {
     // Catalog aliases can return different result subsets. Resolve against the
     // entire candidate set so an ambiguous first search cannot be resolved by
     // whichever alias happens to appear next in the provider's ordering.
     const candidates = [];
     for (const title of titles) {
+      verify();
       const matches = await searchCatalog(title);
+      verify();
       if (Array.isArray(matches)) candidates.push(...matches);
     }
     return bestCatalogMatch(candidates, { titles, ...options });
@@ -248,10 +258,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
   }
 
   function applyAniListList(list, { authenticated = false, scoreSync = false } = {}) {
-    store.upsertItems(list.entries.map((entry) => entry.media));
-    store.replaceSourceRatings("anilist", list.entries.map(({ media, ...entry }) => entry),
-      { account: { username: list.user.name, userId: list.user.id } });
-    store.saveSettings({ anilist: { username: list.user.name, userId: list.user.id, authenticated, scoreSync: authenticated && scoreSync, syncedAt: now(), count: list.entries.length, scored: list.entries.filter((entry) => entry.score !== null).length } });
+    store.importAniListSnapshot(list, { username: list.user.name, userId: list.user.id, authenticated, scoreSync: authenticated && scoreSync, syncedAt: now(), count: list.entries.length, scored: list.entries.filter((entry) => entry.score !== null).length });
   }
 
   async function linkAuthenticatedAniList(credentials = {}, { signal } = {}) {
@@ -263,9 +270,9 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     if (!Number.isSafeInteger(userId) || userId <= 0)
       throw fail("The connected AniList account ID is invalid. Existing ratings were preserved.");
     if (stopped) throw fail("Recommendations service has stopped", 503);
+    return ownWork(async () => {
     const attempt = ++authenticatedImportAttempt;
     const requestRevision = revision;
-    const work = (async () => {
     const verified = await upstream(() => verifyAuthenticatedAniList({ token, expectedUserId: userId, signal }));
     if (stopped || signal?.aborted || attempt !== authenticatedImportAttempt || requestRevision !== revision) throw stale();
     const viewer = verified?.Viewer;
@@ -300,10 +307,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     applyAniListList(list, { authenticated: true, scoreSync: scoreSyncEnabled === true });
     checkScheduledRefresh();
     return overview();
-    })();
-    authenticatedImports.add(work);
-    try { return await work; }
-    finally { authenticatedImports.delete(work); }
+    });
   }
 
   /** Turning two-way scores OFF is local and non-elevating. Never require an
@@ -327,6 +331,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
   async function linkAniList(username) {
     const name = String(username || "").trim();
     if (!/^[A-Za-z0-9_-]{2,40}$/.test(name)) throw fail("Enter your AniList user name");
+    return ownWork(async () => {
     const requestRevision = invalidate();
     const list = await upstream(() => anilist.userList(name));
     if (requestRevision !== revision) throw stale();
@@ -334,17 +339,21 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     applyAniListList(list);
     checkScheduledRefresh();
     return overview();
+    });
   }
 
   async function syncAniList() {
+    return ownWork(async () => {
     const linked = store.settings().anilist;
     if (!linked?.username) throw fail("Link an AniList account first");
     if (linked.authenticated) throw fail("Refresh your authenticated AniList list in LVL instead of using the public username lookup.");
-    const requestRevision = revision;
+    const requestRevision = invalidate();
     const list = await upstream(() => anilist.userList(linked.username));
-    if (requestRevision !== revision || store.settings().anilist?.username !== linked.username) throw stale();
+    if (requestRevision !== revision || store.settings().anilist?.username !== linked.username
+        || !list.user || (linked.userId && list.user.id !== linked.userId)) throw stale();
     applyAniListList(list);
     return overview();
+    });
   }
 
   function unlinkAniList() {
@@ -355,20 +364,24 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
   }
 
   async function setTmdbKey(key) {
+    if (stopped) throw fail("Recommendations service has stopped", 503);
     const value = String(key || "").trim();
     if (!value) {
       invalidate();
       store.saveSettings({ tmdbKey: "", tmdbCheckedAt: null });
       return overview();
     }
+    return ownWork(async () => {
     const requestRevision = invalidate();
     await upstream(() => tmdbFactory(value).validate());
     if (requestRevision !== revision) throw stale();
     store.saveSettings({ tmdbKey: value, tmdbCheckedAt: now() });
     return overview();
+    });
   }
 
   async function linkLetterboxd(username) {
+    return ownWork(async () => {
     const requestRevision = invalidate();
     const feed = await upstream(() => letterboxdFeed(username));
     if (requestRevision !== revision) throw stale();
@@ -381,6 +394,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
       scored: feed.entries.filter((entry) => Number.isFinite(entry.score)).length } });
     checkScheduledRefresh();
     return overview();
+    });
   }
 
   function importLetterboxd(buffer) {
@@ -499,7 +513,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
   function anilistLibrary() {
     if (stopped) return Promise.reject(fail("Recommendations service has stopped", 503));
     if (!libraryRun) {
-      const request = buildAniListLibrary().finally(() => {
+      const request = ownWork(buildAniListLibrary).finally(() => {
         // invalidate() may have replaced the old account's request while it
         // was waiting on catalog lookups. Old cleanup cannot release the new
         // generation's shared request slot.
@@ -561,7 +575,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
       const root = items.get(show.showId);
       const titles = catalogTitles(root);
       try {
-        const found = await uniqueCatalogMatch(titles, { year: root.year, movie: show.type === "movie" });
+        const found = await uniqueCatalogMatch(titles, { year: root.year, movie: show.type === "movie" }, verify);
         verify();
         if (found) {
           show.suggestedCatalogId = found.id;
@@ -625,6 +639,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     overview, status, updateSettings, linkAniList, linkAuthenticatedAniList, disableAuthenticatedAniListScores, syncAniList, unlinkAniList, setTmdbKey, linkLetterboxd, importLetterboxd, unlinkLetterboxd, rate, titleRatings,
     anilistLibrary: () => anilistLibrary(),
     refresh: (options) => refresh(options),
+    requestRefresh: () => beginRefresh({ trigger: "manual" }),
     hide(itemId) { store.hide(String(itemId || "")); return overview(); },
     unhideAll() { store.unhideAll(); return overview(); },
     clearCache() { invalidate({ cleared: true }); store.clearCache(); return overview(); },
@@ -637,12 +652,20 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
   // ----------------------------------------------------------------- refresh
 
   function refresh({ trigger = "manual" } = {}) {
-    if (stopped) return Promise.reject(fail("Recommendations service has stopped", 503));
-    if (current) return current.promise;
+    try { return beginRefresh({ trigger }).promise; }
+    catch (error) { return Promise.reject(error); }
+  }
+
+  function beginRefresh({ trigger }) {
+    if (stopped) throw fail("Recommendations service has stopped", 503);
+    if (current) return { promise: current.promise, alreadyRunning: true };
+    assertWorkAdmission();
     const state = { trigger, phase: "Starting", startedAt: now(), progress: 0, revision };
-    current = state;
-    state.promise = runRefresh(state).finally(() => { if (current === state) current = null; });
-    return state.promise;
+    state.promise = ownWork(() => {
+      current = state;
+      return runRefresh(state);
+    }).finally(() => { if (current === state) current = null; });
+    return { promise: state.promise, alreadyRunning: false };
   }
 
   async function runRefresh(state) {
@@ -749,19 +772,16 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
   // other services. Provisional Letterboxd export rows remain independent.
   async function matchRatings(state, tmdb) {
     const retryBefore = now() - MAP_RETRY;
-    const imported = eligibleRatings().filter((rating) => rating.source === "anilist" && rating.itemId);
-    const importedItems = store.items(imported.map((rating) => rating.itemId));
-    for (const rating of store.unmappedRatings("app", retryBefore)) {
-      if (rating.kind === "anime" || rating.kind === "anime-movie") {
-        const importedId = confirmedImportedAniListId(rating, imported, importedItems);
-        if (importedId) {
-          store.setRatingItem(rating.key, importedId);
-          continue;
-        }
-        // An AniList search hit or prequel-season ordinal is only a possible
-        // match. Do not create a provider ID/crosswalk or change the rating
-        // authority without an explicit stable-media reconciliation.
-        store.setRatingItem(rating.key, null);
+    const pending = store.unmappedRatings("app", retryBefore);
+    const isAnime = rating => rating.kind === "anime" || rating.kind === "anime-movie";
+    let importedMatch;
+    if (pending.some(isAnime)) {
+      const imported = eligibleRatings().filter((rating) => rating.source === "anilist" && rating.itemId);
+      importedMatch = indexImportedAniList(imported, store.items(imported.map((rating) => rating.itemId)));
+    }
+    for (const rating of pending) {
+      if (isAnime(rating)) {
+        store.setRatingItem(rating.key, importedMatch(rating));
       } else if (tmdb && rating.catalogId && (rating.kind === "movie" || rating.kind === "series")) {
         state.phase = `Finding ${rating.title} on TMDB`;
         const found = await tmdb.findImdb(rating.catalogId);
@@ -884,9 +904,11 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     let done = 0;
     // Catalog searches are independent, so a few run at once (AniList isn't asked here).
     await eachLimit(picks, MATCH_CONCURRENCY, async (pick) => {
+      ensureCurrent(state);
       try {
         await matchPick(pick, tmdb, state);
       } catch (error) {
+        ensureCurrent(state);
         log.warn?.("Matching a pick failed:", error.message);
       }
       done += 1;
@@ -907,7 +929,7 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     }
     const titles = catalogTitles(item);
     const movie = item.format === "MOVIE";
-    const found = await uniqueCatalogMatch(titles, { year: item.year, movie });
+    const found = await uniqueCatalogMatch(titles, { year: item.year, movie }, () => { if (state) ensureCurrent(state); });
     if (state) ensureCurrent(state);
     if (found) catalogSuggestions.set(item.itemId, found.id);
   }
@@ -959,8 +981,9 @@ export function createRecsService({ store, searchCatalog = async () => [], anili
     if (shutdownDrain) return shutdownDrain;
     if (timer) clearInterval(timer);
     timer = null;
-    // Capture both independent workflows before invalidating their generation.
-    const pending = [current?.promise, libraryRun, ...authenticatedImports].filter(Boolean);
+    // Include retired and direct credential/list workflows, not just the
+    // newest logical owner of each workflow.
+    const pending = [...activeWork];
     const run = current;
     revision += 1;
     if (run) run.cancelled = true;

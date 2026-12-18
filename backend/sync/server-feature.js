@@ -2,7 +2,7 @@
 // Settings › Sync module, and the sync service started and stopped with the server.
 import { createGitHub } from "./github.js";
 import { createLocalData } from "./local-data.js";
-import { createSyncService } from "./sync-service.js";
+import { createSyncService, redactSizeRecovery } from "./sync-service.js";
 
 // LVL's GitHub App: its client ID is public (the device flow needs no secret). Until the app
 // is registered, LVL_GITHUB_CLIENT_ID and LVL_GITHUB_APP_SLUG set it for a test run.
@@ -40,11 +40,12 @@ export const syncServerFeature = {
         localEdits: Math.max(0, Number(pending.localEdits) || 0),
         canArchive: Boolean(pending.canArchive),
       } : undefined;
+      const sizeRecovery = redactSizeRecovery(error.sizeRecovery);
       ctx.json(res, status, { error: error.code === 'signed-out'
         ? 'GitHub access ended. Reconnect the original account to resume pending sync, or archive it locally before disconnecting.'
         : error.github ? 'GitHub sync request failed; reconnect or retry'
         : String(error.message || 'Sync request failed').slice(0, 300), code,
-      ...(recovery ? { recovery } : {}) });
+      ...(recovery ? { recovery } : {}), ...(sizeRecovery ? { sizeRecovery } : {}) });
     };
     return {
       start: () => service.start(),
@@ -76,6 +77,7 @@ export const syncServerFeature = {
           "reload-shown": () => { service.acknowledgeReload(); return service.status(); },
           disconnect: () => service.disconnect({ pending: input.pending === 'archive' ? 'archive' : 'reject' }),
           "recovery/resume": () => service.resumeArchived({ id: input.id }),
+          "recovery/bind-destination": () => service.confirmLegacyDestination({ destination: input.destination }),
         };
         if (!actions[route]) return false;
         try { ctx.json(res, 200, await actions[route]()); } catch (error) { fail(res, error); }

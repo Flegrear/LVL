@@ -4,6 +4,8 @@
  * for movies and series. Accepts the v3 API key (32 characters) or the API Read Access Token.
  */
 
+import { createProviderQueue, readProviderJson, discardResponseBody } from "./provider-response.js";
+
 export const TMDB_ORIGIN = "https://api.themoviedb.org/3";
 const IMAGE_ORIGIN = "https://image.tmdb.org/t/p";
 const LINKS_PER_TITLE = 20;
@@ -60,7 +62,7 @@ export function normalizeTmdbTitle(kind, data, { genreNames = null, fetchedAt = 
 export function createTmdbClient({ key, fetchImpl = globalThis.fetch, minGapMs = 120, timeoutMs = 15_000, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   const auth = tmdbAuth(key);
   if (!auth) throw Object.assign(new Error("That isn't a TMDB key. Paste the API key (32 characters) or the API Read Access Token."), { statusCode: 400 });
-  let queue = Promise.resolve();
+  const enqueue = createProviderQueue("TMDB");
   let lastAt = 0;
   let requests = 0;
   let genreNames = null;
@@ -78,20 +80,17 @@ export function createTmdbClient({ key, fetchImpl = globalThis.fetch, minGapMs =
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (response.status === 429 && attempt < 2) {
+      await discardResponseBody(response);
       await sleep(Math.min(30, Math.max(2, Number(response.headers?.get?.("retry-after")) || 10)) * 1000);
       return send(pathname, params, attempt + 1);
     }
-    const payload = await response.json().catch(() => null);
+    const payload = await readProviderJson(response, "TMDB");
     if (response.status === 401) throw Object.assign(new Error("TMDB didn't accept that key."), { status: 401, statusCode: 400 });
     if (!response.ok) throw Object.assign(new Error(payload?.status_message || `TMDB answered HTTP ${response.status}`), { status: response.status });
-    return payload || {};
+    return payload;
   }
 
-  const request = (pathname, params) => {
-    const run = queue.then(() => send(pathname, params));
-    queue = run.catch(() => {});
-    return run;
-  };
+  const request = (pathname, params) => enqueue(() => send(pathname, params));
 
   async function genres() {
     if (genreNames) return genreNames;

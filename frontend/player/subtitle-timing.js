@@ -1,5 +1,5 @@
 // Subtitle timing: offsets, alignment between tracks and timeline fits.
-import { createSubtitleCueLookup, offsetAt as syncOffsetAt } from "../../shared/subtitles/subtitle-sync.js";
+import { createSubtitleCueLookup, estimateCueOffset, offsetAt as syncOffsetAt } from "../../shared/subtitles/subtitle-sync.js";
 import { audioSync, pairedCueMemo, state } from "../../app.js";
 import { $ } from "../app/dom.js";
 import { postJson } from "../app/http.js";
@@ -90,69 +90,23 @@ export function comparisonCueForTrack(track, primaryTrack, primaryCue, knownActi
   return nearestDistance <= 2500 ? nearest : null;
 }
 
-function median(values) {
-  const numbers = values.filter(Number.isFinite).sort((a, b) => a - b);
-  if (!numbers.length) return 0;
-  const middle = Math.floor(numbers.length / 2);
-  return numbers.length % 2 ? numbers[middle] : (numbers[middle - 1] + numbers[middle]) / 2;
-}
-
-function sampledCueStarts(track, maxSamples = 140) {
-  const cues = track?.cues || [];
-  if (cues.length <= maxSamples) return cues.map((cue) => Number(cue.startMs) || 0);
-  const samples = [];
-  for (let index = 0; index < maxSamples; index += 1) {
-    const ratio = index / Math.max(1, maxSamples - 1);
-    samples.push(Number(cues[Math.min(cues.length - 1, Math.round(ratio * (cues.length - 1)))].startMs) || 0);
-  }
-  return samples;
-}
-
 function subtitleOffsetEstimate(referenceTrack, candidateTrack) {
   if (!referenceTrack?.cues?.length || !candidateTrack?.cues?.length || referenceTrack.id === candidateTrack.id) {
     return { offsetMs: 0, confidence: 0, spanRatio: 1 };
   }
-  const referenceStarts = sampledCueStarts(referenceTrack).map((value) => value + trackEffectiveOffsetAt(referenceTrack, value));
-  const candidateStarts = sampledCueStarts(candidateTrack);
-  if (referenceStarts.length < 2 || candidateStarts.length < 2) {
+  if (referenceTrack.cues.length < 2 || candidateTrack.cues.length < 2) {
+    const start = Number(referenceTrack.cues[0].startMs) || 0;
+    const adjusted = start + trackEffectiveOffsetAt(referenceTrack, start);
     return {
-      offsetMs: Math.round((referenceStarts[0] || 0) - (candidateStarts[0] || 0)),
+      offsetMs: Math.round((adjusted || 0) - (Number(candidateTrack.cues[0].startMs) || 0)),
       confidence: 0.2,
       spanRatio: 1,
     };
   }
-  const bucketSize = 250;
-  const maxDelta = 30_000;
-  const buckets = new Map();
-  for (const referenceStart of referenceStarts) {
-    for (const candidateStart of candidateStarts) {
-      const diff = referenceStart - candidateStart;
-      if (Math.abs(diff) > maxDelta) continue;
-      const bucket = Math.round(diff / bucketSize) * bucketSize;
-      buckets.set(bucket, (buckets.get(bucket) || 0) + 1);
-    }
-  }
-  let bestBucket = 0;
-  let bestCount = 0;
-  for (const [bucket, count] of buckets) {
-    if (count > bestCount || (count === bestCount && Math.abs(bucket) < Math.abs(bestBucket))) {
-      bestBucket = bucket;
-      bestCount = count;
-    }
-  }
-  const refined = [];
-  for (const referenceStart of referenceStarts) {
-    for (const candidateStart of candidateStarts) {
-      const diff = referenceStart - candidateStart;
-      if (Math.abs(diff - bestBucket) <= 500) refined.push(diff);
-    }
-  }
-  const referenceSpan = Math.max(1, (referenceTrack.cues.at(-1)?.endMs || referenceTrack.cues.at(-1)?.startMs || 0) - (referenceTrack.cues[0]?.startMs || 0));
-  const candidateSpan = Math.max(1, (candidateTrack.cues.at(-1)?.endMs || candidateTrack.cues.at(-1)?.startMs || 0) - (candidateTrack.cues[0]?.startMs || 0));
-  const spanRatio = candidateSpan / referenceSpan;
-  let confidence = bestCount / Math.max(1, Math.min(referenceStarts.length, candidateStarts.length));
-  if (spanRatio < 0.9 || spanRatio > 1.1) confidence *= 0.35;
-  const offsetMs = Math.max(-120000, Math.min(120000, Math.round(median(refined.length ? refined : [bestBucket]) / 10) * 10));
+  const { offsetMs, bucketConfidence, spanRatio } = estimateCueOffset(referenceTrack, candidateTrack, {
+    searchMs: 30_000, referenceOffsetAt: at => trackEffectiveOffsetAt(referenceTrack, at),
+  });
+  const confidence = spanRatio < 0.9 || spanRatio > 1.1 ? bucketConfidence * 0.35 : bucketConfidence;
   return { offsetMs, confidence, spanRatio };
 }
 

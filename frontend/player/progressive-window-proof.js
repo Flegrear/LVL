@@ -1,3 +1,16 @@
+// Seek, append, timeline and storage must agree on the current owner.
+// This only selects a previously normalized snapshot; it does not replace
+// the segment, response or playback checks at the point of use.
+export function currentProgressiveSnapshot(selection, expected, { currentSource, transcodeContext }) {
+  if (!expected || !selection?.snapshot
+    || selection.context !== transcodeContext
+    || selection.source !== currentSource
+    || selection.generation !== expected.generation
+    || selection.audioIndex !== expected.audioIndex
+    || selection.audioMode !== expected.audioMode) return null;
+  return selection.snapshot;
+}
+
 // Validate the actual pinned window response, rather than filling its
 // identity and clock fields from the earlier status snapshot.
 export function progressiveWindowProof(headers, section, owner) {

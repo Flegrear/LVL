@@ -28,6 +28,7 @@ import { LEGACY_ENGINE_PATHS } from "./runner-engine.js";
 import { createVideoComics, handleVideoRoutes, NOT_IN_LIBRARY } from "./video-comics.js";
 import { createMihonImport } from "./mihon-import.js";
 import { createChapterMarks } from "./chapter-marks.js";
+import { drainFeatureWork } from "../features/feature-host.js";
 import nodePath from "node:path";
 import crypto from "node:crypto";
 
@@ -73,6 +74,7 @@ export const COMICS_ASSETS = Object.freeze([
   ["/comic", { file: "index.html", cacheControl: "no-store" }],
   ["/comics", { file: "index.html", cacheControl: "no-store" }],
   asset("frontend/comics/desktop-comics.js"),
+  asset("frontend/comics/comics-workspace.js"),
   asset("frontend/comics/desktop-comics-panels.js"),
   asset("frontend/comics/desktop-comics-collection.js"),
   asset("frontend/comics/desktop-comics-discover.js"),
@@ -157,6 +159,21 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
       const mangadex = mangadexFactory();
       const anilist = ctx.anilist;
       const inflight = new Map();
+      const backgroundWork = new Set();
+      const activeRoutes = new Set();
+      let runtimeActive = store.settings().enabled;
+      let runtimeEpoch = 0;
+      let closed = false;
+      let pausePromise = null;
+      let pausePending = false;
+      let pauseReceipt = null;
+      const isActive = epoch => runtimeActive && !closed && epoch === runtimeEpoch;
+      const trackBackground = task => {
+        const promise = Promise.resolve(task);
+        backgroundWork.add(promise);
+        void promise.finally(() => backgroundWork.delete(promise)).catch(() => {});
+        return promise;
+      };
       const catalogSnapshots = new Map();
       function rememberCatalog(items) {
         for (const comic of items || []) {
@@ -171,6 +188,8 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
       // background: a stale copy is answered at once while the fresh one loads (chosen
       // sources' chapter lists: an hour-old list beats every chapter panel waiting on the site).
       async function cached(name, maxAgeMs, load, { background = false } = {}) {
+        if (!runtimeActive || closed) throw new Error("Comics is stopping");
+        const epoch = runtimeEpoch;
         // Bump COMICS_CACHE_VERSION when normalization changes, so old entries are refetched.
         const key = `v${COMICS_CACHE_VERSION}:${name}`;
         const hit = store.cacheGet(key);
@@ -179,6 +198,7 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
           inflight.set(key, (async () => {
             try {
               const value = await load();
+              if (!isActive(epoch)) throw new Error("Comic cache generation retired");
               store.cachePut(key, value);
               return { value, fetchedAt: now(), stale: false };
             } finally {
@@ -265,6 +285,7 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
       } };
       let pendingScan = null;
       function rescan({ wait = false } = {}) {
+        if (!runtimeActive || closed) return Promise.resolve({ folders: [], matched: [], cancelled: true });
         const run = local.scanAll(matchOptions);
         pendingScan = run;
         run.catch(() => {});
@@ -281,13 +302,16 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
       // one at a time in the background (AniList's queue paces them).
       let backfilling = null;
       function backfillAnime(entries) {
+        if (!runtimeActive || closed) return;
+        const epoch = runtimeEpoch;
         const missing = entries.filter((entry) => entry.anilistId && entry.work && !Object.hasOwn(entry.work, "anime"));
         if (!missing.length || backfilling) return;
         backfilling = (async () => {
           for (const entry of missing.slice(0, 50)) {
+            if (!isActive(epoch)) break;
             try {
               const comic = (await details(entry.anilistId)).value;
-              if (comic && !comic.hidden) store.librarySnapshot(entry.anilistId, cardSnapshot(comic));
+              if (isActive(epoch) && comic && !comic.hidden) store.librarySnapshot(entry.anilistId, cardSnapshot(comic));
             } catch { /* tried again on the next start */ }
           }
         })().finally(() => { backfilling = null; });
@@ -343,9 +367,13 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
       const marks = createChapterMarks({ db: ctx.db, now });
       const downloads = downloadsFactory({
         folder: local.defaultFolder,
-        onComplete: async (job) => {
-          await local.scanAll(matchOptions);
-          if (job.workId) local.assignPath(job.folder, job.workId);
+        onComplete: (job) => {
+          if (!runtimeActive || closed) return;
+          const epoch = runtimeEpoch;
+          return trackBackground((async () => {
+            await local.scanAll(matchOptions);
+            if (isActive(epoch) && job.workId) local.assignPath(job.folder, job.workId);
+          })());
         },
       });
       async function workInfo(workId) {
@@ -441,19 +469,60 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
       const comicsOn = () => store.settings().enabled;
       let uploadMaintenance = null;
       function startLocal() {
+        if (closed || pausePending || (pauseReceipt && !pauseReceipt.drained))
+          throw new Error("The previous Comics generation has not drained");
+        if (uploadMaintenance) return;
+        pausePromise = null;
+        pauseReceipt = null;
+        runtimeActive = true;
+        runtimeEpoch++;
         local.start(matchOptions);
         uploadMaintenance = createUploadMaintenance(local.defaultFolder);
         void uploadMaintenance.start().catch(() => {});
       }
       function pause() {
-        if (uploadMaintenance) void uploadMaintenance.stop().catch(() => {});
+        if (pausePromise) return pausePromise;
+        runtimeActive = false;
+        runtimeEpoch++;
+        pausePending = true;
+        const maintenance = uploadMaintenance;
         uploadMaintenance = null;
-        local.stop(); closeAllArchives(); downloads.stop(); remote.stop?.(); sourceDeps.runner?.stop?.();
+        const invoke = run => { try { return Promise.resolve(run()); } catch (error) { return Promise.reject(error); } };
+        const routes = [...activeRoutes];
+        const retireSources = () => [
+          invoke(() => downloads.stop()),
+          invoke(() => remote.stop?.()),
+          invoke(() => sourceDeps.runner?.stop?.()),
+        ];
+        const tasks = [
+          invoke(() => local.stop()),
+          invoke(() => maintenance?.stop()),
+          ...retireSources(),
+          ...routes, ...inflight.values(), ...backgroundWork,
+          ...(backfilling ? [backfilling] : []),
+        ];
+        // A route or stale-while-revalidate producer may continue after its
+        // socket closes. Hold the old generation until these owners settle.
+        pausePromise = Promise.allSettled(tasks).then(async results => {
+          // A previously admitted route may have been awaiting a body or
+          // provider before acquiring a source. Retire any such late owner
+          // before exposing a replacement generation.
+          const lateStops = routes.length ? await Promise.allSettled(retireSources()) : [];
+          closeAllArchives();
+          const unsuccessful = result => result.status === "rejected" || result.value?.drained === false;
+          const failures = [...results, ...lateStops].filter(unsuccessful).length;
+          // Retired cache/read operations may reject normally; only stop
+          // hooks themselves are authoritative teardown receipts.
+          const failedStops = [...results.slice(0, 5), ...lateStops].filter(unsuccessful).length;
+          return { drained: failedStops === 0, failures: failedStops, settledFailures: failures };
+        }).then(receipt => { pauseReceipt = receipt; return receipt; })
+          .finally(() => { pausePending = false; });
+        return pausePromise;
       }
 
       async function handle(req, res, url) {
         const path = url.pathname;
-        if (path !== "/api/comics/settings" && !comicsOn()) {
+        if (path !== "/api/comics/settings" && (!runtimeActive || closed || !comicsOn())) {
           return ctx.json(res, 409, { error: "Comics is turned off. Turn it on in Settings › Comics.", code: "comics-off" }), true;
         }
         if (path === "/api/comics/import/mihon" || path === "/api/comics/import/mihon/apply") return (await mihonImport.handle(req, res, path, ctx), true);
@@ -848,9 +917,11 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
             if (Object.hasOwn(input || {}, key) && typeof input[key] !== "boolean") return ctx.json(res, 400, { error: `${key} must be true or false` }), true;
           }
           const wasOn = comicsOn();
+          if (closed || (input?.enabled === true && (pausePending || (pauseReceipt && !pauseReceipt.drained))))
+            return ctx.json(res, 409, { error: "Comics is still stopping. Retry shortly.", code: "comics-stopping" }), true;
           const saved = store.saveSettings(input || {});
           if (Object.hasOwn(input || {}, "showAdult")) catalogSnapshots.clear();
-          if (wasOn && !saved.enabled) pause();
+          if (wasOn && !saved.enabled) await drainFeatureWork([["comics:pause", pause()]], 1500);
           else if (!wasOn && saved.enabled) startLocal();
           return ctx.json(res, 200, saved), true;
         }
@@ -863,7 +934,7 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
           if (!catalogArtwork) return ctx.json(res, 404, { error: "Catalog artwork is unavailable" }), true;
           const id = Number(artwork[1]);
           try {
-            const image = await withinArtworkDeadline(async deadline => {
+            const image = await withinArtworkDeadline(deadline => trackBackground((async () => {
               const snapshot = catalogSnapshots.get(id);
               const comic = snapshot && Date.now() - snapshot.at < HOUR ? { ...snapshot, anilistId: id } : (await details(id)).value;
               if (!comic || comic.hidden || comic.anilistId !== id)
@@ -871,7 +942,7 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
               const candidate = await catalogArtwork.find(id, [comic.title, ...(comic.aliases || [])], { deadline });
               if (!candidate) throw Object.assign(new Error("No verified cover for this title"), { status: 404 });
               return catalogArtwork.image(candidate, { deadline });
-            }, artworkDeadlineMs, artworkTiming);
+            })()), artworkDeadlineMs, artworkTiming);
             res.writeHead(200, {
               "Content-Type": image.type, "Content-Length": image.buffer.length,
               "Cache-Control": "private, max-age=21600",
@@ -965,9 +1036,15 @@ export function createComicsServerFeature({ mangadexFactory = () => createMangaD
       }
 
       return {
-        handle,
+        async handle(req, res, url) {
+          if (url.pathname === "/api/comics/settings") return handle(req, res, url);
+          const task = handle(req, res, url);
+          activeRoutes.add(task);
+          try { return await task; }
+          finally { activeRoutes.delete(task); }
+        },
         start: () => { if (comicsOn()) startLocal(); },
-        stop: () => pause(),
+        stop: () => { closed = true; return pause(); },
         local,
         rescan,
         get pendingScan() { return pendingScan; },

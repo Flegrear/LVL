@@ -1,0 +1,4 @@
+# Generated UEF workspace data. Keep project configuration, policy, and checks trackable.
+/.uef/state/
+/.uef/evidence/
+/.uef/baselines/raw/

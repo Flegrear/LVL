@@ -6,6 +6,7 @@ import { normalizeMediaCodec } from "../../shared/media/media-compat.js";
 const CODEC_QUERY_TIMEOUT_MS = 5000;
 const FAILED_QUERY_RETRY_MS = 60_000;
 const MAX_CODEC_LIST_BYTES = 1024 * 1024;
+const CODEC_RETIREMENT_TIMEOUT_MS = 1000;
 
 // `ffmpeg -codecs` marks a codec "D" when at least one decoder is compiled in.
 // Android's LGPL build has no AV1, VC-1 or WMV decoder, so converting those
@@ -24,35 +25,58 @@ export function parseFfmpegDecodableVideoCodecs(output) {
   return codecs;
 }
 
-function queryDecodableVideoCodecs(binary, timeoutMs, spawnFn) {
+function queryDecodableVideoCodecs(binary, timeoutMs, spawnFn, onRetired) {
   return new Promise((resolve) => {
     let settled = false;
-    let output = "";
+    let failed = false;
+    let retired = false;
+    let size = 0;
+    const output = [];
     let child;
-    let timer;
+    let timer, retirementTimer;
     const done = (codecs) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(retirementTimer);
       resolve(codecs);
+    };
+    const retire = () => {
+      if (retired) return;
+      retired = true;
+      onRetired();
+    };
+    const fail = () => {
+      if (failed || retired) return;
+      failed = true;
+      output.length = 0;
+      clearTimeout(timer);
+      // A killed or errored child is not a closed child. Bound the caller's
+      // wait, but leave its cache slot reserved until close is observed.
+      retirementTimer = setTimeout(() => done(null), CODEC_RETIREMENT_TIMEOUT_MS);
+      try { child.kill("SIGKILL"); } catch {}
     };
     try {
       child = spawnFn(binary, ["-hide_banner", "-codecs"], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
     } catch {
+      retire();
       done(null);
       return;
     }
-    timer = setTimeout(() => {
-      try { child.kill("SIGKILL"); } catch {}
-      done(null);
-    }, Math.max(1, timeoutMs));
+    timer = setTimeout(fail, Math.max(1, timeoutMs));
     child.stdout?.on("data", (chunk) => {
-      if (output.length < MAX_CODEC_LIST_BYTES) output += chunk.toString("utf8");
+      if (failed || retired) return;
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (size + bytes.length > MAX_CODEC_LIST_BYTES) { fail(); return; }
+      output.push(bytes);
+      size += bytes.length;
     });
-    child.stdout?.on("error", () => done(null));
-    child.once("error", () => done(null));
+    child.stdout?.on("error", fail);
+    child.on("error", fail);
     child.once("close", (code) => {
-      const codecs = code === 0 ? parseFfmpegDecodableVideoCodecs(output) : null;
+      retire();
+      const codecs = !failed && code === 0 ? parseFfmpegDecodableVideoCodecs(Buffer.concat(output, size).toString("utf8")) : null;
+      output.length = 0;
       // An unreadable list must not block conversion; keep the old behavior.
       done(codecs?.size ? codecs : null);
     });
@@ -67,9 +91,12 @@ export function ffmpegDecodableVideoCodecs(binary, {
 } = {}) {
   if (!binary) return Promise.resolve(null);
   const cached = inventories.get(binary);
-  if (cached && (cached.known || now() - cached.at < FAILED_QUERY_RETRY_MS)) return cached.promise;
-  const entry = { at: now(), known: false, promise: null };
-  entry.promise = queryDecodableVideoCodecs(binary, timeoutMs, spawnFn).then((codecs) => {
+  if (cached && (cached.pending || cached.known || now() - cached.at < FAILED_QUERY_RETRY_MS)) return cached.promise;
+  const entry = { at: now(), known: false, pending: true, promise: null };
+  entry.promise = queryDecodableVideoCodecs(binary, timeoutMs, spawnFn, () => {
+    entry.pending = false;
+    entry.at = now();
+  }).then((codecs) => {
     entry.known = Boolean(codecs);
     entry.at = now();
     return codecs;

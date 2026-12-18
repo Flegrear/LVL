@@ -5,7 +5,8 @@ import { $, setToolStatus } from "../app/dom.js";
 import { fetchJson, postJson } from "../app/http.js";
 import { renderSettingsTabs } from "./settings-page.js";
 import {
-  absolutePlaybackSeconds, closeProgressiveEventStream, playerFastSeekAvailability, playerIsPlaying, restartTranscodeAt,
+  absolutePlaybackSeconds, closeProgressiveEventStream, playerFastSeekAvailability, playerIsPlaying,
+  cacheDisableNeedsNativeTakeover, restartTranscodeForCacheDisable, cacheDisableNativeTakeoverStillCurrent,
   captureRemuxPreferenceIntent, remuxPreferenceIntentStillCurrent, restoreIndexedAfterRejectedRemuxPreference,
 } from "../player/player-core.js";
 import { evaluateFastSeekState } from "../player/fast-seek-state.js";
@@ -272,7 +273,12 @@ export function wireStorageSettings() {
     let switchedFromIndexed = false;
     toggle.disabled = true;
     try {
-      if (!requested && (video.dataset.indexed === "1" || video.dataset.progressive === "1")) {
+      if (!requested && beforeRestart.pendingSeek && video.dataset.mode === "transcode") {
+        toggle.checked = true;
+        setToolStatus("#storage-status", "Playback is still switching sources; cache remains enabled. Try again when playback settles.");
+        return;
+      }
+      if (!requested && cacheDisableNeedsNativeTakeover()) {
         // Switch the active reader away before the server purges optional
         // indexed cache bytes. Do not leave a playing video pointing to a
         // file that may disappear underneath its next HTTP Range request.
@@ -281,12 +287,12 @@ export function wireStorageSettings() {
         // byte-range requests finish. Wait until the native replacement has
         // been accepted and installed before committing the destructive
         // settings change. On failure keep the cache enabled and playing.
-        const switched = await restartTranscodeAt(position, { wasPlaying: playing, forceNative: true });
+        const switched = await restartTranscodeForCacheDisable(position, { wasPlaying: playing });
         // An episode/source replacement during the native restart owns the
         // player now. The old request must not restore that new source's UI.
         if (!ownsChange()
           || (beforeRestart.source && !remuxPreferenceIntentStillCurrent(beforeRestart, { allowNativeRestart: true }))) return;
-        if (!switched) {
+        if (!cacheDisableNativeTakeoverStillCurrent(switched)) {
           toggle.checked = true;
           setToolStatus("#storage-status", "Could not switch playback source; cache remains enabled.");
           return;

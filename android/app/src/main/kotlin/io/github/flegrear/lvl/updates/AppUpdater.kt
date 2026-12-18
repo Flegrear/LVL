@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.util.Log
 import io.github.flegrear.lvl.AppFiles
+import io.github.flegrear.lvl.UpdateStaging
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -21,6 +22,8 @@ import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
@@ -36,9 +39,10 @@ import java.util.concurrent.TimeUnit
  * - a new APK: Android's installer, which asks the user to confirm, so it never installs
  *   automatically (autoInstall: false).
  */
-class AppUpdater(private val context: Context, private val server: Server) {
+class AppUpdater(private val context: Context, private val server: Server,
+                 private val serviceCurrent: () -> Boolean = { true }) {
     interface Server {
-        /** Runs Node in the app folder with these arguments: exit code and output. */
+        /** Runs Node in the app folder; returns or throws only after the exact child exits. */
         fun runNode(args: List<String>, timeoutMs: Long): Pair<Int, String>
         /** Stops LVL's server, runs [change] while it is stopped, and starts it again. */
         fun restart(change: () -> Unit)
@@ -49,9 +53,22 @@ class AppUpdater(private val context: Context, private val server: Server) {
         private const val MAX_PATCH = 256L * 1024 * 1024
         private const val MAX_APK = 400L * 1024 * 1024
         private const val AUTO_RETRY_MS = 6 * 60 * 60_000L
+        // All Service instances in the app process share the same settings and
+        // PackageInstaller journal. A retired executor may still be unwinding.
+        private val lock = Any()
+        private var currentOwner: Any? = null
+        private var activeInstall: Any? = null
+
+        /** Startup may recover proven abandoned staging even when it is low on space. */
+        internal fun recoverStages(root: File) = synchronized(lock) {
+            if (activeInstall == null) UpdateStaging.recover(root)
+        }
     }
 
-    private val lock = Any()
+    private val owner = Any()
+    private fun ownsLocked() = currentOwner === owner && serviceCurrent()
+    private fun requireOwnerLocked() { check(ownsLocked()) { "The updater has stopped" } }
+    private fun requireOwner() = synchronized(lock) { requireOwnerLocked() }
     private val work = Executors.newSingleThreadExecutor { Thread(it, "lvl-updates").apply { isDaemon = true } }
     private val settingsFile = File(context.filesDir, "update-settings.json")
     private val http = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
@@ -87,11 +104,16 @@ class AppUpdater(private val context: Context, private val server: Server) {
     }
 
     init {
-        load()
-        ApkInstall.onResult = ::onApkResult
-        synchronized(lock) { restoreApkStateLocked() }
-        runCatching { ApkInstall.remindPending(context) }
-            .onFailure { Log.w(TAG, "Couldn't offer Android's pending installation", it) }
+        synchronized(lock) {
+            check(serviceCurrent()) { "The service has stopped" }
+            currentOwner = owner
+            load()
+            ApkInstall.onResult = ::onApkResult
+            restoreApkStateLocked()
+            recoverStages(context.filesDir)
+            runCatching { ApkInstall.remindPending(context) }
+                .onFailure { Log.w(TAG, "Couldn't offer Android's pending installation", it) }
+        }
     }
 
     /** Recover the private journal even when Android created only the receiver. */
@@ -142,7 +164,10 @@ class AppUpdater(private val context: Context, private val server: Server) {
             // Older 7/30 inputs never represented a durable native preference.
             if (wanted == null || days != 1) failure("Invalid update preferences")
             else {
-                val turnedOn = synchronized(lock) { (!automatic && wanted).also { automatic = wanted; save() } }
+                val turnedOn = synchronized(lock) {
+                    if (!ownsLocked()) return failure("The updater has stopped")
+                    (!automatic && wanted).also { automatic = wanted; save() }
+                }
                 if (turnedOn) startCheck(false)
                 status()
             }
@@ -157,6 +182,7 @@ class AppUpdater(private val context: Context, private val server: Server) {
     private fun failure(message: String) = buildJsonObject { put("error", message) }
 
     fun status(): JsonObject = synchronized(lock) {
+        if (!ownsLocked()) return@synchronized failure("The updater has stopped")
         // Reconcile the durable package/session journal before presenting
         // in-memory failure flags left by a terminated installer process.
         val attempt = restoreApkStateLocked()
@@ -229,13 +255,15 @@ class AppUpdater(private val context: Context, private val server: Server) {
 
     private fun startCheck(apply: Boolean) {
         synchronized(lock) {
+            if (!ownsLocked()) return
             if (checking || downloading) return
             checking = true
             if (terminalApkFailureVersion == null) error = null
-        }
-        work.execute {
-            val found = runCatching { feed.find(installedVersion(), abi()) }
-            synchronized(lock) {
+            work.execute {
+              if (!synchronized(lock) { ownsLocked() }) return@execute
+              val found = runCatching { feed.find(installedVersion(), abi()) }
+              synchronized(lock) {
+                if (!ownsLocked()) return@execute
                 checking = false
                 lastCheckedAt = Instant.now().toString()
                 found.onSuccess { release ->
@@ -251,20 +279,26 @@ class AppUpdater(private val context: Context, private val server: Server) {
                     else Log.w(TAG, "Update check failed while prior APK error is retained", it)
                 }
                 save()
+              }
+              found.getOrNull()?.let { Log.i(TAG, "LVL ${it.version} is available (${if (it.patch) "patch" else "app"} ${it.asset})") }
+              if (apply && found.getOrNull() != null) startInstall(auto = false, source = "check-apply")
             }
-            found.getOrNull()?.let { Log.i(TAG, "LVL ${it.version} is available (${if (it.patch) "patch" else "app"} ${it.asset})") }
-            if (apply && found.getOrNull() != null) startInstall(auto = false, source = "check-apply")
         }
     }
 
     private fun startInstall(auto: Boolean, source: String): Boolean {
-        val selected = synchronized(lock) {
+        synchronized(lock) {
+            if (!ownsLocked() || activeInstall != null) return false
             val release = available ?: return false
             if (restoreApkStateLocked()?.pending == true) return false
             if (checking || downloading || installing != null || pendingApkSessionId != null) return false
             // A new app version asks the user to confirm, so it waits for Install.
             if (auto && !release.patch) return false
             if (auto && release.version == failedVersion && System.currentTimeMillis() - failedAt < AUTO_RETRY_MS) return false
+            if (release.patch && !UpdateStaging.canPrepare(context.filesDir)) {
+                error = "Previous update staging could not be safely retired"
+                return false
+            }
             downloading = true
             error = null
             terminalApkFailureVersion = null
@@ -285,11 +319,13 @@ class AppUpdater(private val context: Context, private val server: Server) {
                 error = "Couldn't record this update attempt"
                 return false
             }
-            release to id
+            activeInstall = owner
+            Log.i(TAG, "Accepted LVL ${release.version} update request, source=$source, kind=${if (release.patch) "patch" else "apk"}")
+            work.execute {
+                try { downloadAndInstall(release, id) }
+                finally { synchronized(lock) { if (activeInstall === owner) activeInstall = null } }
+            }
         }
-        val (release, id) = selected
-        Log.i(TAG, "Accepted LVL ${release.version} update request, source=$source, kind=${if (release.patch) "patch" else "apk"}")
-        work.execute { downloadAndInstall(release, id) }
         return true
     }
 
@@ -297,16 +333,20 @@ class AppUpdater(private val context: Context, private val server: Server) {
         // Inside TMPDIR, so LVL's server can also see the download (update-policy.js).
         val folder = File(context.filesDir, "tmp/LVL-update-" + UUID.randomUUID().toString().replace("-", ""))
         try {
+            requireOwner()
             folder.mkdirs()
             val expected = ReleaseFeed.sha256For(feed.readSums(release), release.asset)
                 ?: throw IOException("The release has no checksum for ${release.asset}")
             val file = File(folder, release.asset)
+            requireOwner()
             feed.download(release, file, if (release.patch) MAX_PATCH else MAX_APK) { done -> synchronized(lock) { bytes = done } }
             if (ReleaseFeed.sha256(file) != expected) throw IOException("The download didn't match the release checksum")
-            if (release.patch) installPatch(release, file, expected) else installApk(release, file, attemptId)
+            requireOwner()
+            if (release.patch) installPatch(release, file, expected, attemptId) else installApk(release, file, attemptId)
         } catch (failure: Exception) {
             Log.w(TAG, "Update to ${release.version} failed", failure)
             synchronized(lock) {
+                if (!ownsLocked()) return
                 error = failure.message ?: "The update failed"
                 ownedAttemptFailure = error?.take(180)
                 save()
@@ -324,24 +364,46 @@ class AppUpdater(private val context: Context, private val server: Server) {
         }
     }
 
-    private fun installPatch(release: Release, zip: File, sha256: String) {
+    private fun installPatch(release: Release, zip: File, sha256: String, attemptId: String) {
         val app = AppFiles.dir(context)
-        val (code, output) = server.runNode(listOf(
-            "android/update-apply.mjs", "--app", app.path, "--next", File(context.filesDir, "app.next").path,
-            "--zip", zip.path, "--zip-sha256", sha256, "--from", installedVersion(), "--to", release.version,
-        ), timeoutMs = 180_000)
-        val result = output.lineSequence().mapNotNull { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }.lastOrNull()
-        if (code != 0 || result?.get("ok")?.jsonPrimitive?.booleanOrNull != true) {
-            throw IOException(result?.get("error")?.jsonPrimitive?.contentOrNull ?: "The update couldn't be prepared (exit $code)")
+        val prepared = File(context.filesDir, "app.next-$attemptId")
+        check(UpdateStaging.fresh(prepared)) { "This update's staging folder already exists" }
+        try {
+            requireOwner()
+            val (code, output) = try {
+                server.runNode(listOf(
+                    "android/update-apply.mjs", "--app", app.path, "--next", prepared.path,
+                    "--zip", zip.path, "--zip-sha256", sha256, "--from", installedVersion(), "--to", release.version,
+                ), timeoutMs = 180_000)
+            } finally {
+                // runNode's exact-child exit contract is the only authority
+                // to retire this stage after failure or process recreation.
+                UpdateStaging.markSettled(prepared)
+            }
+            val result = output.lineSequence().mapNotNull { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }.lastOrNull()
+            if (code != 0 || result?.get("ok")?.jsonPrimitive?.booleanOrNull != true) {
+                throw IOException(result?.get("error")?.jsonPrimitive?.contentOrNull ?: "The update couldn't be prepared (exit $code)")
+            }
+            Log.i(TAG, "Prepared LVL ${release.version}: $result")
+            synchronized(lock) {
+                requireOwnerLocked()
+                downloading = false
+                installing = release.version
+            }
+            Thread.sleep(1500)
+            requireOwner()
+            server.restart {
+                synchronized(lock) {
+                    requireOwnerLocked()
+                    if (!AppFiles.swapInUpdate(context, prepared)) throw IOException("The new version couldn't be put in place")
+                }
+            }
+        } finally {
+            // A current install reservation excludes recovery until the last
+            // use of its settled stage, even if this Service was replaced.
+            if (!UpdateStaging.retireSettled(prepared))
+                Log.w(TAG, "Update stage retained without safe retirement proof")
         }
-        Log.i(TAG, "Prepared LVL ${release.version}: $result")
-        // The window sees the download end, then the server goes away while it restarts.
-        synchronized(lock) {
-            downloading = false
-            installing = release.version
-        }
-        Thread.sleep(1500)
-        server.restart { if (!AppFiles.swapInUpdate(context)) throw IOException("The new version couldn't be put in place") }
     }
 
     private fun installApk(release: Release, apk: File, attemptId: String) {
@@ -371,7 +433,9 @@ class AppUpdater(private val context: Context, private val server: Server) {
                 pendingApkVersion = release.version
                 downloading = false
             }
-        }, ownedAttemptId = attemptId)
+        }, ownedAttemptId = attemptId, withOwner = { action ->
+            synchronized(lock) { requireOwnerLocked(); action() }
+        })
         Log.i(TAG, "Handed LVL ${release.version} to Android's installer, session=${synchronized(lock) { pendingApkSessionId }}")
         // Android may legitimately wait beyond 15 minutes for user action.
         // Journal status and the package/session reconciliation own the result.
@@ -379,6 +443,7 @@ class AppUpdater(private val context: Context, private val server: Server) {
 
     private fun onApkResult(sessionId: Int, installed: Boolean, message: String?) {
         synchronized(lock) {
+            if (!ownsLocked()) return
             val durable = restoreApkStateLocked()
             if (sessionId < 0 || sessionId != durable?.sessionId) {
                 Log.w(TAG, "Ignored unrelated/stale APK install result for session $sessionId")
@@ -406,6 +471,7 @@ class AppUpdater(private val context: Context, private val server: Server) {
     /** ServerService: the server is listening. After an update, its version is now installed. */
     fun onServerStarted() {
         synchronized(lock) {
+            if (!ownsLocked()) return
             val version = installing ?: return
             if (installedVersion() == version) {
                 Log.i(TAG, "LVL $version is installed")
@@ -419,6 +485,7 @@ class AppUpdater(private val context: Context, private val server: Server) {
     /** ServerService: the updated version didn't start, so the previous one is back. */
     fun onRolledBack(restored: String?) {
         synchronized(lock) {
+            if (!ownsLocked()) return
             val version = installing ?: available?.version ?: "The update"
             error = "LVL $version didn't start, so LVL went back to ${restored ?: "the previous version"}."
             failedVersion = version
@@ -442,6 +509,7 @@ class AppUpdater(private val context: Context, private val server: Server) {
     }
 
     private fun save(): Boolean {
+        if (!ownsLocked()) return false
         return runCatching {
             val temp = File(settingsFile.path + ".tmp")
             temp.writeText(buildJsonObject {
@@ -453,12 +521,21 @@ class AppUpdater(private val context: Context, private val server: Server) {
                 put("ownedAttemptVersion", ownedAttemptVersion)
                 put("ownedAttemptFailure", ownedAttemptFailure)
             }.toString())
-            check(temp.renameTo(settingsFile)) { "rename failed" }
+            Files.move(temp.toPath(), settingsFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         }.onFailure { Log.w(TAG, "Couldn't save the update settings", it) }.isSuccess
     }
 
     fun stop() {
+        synchronized(lock) {
+            if (currentOwner === owner) {
+                currentOwner = null
+                ApkInstall.onResult = null
+            }
+            // Drain already queued work so it can release its exact install
+            // reservation. Retired tasks cannot publish or start an install.
+            work.shutdown()
+        }
         bridge.stop()
-        work.shutdownNow()
+        http.dispatcher.cancelAll()
     }
 }

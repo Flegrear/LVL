@@ -125,6 +125,7 @@ export const GENRE_GROUPS = Object.freeze([
 
 export const MIN_ROW_ITEMS = 6;
 const ROW_LIMIT = 24;
+const JITTER_SPREAD = 12;
 const TOP_LIMIT = 10;
 const HERO_COUNT = 5;
 
@@ -197,7 +198,7 @@ export function seededOrder(items, seed, salt = "") {
 }
 
 // Mostly keeps popularity order but lets nearby titles swap places for each seed.
-export function jitteredOrder(items, seed, salt = "", spread = 12) {
+export function jitteredOrder(items, seed, salt = "", spread = JITTER_SPREAD) {
   return (items || [])
     .map((item, index) => ({ item, index, score: index + (itemScore(item, seed, salt) % spread) }))
     .sort((a, b) => a.score - b.score || a.index - b.index)
@@ -427,10 +428,19 @@ function spotlightRow(pool, seed, hero) {
   return { id: "spotlight", title: "In the spotlight", variant: "wide", items: seededOrder(candidates, seed, "spotlight").slice(0, 10) };
 }
 
+const genreGroups = GENRE_GROUPS.map(group => ({ ...group, genres: new Set(group.genres) }));
+
 function genreRows(pool, category, seed) {
-  return GENRE_GROUPS.map((group) => {
-    const genres = new Set(group.genres);
-    const matches = pool.filter((meta) => (meta.genres || []).some((genre) => genres.has(genre) && !(genre === "Animation" && meta.kind === "anime")));
+  return genreGroups.map((group) => {
+    const matches = [];
+    for (const meta of pool) {
+      if (!(meta.genres || []).some(genre => group.genres.has(genre)
+        && !(genre === "Animation" && meta.kind === "anime"))) continue;
+      matches.push(meta);
+      // Jitter can add at most spread - 1. Later titles cannot outrank
+      // even the worst possible score of the initial ROW_LIMIT entries.
+      if (matches.length >= ROW_LIMIT + JITTER_SPREAD - 1) break;
+    }
     return {
       id: `genre-${group.id}`,
       title: group.label,
@@ -443,6 +453,28 @@ function genreRows(pool, category, seed) {
 function discoverRow(pool, category, seed, isInLibrary) {
   const tail = pool.slice(ROW_LIMIT).filter((meta) => !isInLibrary(meta));
   return { id: "discover", title: "Discover something new", variant: "poster", items: seededOrder(tail, seed, `discover:${category}`).slice(0, ROW_LIMIT) };
+}
+
+// A catalog badge requires one IMDb identity and the correct media kind.
+// Never persist this index: sync and manual edits can change the next render.
+export function catalogIdentity(meta) {
+  const id = String(meta?.id || meta?.catalogId || "");
+  if (!/^tt\d{5,12}$/i.test(id)) return null;
+  return { id: id.toLowerCase(), type: meta?.type === "movie" ? "movie" : "series" };
+}
+
+export function indexCatalogSeries(items) {
+  const byType = new Map([["movie", new Map()], ["series", new Map()]]);
+  for (const series of items) {
+    const index = byType.get(series.type);
+    if (!index || !series.catalogId) continue;
+    const id = series.catalogId.toLowerCase();
+    index.set(id, index.has(id) ? null : series);
+  }
+  return (meta) => {
+    const identity = catalogIdentity(meta);
+    return identity ? byType.get(identity.type).get(identity.id) ?? null : null;
+  };
 }
 
 // Library tabs partition saved titles exactly once. Anime films and anime

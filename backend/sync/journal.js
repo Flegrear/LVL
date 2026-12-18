@@ -116,6 +116,27 @@ export function createSyncJournal(db) {
         throw error;
       }
     },
+    // A pre-identity journal has no historical stable repository ID. Only an
+    // explicit confirmation of a freshly verified destination can bind it.
+    // Preserve the exact operation, phase, clocks, payload and chunk cursor.
+    bindDestination(operationId, previous, next, destination, persist) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        assertSupportedSchema();
+        assertCheckpoint(previous);
+        const raw = read.get()?.operation_json;
+        const operation = raw ? JSON.parse(raw) : null;
+        if (!operation || operation.operationId !== operationId || operation.destination
+          || operation.baseCheckpoint !== previous)
+          throw Object.assign(new Error("Pending sync changed during destination migration"), { code: "sync_generation_changed" });
+        persist();
+        write.run(JSON.stringify({ ...operation, destination, baseCheckpoint: next }));
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     clear() { clear.run(); },
     commit(operationId, apply, expectedCheckpoint = undefined) {
       db.exec("BEGIN IMMEDIATE");

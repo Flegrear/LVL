@@ -8,6 +8,10 @@ import java.nio.file.FileVisitResult
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
+import java.nio.channels.FileChannel
+import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.zip.ZipInputStream
 import org.json.JSONObject
@@ -231,5 +235,66 @@ internal object AppFilesTransaction {
         }
         File(current, AppFiles.READY_MARKER).delete()
         return true
+    }
+}
+
+/** An attempt's private sibling stage may be retired only with exact helper-exit proof.
+ * Unknown stages (including a crash before the receipt) are kept, and bound new patch admission. */
+internal object UpdateStaging {
+    private val name = Regex("app\\.next-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+    private const val MAX_UNPROVEN_STAGES = 2
+    private fun valid(stage: File) = name.matches(stage.name) &&
+        stage.parentFile?.let { it.isDirectory && !Files.isSymbolicLink(it.toPath()) } == true
+    private fun receipt(stage: File) = File(stage.parentFile, stage.name + ".settled")
+    private fun proof(stage: File) = ("lvl-stage-settled-v1:" + stage.name + "\n").toByteArray(Charsets.UTF_8)
+    private fun exists(file: File) = Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+
+    fun fresh(stage: File): Boolean = valid(stage) && !exists(stage) && !exists(receipt(stage))
+
+    /** Called only after the exact helper has returned or thrown after termination. */
+    fun markSettled(stage: File): Boolean = runCatching {
+        check(valid(stage))
+        FileChannel.open(receipt(stage).toPath(), StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { channel ->
+            val bytes = ByteBuffer.wrap(proof(stage))
+            while (bytes.hasRemaining()) channel.write(bytes)
+            channel.force(true)
+        }
+        true
+    }.getOrDefault(false)
+
+    fun retireSettled(stage: File): Boolean = runCatching {
+        if (!valid(stage)) return@runCatching false
+        val marker = receipt(stage)
+        if (!exists(stage) && !exists(marker)) return@runCatching true
+        val expected = proof(stage)
+        if (Files.isSymbolicLink(marker.toPath()) || !marker.isFile ||
+            marker.length() != expected.size.toLong() || !marker.readBytes().contentEquals(expected))
+            return@runCatching false
+        if (exists(stage)) {
+            // Never discard a potentially last runnable copy after a failed
+            // rename. The live app or its exact rollback must still be usable.
+            if (!AppFilesTransaction.runnable(File(stage.parentFile, "app")) &&
+                !AppFilesTransaction.runnable(File(stage.parentFile, "app.old"))) return@runCatching false
+            if (Files.isSymbolicLink(stage.toPath()) ||
+                !AppFilesTransaction.retireOwnedDirectory(stage)) return@runCatching false
+        }
+        Files.delete(marker.toPath())
+        true
+    }.getOrDefault(false)
+
+    /** Caller holds updater admission lock and no install worker owns any stage. */
+    fun recover(root: File) {
+        if (!root.isDirectory || Files.isSymbolicLink(root.toPath())) return
+        root.listFiles()?.asSequence()?.filter { it.name.endsWith(".settled") }
+            ?.map { File(root, it.name.removeSuffix(".settled")) }
+            ?.filter { valid(it) }?.take(8)?.forEach { retireSettled(it) }
+    }
+
+    fun canPrepare(root: File): Boolean {
+        recover(root)
+        val entries = root.listFiles() ?: return false
+        return entries.asSequence().map { it.name.removeSuffix(".settled") }
+            .filter { name.matches(it) }.distinct().count() < MAX_UNPROVEN_STAGES
     }
 }

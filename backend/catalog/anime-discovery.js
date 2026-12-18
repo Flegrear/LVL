@@ -5,6 +5,17 @@ import {
   ANIME_SOURCE_NAMES, animeDiscoveryArgsFor, animeDiscoverySource, KITSU_ENDPOINT, kitsuDiscoveryPage, kitsuDiscoveryUrls,
   MAL_ENDPOINT, MAL_SEARCH_MIN, malDiscoveryLists, malDiscoveryPage, malListRows,
 } from "./anime-discovery-sources.js";
+import { readBoundedResponse, discardResponseBody } from "../comics/response-body.js";
+
+// Actual decoded fetch bytes, not provider-supplied Content-Length, decide
+// admission. A MAL seasonal list may contain up to 500 entries.
+const DISCOVERY_RESPONSE_BYTES = 8 * 1024 * 1024;
+const DISCOVERY_ERROR_BYTES = 16 * 1024;
+const DISCOVERY_PAGE_BYTES = 256 * 1024;
+async function discoveryJson(response) {
+  const bytes = await readBoundedResponse(response, DISCOVERY_RESPONSE_BYTES, "Anime discovery response is too large");
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+}
 
 export const ANIME_GENRES = Object.freeze([
   "Action", "Adventure", "Comedy", "Drama", "Fantasy", "Horror", "Mahou Shoujo",
@@ -68,8 +79,8 @@ export function animeDiscoveryQuery(args = {}) {
 }
 
 // Saved answers: the last good page for each source and filter combination, kept
-// for a month and shown when the source fails or rate-limits LVL. About 11 KB a
-// page, so the 1200 pages (about 400 for each source) take at most about 13 MB.
+// for a month and shown when the source fails or rate-limits LVL. Typical pages
+// are about 11 KB; row count and new normalized page size are bounded separately.
 export const ANIME_DISCOVERY_KEEP_MS = 30 * 24 * 60 * 60_000;
 export const ANIME_DISCOVERY_MAX_SAVED = 1200;
 export function createAnimeDiscoveryStore(db, { now = Date.now, keepMs = ANIME_DISCOVERY_KEEP_MS, maxEntries = ANIME_DISCOVERY_MAX_SAVED } = {}) {
@@ -80,7 +91,7 @@ export function createAnimeDiscoveryStore(db, { now = Date.now, keepMs = ANIME_D
     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, saved_at = excluded.saved_at`);
   const dropOld = db.prepare("DELETE FROM anime_discovery_cache WHERE saved_at < ?");
   const dropExtra = db.prepare(`DELETE FROM anime_discovery_cache WHERE key NOT IN
-    (SELECT key FROM anime_discovery_cache ORDER BY saved_at DESC LIMIT ?)`);
+    (SELECT key FROM anime_discovery_cache ORDER BY saved_at DESC, rowid DESC LIMIT ?)`);
   let writes = 0;
   return {
     get(key) {
@@ -90,7 +101,8 @@ export function createAnimeDiscoveryStore(db, { now = Date.now, keepMs = ANIME_D
     },
     put(key, value) {
       write.run(String(key), JSON.stringify(value), now());
-      if (writes++ % 25 === 0) { dropOld.run(now() - keepMs); dropExtra.run(maxEntries); }
+      if (writes++ % 25 === 0) dropOld.run(now() - keepMs);
+      dropExtra.run(maxEntries);
     },
   };
 }
@@ -104,6 +116,10 @@ export function createAnimeDiscoveryService({ fetchImpl = fetch, endpoint = "htt
   const malLists = new Map(); // MyAnimeList lists, reused by every page and filter for an hour
   let store = null;
   let malClientId = null; // { get(), set(value) }: the client ID the user saved for MyAnimeList
+  let malGeneration = 0;
+  let storeGeneration = 0;
+  let validationGeneration = 0;
+  let validationPending = false;
   // Each source has its own request queue and its own pause after a 429.
   const lanes = new Map();
   const lane = (source) => {
@@ -136,46 +152,81 @@ export function createAnimeDiscoveryService({ fetchImpl = fetch, endpoint = "htt
   // `status` marks an error the user can fix; it is shown instead of a saved page.
   const userError = (message, status, code = "") => Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
   const savedClientId = () => { try { return String(malClientId?.get() || ""); } catch { return ""; } };
+  const busy = () => userError("Anime discovery is busy. Try again shortly.", 503, "catalog-busy");
+  const superseded = () => userError("Anime discovery settings changed. Try again.", 409, "catalog-superseded");
+  // Retain pending work even after expiry or configuration replacement. A
+  // queue entry owns its slot until every underlying request has settled.
+  function cachedWork(map, key, limit, lifetime, produce, staleLifetime = lifetime, whenFull = null) {
+    const previous = map.get(key);
+    if (previous && (previous.pending || previous.expires > now())) return previous.promise;
+    for (const [k, entry] of map) if (!entry.pending && entry.expires <= now()) map.delete(k);
+    while (map.size >= limit) {
+      const settled = [...map].find(([, entry]) => !entry.pending);
+      if (!settled) return whenFull ? Promise.resolve().then(whenFull) : Promise.reject(busy());
+      map.delete(settled[0]);
+    }
+    const entry = { pending: true, expires: 0, promise: null };
+    entry.promise = Promise.resolve().then(produce).then(value => {
+      entry.pending = false;
+      entry.expires = now() + (value?.stale ? staleLifetime : lifetime);
+      return value;
+    }, error => {
+      if (map.get(key) === entry) map.delete(key);
+      throw error;
+    });
+    map.set(key, entry);
+    return entry.promise;
+  }
+  async function completeFanout(tasks) {
+    const results = await Promise.allSettled(tasks);
+    const failure = results.find(result => result.status === "rejected");
+    if (failure) throw failure.reason;
+    return results.map(result => result.value);
+  }
   async function discover(filters) {
     const source = animeDiscoverySource(filters);
     const args = animeDiscoveryArgsFor(source, animeDiscoveryFilters(filters, new Date(now()).getFullYear()));
     // AniList keeps its earlier keys, so the pages it already saved stay valid.
     const key = source === "anilist" ? JSON.stringify(args) : JSON.stringify({ source, ...args });
     // MyAnimeList answers only with the user's client ID: the grid asks for one.
-    if (source === "mal" && !savedClientId()) return { source, filters: args, items: [], hasNextPage: false, setup: "mal-client-id" };
-    const previous = cache.get(key);
-    if (previous && previous.expires > now()) return previous.promise;
-    if (cache.size > 100) {
-      for (const [cacheKey, entry] of cache) if (entry.expires <= now()) cache.delete(cacheKey);
-      if (cache.size > 100) cache.delete(cache.keys().next().value);
-    }
-    const saved = store?.get(key) || null;
-    const promise = (async () => {
+    const clientId = source === "mal" ? savedClientId() : "";
+    if (source === "mal" && !clientId) return { source, filters: args, items: [], hasNextPage: false, setup: "mal-client-id" };
+    const generation = malGeneration;
+    const storage = storeGeneration;
+    const storeOwner = store;
+    const current = () => storage === storeGeneration && (source !== "mal" || (generation === malGeneration && clientId === savedClientId()));
+    const cacheKey = source === "mal" ? `mal:${storage}:${generation}:${key}` : `${source}:${storage}:${key}`;
+    return cachedWork(cache, cacheKey, 100, ttlMs, async () => {
+      if (!current()) throw superseded();
+      const saved = storeOwner?.get(key) || null;
       if (saved && now() - saved.savedAt < savedFreshMs) return saved.value;
       try {
         const value = source === "kitsu" ? await kitsuPage(args)
-          : source === "mal" ? await malPage(args) : await spaced(source, () => fetchPage(args));
-        try { store?.put(key, value); } catch (error) { console.warn(`Could not save ${ANIME_SOURCE_NAMES[source]} discovery:`, error.message); }
+          : source === "mal" ? await malPage(args, clientId, generation) : await spaced(source, () => fetchPage(args));
+        if (!current()) throw superseded();
+        if (Buffer.byteLength(JSON.stringify(value)) > DISCOVERY_PAGE_BYTES)
+          throw new Error("Anime discovery page is too large");
+        try { storeOwner?.put(key, value); } catch (error) { console.warn(`Could not save ${ANIME_SOURCE_NAMES[source]} discovery:`, error.message); }
         return value;
       } catch (error) {
         // The last good answer beats an error; the page says it is saved.
+        if (!current()) throw superseded();
         if (saved && !error.status) return { ...saved.value, stale: true, savedAt: saved.savedAt };
         throw error;
       }
-    })();
-    cache.set(key, { promise, expires: now() + ttlMs });
-    try {
-      const value = await promise;
-      // A saved fallback is asked about again after a minute, not ten.
-      if (value?.stale && cache.get(key)?.promise === promise) cache.set(key, { promise, expires: now() + 60_000 });
-      return value;
-    } catch (error) { cache.delete(key); throw error; }
+    }, 60_000, () => {
+      if (!current()) throw superseded();
+      const saved = storeOwner?.get(key) || null;
+      if (saved && now() - saved.savedAt < savedFreshMs) return saved.value;
+      throw busy();
+    });
   }
   async function kitsuPage(args) {
-    const payloads = await Promise.all(kitsuDiscoveryUrls(args, kitsuEndpoint).map((url) => spaced("kitsu", async () => {
+    const payloads = await completeFanout(kitsuDiscoveryUrls(args, kitsuEndpoint).map((url) => spaced("kitsu", async () => {
       const response = await fetchImpl(url, { headers: { Accept: "application/vnd.api+json" }, signal: AbortSignal.timeout(15_000) });
+      if (!response.ok) await discardResponseBody(response);
       throwUnlessOk("kitsu", response);
-      return response.json();
+      return discoveryJson(response);
     })));
     return kitsuDiscoveryPage(payloads, args);
   }
@@ -185,25 +236,23 @@ export function createAnimeDiscoveryService({ fetchImpl = fetch, endpoint = "htt
     });
     if (!response.ok && response.status !== 429) {
       // MyAnimeList answers 400 "Invalid client id" to an ID it doesn't know, and 403 without one.
-      const detail = response.text ? await response.text().catch(() => "") : "";
+      const detail = await readBoundedResponse(response, DISCOVERY_ERROR_BYTES, "Anime discovery error body is too large")
+        .then(bytes => bytes.toString("utf8"), () => "");
       if (response.status === 401 || response.status === 403 || /client id/i.test(detail))
         throw userError("MyAnimeList didn't accept the client ID. Paste the Client ID from your MyAnimeList API page.", 409, "mal-client-id");
     }
+    if (response.status === 429) await discardResponseBody(response);
     throwUnlessOk("mal", response);
-    return response.json();
+    return discoveryJson(response);
   }
-  async function malPage(args) {
+  async function malPage(args, clientId, generation) {
     if (args.search && args.search.length < MAL_SEARCH_MIN) throw userError("Type at least 3 letters to search MyAnimeList.", 400);
-    const clientId = savedClientId();
-    const lists = await Promise.all(malDiscoveryLists(args).map(({ path, params }) => {
-      const key = `${path}?${new URLSearchParams(params)}`;
-      const cached = malLists.get(key);
-      if (cached && cached.expires > now()) return cached.promise;
-      const promise = spaced("mal", () => malRequest(clientId, path, params)).then(malListRows);
-      malLists.set(key, { promise, expires: now() + 60 * 60_000 });
-      promise.catch(() => { if (malLists.get(key)?.promise === promise) malLists.delete(key); });
-      if (malLists.size > 12) malLists.delete(malLists.keys().next().value);
-      return promise;
+    const lists = await completeFanout(malDiscoveryLists(args).map(({ path, params }) => {
+      const key = `${generation}:${path}?${new URLSearchParams(params)}`;
+      return cachedWork(malLists, key, 12, 60 * 60_000, () => spaced("mal", () => {
+        if (generation !== malGeneration || clientId !== savedClientId()) throw superseded();
+        return malRequest(clientId, path, params);
+      }).then(malListRows));
     }));
     return malDiscoveryPage(lists, args);
   }
@@ -214,17 +263,26 @@ export function createAnimeDiscoveryService({ fetchImpl = fetch, endpoint = "htt
     const clientId = String(value ?? "").trim();
     if (clientId && !/^[A-Za-z0-9_-]{16,128}$/.test(clientId))
       throw userError("That isn't a MyAnimeList client ID. Copy the Client ID from your MyAnimeList API page.", 422, "mal-client-id");
+    const owner = malClientId;
+    if (clientId && validationPending) throw busy();
+    const intent = ++validationGeneration;
     if (clientId) {
-      try { await spaced("mal", () => malRequest(clientId, "/anime/ranking", { ranking_type: "all", limit: "1" })); }
+      validationPending = true;
+      try { await spaced("mal", () => {
+        if (intent !== validationGeneration || owner !== malClientId) throw superseded();
+        return malRequest(clientId, "/anime/ranking", { ranking_type: "all", limit: "1" });
+      }); }
       catch (error) {
         if (error.code === "mal-client-id") throw userError("MyAnimeList didn't accept this client ID.", 422, "mal-client-id");
         throw error;
-      }
+      } finally { validationPending = false; }
     }
-    malClientId.set(clientId);
+    if (intent !== validationGeneration || owner !== malClientId) throw superseded();
+    owner.set(clientId);
+    malGeneration++;
     // Pages and lists asked for with another ID are asked for again.
-    for (const cacheKey of [...cache.keys()]) if (cacheKey.startsWith('{"source":"mal"')) cache.delete(cacheKey);
-    malLists.clear();
+    for (const [cacheKey, entry] of cache) if (cacheKey.startsWith("mal:") && !entry.pending) cache.delete(cacheKey);
+    for (const [key, entry] of malLists) if (!entry.pending) malLists.delete(key);
     return { saved: Boolean(clientId) };
   }
   async function fetchPage(args) {
@@ -242,8 +300,9 @@ export function createAnimeDiscoveryService({ fetchImpl = fetch, endpoint = "htt
       body: JSON.stringify({ query: animeDiscoveryQuery(variables), variables }),
       signal: AbortSignal.timeout(15_000),
     });
+    if (!response.ok) await discardResponseBody(response);
     throwUnlessOk("anilist", response);
-    const payload = await response.json();
+    const payload = await discoveryJson(response);
     if (payload?.errors?.length) throw new Error(String(payload.errors[0].message || "AniList search failed").slice(0, 200));
     if (!Array.isArray(payload?.data?.Page?.media)) throw new Error("AniList returned an invalid search response");
     const pageInfo = payload.data.Page.pageInfo || {};
@@ -270,6 +329,13 @@ export function createAnimeDiscoveryService({ fetchImpl = fetch, endpoint = "htt
   // malClientId: { get(), set(value) } for the MyAnimeList client ID the user saves.
   return {
     discover, setMalClientId,
-    attach({ store: next = null, malClientId: clientId = null } = {}) { store = next; malClientId = clientId; },
+    attach({ store: next = null, malClientId: clientId = null } = {}) {
+      if (store !== next || malClientId !== clientId) {
+        malGeneration++; storeGeneration++; validationGeneration++;
+        for (const [key, entry] of cache) if (!entry.pending) cache.delete(key);
+        for (const [key, entry] of malLists) if (!entry.pending) malLists.delete(key);
+      }
+      store = next; malClientId = clientId;
+    },
   };
 }

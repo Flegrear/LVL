@@ -470,7 +470,8 @@ export async function setPlayerVolumePercent(media, value) {
 }
 
 export function renderPlayerVolume(input, media, muted) {
-  if (!input) return;
+  // The Android phone slider represents the native stream, not video.volume.
+  if (!input || Object.hasOwn(input.dataset || {}, "phoneAttenuation")) return;
   const percent = muted ? 0 : getPlayerVolumePercent(media);
   const value = String(percent);
   if (input.value !== value) input.value = value;
@@ -479,4 +480,47 @@ export function renderPlayerVolume(input, media, muted) {
     input.setAttribute("aria-valuetext", valueText);
     input.style.setProperty("--volume-fill", `${percent / 2}%`);
   }
+}
+
+// Transient, non-interactive meter. Both Android layouts use the same fixed
+// 0-200 scale; a normal volume of 100 always meets the center without orange.
+export function playerVolumeRailLevels(normal, boosted, muted = false) {
+  const clamp = (n) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  const base = muted ? 0 : clamp(normal);
+  const extra = base === 100 ? clamp(Number(boosted) - 100) : 0;
+  return { base, extra, total: base + extra };
+}
+
+export function createPlayerVolumeRail(win, frame, { id, label }) {
+  const doc = frame.ownerDocument;
+  const meter = doc.createElement("div");
+  meter.id = id;
+  meter.className = "player-volume-rail";
+  meter.hidden = true;
+  meter.setAttribute("role", "meter");
+  meter.setAttribute("aria-label", label);
+  meter.setAttribute("aria-valuemin", "0");
+  meter.setAttribute("aria-valuemax", "200");
+  frame.append(meter);
+
+  let timer = null;
+  const hide = () => {
+    if (timer !== null) win.clearTimeout(timer);
+    timer = null;
+    meter.hidden = true;
+  };
+  return {
+    hide,
+    show(normal, boosted, { muted = false, description = "" } = {}) {
+      const { base, extra, total } = playerVolumeRailLevels(normal, boosted, muted);
+      const text = description || `${total}%`;
+      meter.style.setProperty("--rail-base", `${base / 2}%`);
+      meter.style.setProperty("--rail-boost", `${50 + extra / 2}%`);
+      meter.setAttribute("aria-valuenow", String(total));
+      meter.setAttribute("aria-valuetext", text);
+      meter.hidden = false;
+      if (timer !== null) win.clearTimeout(timer);
+      timer = win.setTimeout(hide, 1250);
+    },
+  };
 }

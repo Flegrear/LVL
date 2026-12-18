@@ -189,11 +189,11 @@ export function isCurrentNativeDirectSource(session,fileIndex,token) {
     && admission.signature===nativeProbeOwners.get(latest).signature
     && (!admission.header || admission.header.current()));
 }
-export function noteNativeDirectMediaProgress(session,fileIndex,token,bytes) {
+export function noteNativeDirectMediaProgress(session,fileIndex,token,bytes,mediaOwner = undefined) {
   if (!Number.isSafeInteger(bytes) || bytes <= 0
     || !isCurrentNativeDirectSource(session,fileIndex,token)) return false;
   const admission=nativeDirectOwners.get(session.torrent.files[fileIndex]).get(token);
-  return renewTorrentLeaseAfterMediaProgress(session,fileIndex,admission.leaseToken,admission.owner.incarnation);
+  return renewTorrentLeaseAfterMediaProgress(session,fileIndex,admission.leaseToken,admission.owner.incarnation,mediaOwner);
 }
 function requireNativeProbe(session,fileIndex,value) {
   if (isCurrentNativeMediaProbe(session,fileIndex,value) && originalSourceStreamEvidence(value)) return value;
@@ -219,7 +219,7 @@ function savedProbeFile(session, fileIndex) {
 }
 
 function readSavedMediaProbe(session, fileIndex, file, includeChapters) {
-  if (!KEEP_DOWNLOADS || !session?.id || !/^[0-9a-f]{40}$/.test(session.infoHash || "")) return null;
+  if (!KEEP_DOWNLOADS || !session?.id || session.ephemeral || !/^[0-9a-f]{40}$/.test(session.infoHash || "")) return null;
   try {
     const filename = savedProbeFile(session, fileIndex);
     if (!filename) return null;
@@ -267,7 +267,7 @@ function readSavedMediaProbe(session, fileIndex, file, includeChapters) {
 }
 
 function saveMediaProbe(session, fileIndex, file, includeChapters, value) {
-  if (!KEEP_DOWNLOADS || !session?.id || !value || !/^[0-9a-f]{40}$/.test(session.infoHash || "")) return;
+  if (!KEEP_DOWNLOADS || !session?.id || session.ephemeral || !value || !/^[0-9a-f]{40}$/.test(session.infoHash || "")) return;
   const filename = savedProbeFile(session, fileIndex);
   if (!filename) return;
   try {

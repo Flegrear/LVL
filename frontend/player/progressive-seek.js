@@ -498,6 +498,7 @@ function awaitMseEvent(source, success, signal, timeoutMs, begin = () => {}) {
 
 export function createStandaloneProgressiveMseLoader({
   video, requestWindow,
+  assignSource = url => { video.src = url; },
   createMediaSource = () => new MediaSource(),
   createObjectURL = mediaSource => URL.createObjectURL(mediaSource),
   revokeObjectURL = url => URL.revokeObjectURL(url),
@@ -557,7 +558,7 @@ export function createStandaloneProgressiveMseLoader({
       attachments.add(dispose);
       await awaitMseEvent(mediaSource, 'sourceopen', signal, timeoutMs, () => {
         if (!selected()) throw Error('Stale selected source');
-        video.src = objectUrl;
+        assignSource(objectUrl);
         video.load?.();
       });
       if (!installed()

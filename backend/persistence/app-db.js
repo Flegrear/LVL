@@ -524,6 +524,9 @@ export function createAppDatabase(databasePath) {
     }
 
   const readStatement = db.prepare("SELECT value_json, updated_at FROM app_state WHERE section = ?");
+  const readAllStatement = db.prepare(
+    `SELECT section, value_json, updated_at FROM app_state WHERE section IN (${APP_STATE_SECTIONS.map(() => "?").join(", ")})`,
+  );
   const revisionStatement = db.prepare("SELECT updated_at FROM app_state WHERE section = ?");
   const writeStatement = db.prepare(`
     INSERT INTO app_state(section, value_json, updated_at)
@@ -566,21 +569,26 @@ export function createAppDatabase(databasePath) {
       throw new Error(`Unsupported newer app-state schema version ${version}; this build supports ${APP_STATE_SCHEMA_VERSION}`);
   }
 
-  function readSection(section) {
-    if (!APP_STATE_SECTIONS.includes(section)) return undefined;
-    const row = readStatement.get(section);
-    if (!row) return undefined;
+  function decodeSection(section, valueJson) {
     const fallback = ["cards", "known", "library", "testResults", "coachSessions", "coachTranscripts"].includes(section) ? [] : {};
-    const value = parseJson(row.value_json, fallback);
+    const value = parseJson(valueJson, fallback);
     if (section === "coachSessions") return mergeCoachSessions([], value);
     if (section === "coachTranscripts") return mergeCoachTranscripts([], value);
     if (section === "coachUsage") return normalizeCoachUsage(value);
     return value;
   }
 
+  function readSection(section) {
+    if (!APP_STATE_SECTIONS.includes(section)) return undefined;
+    const row = readStatement.get(section);
+    return row ? decodeSection(section, row.value_json) : undefined;
+  }
+
+  const revisionOf = value => Math.max(0, Number(value) || 0);
+
   function sectionUpdatedAt(section) {
     if (!APP_STATE_SECTIONS.includes(section)) return 0;
-    return Math.max(0, Number(revisionStatement.get(section)?.updated_at) || 0);
+    return revisionOf(revisionStatement.get(section)?.updated_at);
   }
 
   // Only call this with an active SQLite write transaction. Shared by CAS,
@@ -651,13 +659,25 @@ export function createAppDatabase(databasePath) {
     });
   }
 
-  function readAll() {
-    const state = {};
-    for (const section of APP_STATE_SECTIONS) {
-      const value = readSection(section);
-      if (value !== undefined) state[section] = value;
+  function readAllWithRevisions() {
+    // Both columns come from one SQLite snapshot. Separate state and
+    // revision reads can disagree if a different connection commits between them.
+    const rows = new Map();
+    for (const row of readAllStatement.iterate(...APP_STATE_SECTIONS)) {
+      rows.set(row.section, { value: decodeSection(row.section, row.value_json), revision: revisionOf(row.updated_at) });
     }
-    return state;
+    const state = {};
+    const revisions = {};
+    for (const section of APP_STATE_SECTIONS) {
+      const row = rows.get(section);
+      if (row) state[section] = row.value;
+      revisions[section] = row?.revision ?? 0;
+    }
+    return { state, revisions };
+  }
+
+  function readAll() {
+    return readAllWithRevisions().state;
   }
 
   function meta(key) {
@@ -971,6 +991,7 @@ export function createAppDatabase(databasePath) {
     compareAndSwapSection,
     mergeSection,
     readAll,
+    readAllWithRevisions,
     mergeLegacyState,
     bootstrapLegacyState,
     legacyBootstrapClaim,

@@ -5,6 +5,7 @@
 export function createPlaybackIntentOwner() {
   let epoch = 0;
   let record = null;
+  const adopted = new Set();
 
   const owns = (token) => Boolean(token && record?.token === token);
   const current = () => record && Object.freeze({ token: record.token, phase: record.phase });
@@ -20,6 +21,10 @@ export function createPlaybackIntentOwner() {
     owns,
     current,
     canContinue,
+    onAdopted(listener) {
+      adopted.add(listener);
+      return () => adopted.delete(listener);
+    },
     hasPendingSelection() {
       return record?.phase === "pending" || record?.phase === "cancel-requested";
     },
@@ -34,6 +39,11 @@ export function createPlaybackIntentOwner() {
       // A cancelled attempt cannot accept after navigation, even if its source
       // promise falsely reports success. Its real media/request guards remain.
       record.phase = outcome === "accepted" && record.phase === "pending" ? "adopted" : "settled";
+      if (record.phase === "adopted") {
+        for (const listener of adopted) {
+          try { listener(token); } catch { /* an observer cannot undo adoption */ }
+        }
+      }
       return true;
     },
   });

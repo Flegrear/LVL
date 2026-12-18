@@ -2,7 +2,7 @@
 import { normalizeText } from "../../shared/subtitles/subtitle-text.js";
 import { videoProgressComplete } from "../../shared/sync/video-state.js";
 import {
-  artworkFallback, bindShelves, buttonMarkup, cardMarkup, emptyMarkup, escapeHtml, icon,
+  bindShelves, buttonMarkup, cardMarkup, chapterArtworkMarkup, emptyMarkup, escapeHtml, icon,
   captureMountedMarkup, iconButtonMarkup, markupSignature, metaMarkup, mountedMarkupMatches,
   refreshImages, setActiveTab, shelfMarkup, toast,
 } from "../ui/ui.js";
@@ -42,9 +42,13 @@ export function libraryDialogThumbs(series, rerender) {
   const thumbs = new Map();
   if (!series.catalogId || series.type === "movie") return thumbs;
   const list = catalogChapterList(series.catalogId, rerender);
-  (list?.chapters || []).forEach((episode) => {
-    thumbs.set(chapterCode(episode.season, episode.episode), { thumbnail: episode.thumbnail || "", name: episode.name || "", released: episode.released || "" });
-  });
+  // The sequential playback list deliberately excludes season zero. Artwork
+  // must use the complete catalog seasons, including saved specials.
+  for (const season of list?.seasons || []) {
+    for (const episode of season.episodes) {
+      thumbs.set(chapterCode(season.season, episode.episode), { thumbnail: episode.thumbnail || "", name: episode.name || "", released: episode.released || "", season: season.season, episode: episode.episode });
+    }
+  }
   return thumbs;
 }
 
@@ -98,9 +102,10 @@ export function libraryDialogChapterMarkup(series, chapter, thumbs, { movie = fa
   const watched = !explicitlyUnwatchedChapter(series, code)
     && (videoProgressComplete(progress) || (!movie && manuallyWatchedChapter(series, code)));
   const ratio = progress && !watched ? Math.min(1, progress.positionMs / progress.durationMs) : 0;
-  const art = catalog?.thumbnail
-    ? `<img src="${escapeHtml(catalog.thumbnail)}" alt="" loading="lazy" decoding="async" data-fallback="wide" data-fallback-title="${escapeHtml(series.title)}" />`
-    : `<img src="${escapeHtml(artworkFallback(series.title, { ratio: "wide", label: movie ? "Movie" : number }))}" alt="" />`;
+  const chapterArt = libraryArtCached(series) || {};
+  const art = chapterArtworkMarkup({ thumbnail: catalog?.thumbnail, imdbId: !movie && catalog ? series.catalogId : "",
+    season: catalog?.season, episode: catalog?.episode, title: series.title, label: movie ? "Movie" : code || number,
+    backdrop: movie ? "" : chapterArt.background, poster: movie ? "" : series.coverUrl || chapterArt.poster });
   const key = `${series.key}|${chapter.key}`;
   const open = libraryDialogView.open.has(key);
   const others = sources.slice(1);

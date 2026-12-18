@@ -11,6 +11,7 @@ const subtle = () => {
   return globalThis.crypto.subtle;
 };
 export const KDF_DEFAULTS = Object.freeze({ name: "PBKDF2-SHA-256", iterations: 600_000 });
+const MAX_KDF_ITERATIONS = 2_000_000;
 const CHECK_TEXT = "lvl-sync passphrase check";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -31,6 +32,20 @@ export function newKdfSettings({ iterations = KDF_DEFAULTS.iterations } = {}) {
   return { name: KDF_DEFAULTS.name, iterations, salt: toBase64(globalThis.crypto.getRandomValues(new Uint8Array(16))) };
 }
 
+export function validateKdf(kdf) {
+  const fail = () => Object.assign(new Error("Unsupported sync encryption settings; update LVL or recover with the original compatible build"), {
+    code: "sync_encryption_settings", status: 409,
+  });
+  if (kdf?.name !== KDF_DEFAULTS.name || !Number.isSafeInteger(kdf.iterations)
+    || kdf.iterations < 100_000 || kdf.iterations > MAX_KDF_ITERATIONS
+    || typeof kdf.salt !== "string" || kdf.salt.length > 88
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(kdf.salt)) throw fail();
+  let salt;
+  try { salt = fromBase64(kdf.salt); } catch { throw fail(); }
+  if (salt.length < 16 || salt.length > 64 || toBase64(salt) !== kdf.salt) throw fail();
+  return salt;
+}
+
 // The key as 32 bytes: kept with this device's sync settings, so a restart doesn't ask for
 // the passphrase again (the passphrase itself is never stored).
 export async function deriveKeyBytes(passphrase, kdf, { existing = false } = {}) {
@@ -40,9 +55,9 @@ export async function deriveKeyBytes(passphrase, kdf, { existing = false } = {})
   // must remain unlockable even if their original phrase predated this check.
   if (!existing && Array.from(normalized).length < 8)
     throw new Error("The sync passphrase must have at least 8 characters");
-  if (kdf?.name !== KDF_DEFAULTS.name || !Number.isInteger(kdf.iterations) || kdf.iterations < 100_000) throw new Error("Unsupported sync encryption settings");
+  const salt = validateKdf(kdf);
   const base = await subtle().importKey("raw", encoder.encode(normalized), "PBKDF2", false, ["deriveBits"]);
-  return new Uint8Array(await subtle().deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: fromBase64(kdf.salt), iterations: kdf.iterations }, base, 256));
+  return new Uint8Array(await subtle().deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: kdf.iterations }, base, 256));
 }
 
 export const importKeyBytes = (bytes) => subtle().importKey("raw", bytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);

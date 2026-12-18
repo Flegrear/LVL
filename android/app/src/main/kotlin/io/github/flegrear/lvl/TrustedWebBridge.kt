@@ -15,7 +15,7 @@ object TrustedWebBridge {
     private const val MESSAGE_LIMIT = 70_100_000
     private val ACTIONS = setOf(
         "playbackState", "enterPictureInPicture", "setFullscreen",
-        "setReaderImmersive", "saveDownload", "downloadFailed", "watchRecovery",
+        "setReaderImmersive", "saveDownload", "downloadFailed", "watchRecovery", "phoneMediaVolume",
     )
 
     fun allowChildFrameNavigation(scheme: String?): Boolean =
@@ -59,6 +59,9 @@ object TrustedWebBridge {
           const api = Object.freeze({
             playbackState: (v) => send('playbackState', [String(v)]),
             watchRecovery: (v) => send('watchRecovery', [String(v)]),
+            phoneMediaVolume: (owner, percent) => {
+              if (Number.isInteger(owner) && Number.isInteger(percent)) send('phoneMediaVolume', [owner, percent]);
+            },
             enterPictureInPicture: () => send('enterPictureInPicture', []),
             setFullscreen: (v) => send('setFullscreen', [Boolean(v)]),
             setReaderImmersive: (v) => send('setReaderImmersive', [Boolean(v)]),

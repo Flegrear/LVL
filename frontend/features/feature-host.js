@@ -49,9 +49,15 @@ function problem(list, message) {
 }
 
 // Returns a list of problems; empty means valid. Tests call this with the real registry.
-export function clientFeatureProblems(features) {
+export function clientFeatureProblems(features, navFeatures = features) {
   const problems = [];
   if (!Array.isArray(features)) return ["CLIENT_FEATURES must be an array"];
+  const navViews = new Set(CORE_NAV_VIEWS);
+  for (const feature of navFeatures || []) {
+    for (const view of feature?.views || []) {
+      if (view?.nav !== false && typeof view?.id === "string") navViews.add(view.id);
+    }
+  }
   const taken = {
     feature: new Set(),
     view: new Set(CORE_VIEWS),
@@ -84,8 +90,8 @@ export function clientFeatureProblems(features) {
       if (view.keepQuery !== undefined && typeof view.keepQuery !== "boolean") problem(problems, `${owner}: view "${view.id}" keepQuery must be true or false`);
       if (view.nav?.after !== undefined && !CORE_NAV_VIEWS.includes(view.nav.after)) problem(problems, `${owner}: view "${view.id}" nav.after must be one of ${CORE_NAV_VIEWS.join(", ")}`);
       if (view.nav?.key !== undefined && (typeof view.nav.key !== "string" || view.nav.key.length > 3)) problem(problems, `${owner}: view "${view.id}" nav.key must be up to 3 characters`);
-      if (view.navHighlight !== undefined && typeof view.navHighlight !== "function" && !CORE_NAV_VIEWS.includes(view.navHighlight)) {
-        problem(problems, `${owner}: view "${view.id}" navHighlight must be a core nav view or a function`);
+      if (view.navHighlight !== undefined && typeof view.navHighlight !== "function" && !navViews.has(view.navHighlight)) {
+        problem(problems, `${owner}: view "${view.id}" navHighlight must be a navigable view or a function`);
       }
     }
     for (const category of feature.homeCategories || []) {
@@ -144,7 +150,7 @@ export function createClientFeatureHost(features = [], { log = console } = {}) {
   // Drop invalid features one by one so a single mistake can't take down the app.
   const accepted = [];
   for (const feature of Array.isArray(features) ? features : []) {
-    const problems = clientFeatureProblems([...accepted, feature]);
+    const problems = clientFeatureProblems([...accepted, feature], features);
     if (problems.length) log.error?.(`Feature ${JSON.stringify(feature?.id)} ignored:`, problems.join("; "));
     else accepted.push(feature);
   }
@@ -158,9 +164,11 @@ export function createClientFeatureHost(features = [], { log = console } = {}) {
   const panels = new Map();
   const mounted = new Set();
   const mounting = new Map();
-  const activated = new Set();
+  const navViews = new Set([...CORE_NAV_VIEWS, ...views.filter(({ view }) => view.nav !== false).map(({ view }) => view.id)]);
   let ctx = {};
   let activeView = "";
+  let activatedView = "";
+  let routeEpoch = 0;
 
   function install(doc, context = {}) {
     ctx = context;
@@ -290,45 +298,53 @@ export function createClientFeatureHost(features = [], { log = console } = {}) {
   }
 
   function showView(view) {
-    for (const { view: entry, feature } of views) {
-      const section = sections.get(entry.id);
-      if (!section) continue;
-      if (entry.id === view) {
-        if (!mounted.has(entry.id) && !mounting.has(entry.id)) {
-          try {
-            const result = entry.mount?.(section, ctx);
-            if (result && typeof result.then === "function") {
-              const pending = Promise.resolve(result).then(
-                () => {
-                  if (mounting.get(entry.id) !== pending) return;
-                  mounting.delete(entry.id);
-                  mounted.add(entry.id);
-                  if (activeView === entry.id) {
-                    activated.add(entry.id);
-                    guarded(log, `${feature.id} activate`, () => entry.activate?.(section, ctx));
-                  }
-                },
-                (error) => {
-                  if (mounting.get(entry.id) !== pending) return;
-                  mounting.delete(entry.id);
-                  log.error?.(`Feature ${feature.id} mount failed:`, error);
-                },
-              );
-              mounting.set(entry.id, pending);
-            } else mounted.add(entry.id);
-          } catch (error) {
-            log.error?.(`Feature ${feature.id} mount failed:`, error);
-          }
-        }
-        if (mounted.has(entry.id)) {
-          activated.add(entry.id);
-          guarded(log, `${feature.id} activate`, () => entry.activate?.(section, ctx));
-        }
-      } else if (activeView === entry.id && activated.delete(entry.id)) {
-        guarded(log, `${feature.id} deactivate`, () => entry.deactivate?.(section, ctx));
-      }
+    const epoch = ++routeEpoch;
+    const selected = views.find(({ view: entry }) => entry.id === view);
+    activeView = selected ? view : "";
+    // Publish the new route and retire the old owner before invoking feature
+    // callbacks. A nested navigation can supersede this transaction.
+    if (activatedView && activatedView !== activeView) {
+      const old = views.find(({ view: entry }) => entry.id === activatedView);
+      activatedView = "";
+      if (old) guarded(log, `${old.feature.id} deactivate`, () => old.view.deactivate?.(sections.get(old.view.id), ctx));
     }
-    activeView = views.some(({ view: entry }) => entry.id === view) ? view : "";
+    if (epoch !== routeEpoch || !selected) return;
+    const { view: entry, feature } = selected;
+    const section = sections.get(entry.id);
+    if (!section) return;
+    const activate = () => {
+      activatedView = entry.id;
+      guarded(log, `${feature.id} activate`, () => entry.activate?.(section, ctx));
+    };
+    if (mounted.has(entry.id)) {
+      // Same-view navigation is an intentional query refresh.
+      activate();
+      return;
+    }
+    if (mounting.has(entry.id)) return;
+    // Claim before calling mount: a synchronous A→B→A redirect must share
+    // the original mount just like an asynchronous one.
+    const owner = {};
+    mounting.set(entry.id, owner);
+    const ready = () => {
+      if (mounting.get(entry.id) !== owner) return;
+      mounting.delete(entry.id);
+      mounted.add(entry.id);
+      // Mount belongs to the installed view, activation to the latest route.
+      if (activeView === entry.id) activate();
+    };
+    const failed = (error) => {
+      if (mounting.get(entry.id) !== owner) return;
+      mounting.delete(entry.id);
+      log.error?.(`Feature ${feature.id} mount failed:`, error);
+    };
+    try {
+      const result = entry.mount?.(section, ctx);
+      if (result && typeof result.then === "function") Promise.resolve(result).then(ready, failed);
+      else ready();
+    } catch (error) {
+      failed(error);
+    }
   }
 
   return Object.freeze({
@@ -338,14 +354,14 @@ export function createClientFeatureHost(features = [], { log = console } = {}) {
     libraryFilterIds: Object.freeze(filters.map(({ filter }) => filter.id)),
     homeCategoryIds: Object.freeze(homes.map(({ category }) => category.id)),
     keepsQuery: (id) => views.some(({ view }) => view.id === id && view.keepQuery === true),
-    // Core nav button to highlight for a feature view without its own button (nav: false).
+    // Nav button to highlight for a feature view without its own button (nav: false).
     navFor(id) {
       const entry = views.find(({ view }) => view.id === id);
       if (!entry?.view.navHighlight) return "";
       const value = typeof entry.view.navHighlight === "function"
         ? guarded(log, `${entry.feature.id} navHighlight`, () => entry.view.navHighlight(ctx), "")
         : entry.view.navHighlight;
-      return CORE_NAV_VIEWS.includes(value) ? value : "";
+      return navViews.has(value) ? value : "";
     },
     // Groups that features add to the Library's "All" view. allGroup(options) is
     // synchronous (from the feature's own cache) and returns
@@ -434,7 +450,7 @@ export function createClientFeatureHost(features = [], { log = console } = {}) {
     },
     handleKey(event) {
       const entry = views.find(({ view }) => view.id === activeView);
-      if (!entry?.view.onKey || !mounted.has(activeView)) return false;
+      if (!entry?.view.onKey || activatedView !== activeView || !mounted.has(activeView)) return false;
       return Boolean(guarded(log, `${entry.feature.id} keys`, () => entry.view.onKey(event, ctx), false));
     },
     run(hook, payload = {}) {

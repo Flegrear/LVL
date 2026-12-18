@@ -135,6 +135,7 @@ export function createUploadMaintenance(folder, options = {}) {
   let timer = null;
   let continuation = null;
   let pending = null;
+  let stopping = null;
   const cursor = { handle: null, dev: null, ino: null };
   const run = () => {
     if (stopped) return Promise.resolve(null);
@@ -162,14 +163,19 @@ export function createUploadMaintenance(folder, options = {}) {
       }
       return run();
     },
-    async stop() {
+    stop() {
+      if (stopping) return stopping;
       stopped = true;
       clearInterval(timer);
       clearTimeout(continuation);
       timer = null;
       continuation = null;
-      await pending?.catch(() => {});
-      await closeUploadSweepCursor(cursor);
+      stopping = (async () => {
+        await pending?.catch(() => {});
+        await closeUploadSweepCursor(cursor);
+        return { drained: true };
+      })();
+      return stopping;
     },
   };
 }

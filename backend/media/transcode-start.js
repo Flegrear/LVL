@@ -447,13 +447,11 @@ export async function probeCopiedSeekOrigin({ source, requestedStartSeconds, exe
     // demuxer's preceding keyframe, enough to decode even with B-frame reorder.
     "-read_intervals", `${requested}%${READ_SPAN}`, "-select_streams", expectedVideo ? String(expectedVideo.index) : "v:0",
     "-show_packets", "-show_frames",
-    // The origin proof only reads the listed clock/identity fields. HEVC HDR
-    // frame side data can exhaust the fixed 16 KiB JSON cap before proof.
-    // Suppress unneeded side-data fields and whitespace, not the actual
-    // packets, decoded frames, timestamps, or existing resource limits.
-    "-show_entries", "stream=index,codec_name,start_time:format=duration,start_time:packet=stream_index,pts_time,flags:frame=stream_index,key_frame,best_effort_timestamp_time"
-      + (expectedVideo?.codec === "hevc" ? ":side_data=" : ""),
-    "-of", expectedVideo?.codec === "hevc" ? "json=compact=1" : "json", source,
+    // Only serialize the clock and stream identity proof. Some callers
+    // cannot supply a codec descriptor; HDR side data can otherwise fill
+    // the fixed output budget before that same proof is evaluated.
+    "-show_entries", "stream=index,codec_name,start_time:format=duration,start_time:packet=stream_index,pts_time,flags:frame=stream_index,key_frame,best_effort_timestamp_time:side_data=",
+    "-of", "json=compact=1", source,
   ];
   return runOwnedCopiedSeekProbe({
     executable, args, signal, spawnFn, timeoutMs: sourceTimeoutMs, maxOutputBytes,

@@ -11,6 +11,7 @@ const applicationEntries = new Set([
 ]);
 // Feature development sources are kept outside the installed application.
 const excludedRoots = ["frontend/learning/", "backend/learning/"];
+export const androidTvLauncherBanner = 'android/app/src/main/res/drawable-xhdpi/lvl_tv_banner.png';
 
 // Individually reviewed Android build and preload inputs. These are checked
 // against the reviewed commit before an APK may be assembled. Unlike the
@@ -23,12 +24,15 @@ export const reviewedAndroidReleaseFiles = Object.freeze([
   'android/app/src/main/kotlin/eu/kanade/tachiyomi/AppModule.kt',
   'android/app/src/main/kotlin/eu/kanade/tachiyomi/network/NetworkHelper.kt',
   'android/app/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareInterceptor.kt',
+  'android/app/src/main/kotlin/io/github/flegrear/lvl/AndroidTvMode.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/AppFiles.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/AppFilesTransaction.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/Downloads.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/LvlApp.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/MainActivity.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/NodeStartupOwnership.kt',
+  'android/app/src/main/kotlin/io/github/flegrear/lvl/PhoneVolumeKeys.kt',
+  'android/app/src/main/kotlin/io/github/flegrear/lvl/PhoneVolumeSteps.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/PlaybackControls.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/ServerService.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/SignInActivity.kt',
@@ -38,6 +42,7 @@ export const reviewedAndroidReleaseFiles = Object.freeze([
   'android/app/src/main/kotlin/io/github/flegrear/lvl/comics/CloudflareSolver.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/comics/ExtensionHost.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/comics/ExtensionLoader.kt',
+  'android/app/src/main/kotlin/io/github/flegrear/lvl/comics/HostResponseDrain.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/comics/PublicOnlyDns.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/comics/VerifyActivity.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/comics/VerifySessionState.kt',
@@ -49,6 +54,7 @@ export const reviewedAndroidReleaseFiles = Object.freeze([
   'android/app/src/main/kotlin/io/github/flegrear/lvl/updates/InstallVersionAttestation.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/updates/ReleaseFeed.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/updates/UpdateBridge.kt',
+  androidTvLauncherBanner,
   'android/app/src/main/res/drawable/ic_lvl_mark.xml',
   'android/app/src/main/res/drawable/ic_stat_lvl.xml',
   'android/app/src/main/res/mipmap-anydpi/ic_launcher.xml',
@@ -68,6 +74,7 @@ export const reviewedAndroidReleaseFiles = Object.freeze([
   'android/tools/native-artifact.mjs',
   'android/tools/release-assets.mjs',
   'android/tools/release-check.mjs',
+  'android/tools/final-release-check.mjs',
   'android/update-apply.mjs',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/comics/SourceOwnership.kt',
   'android/app/src/main/kotlin/io/github/flegrear/lvl/ServerIdentity.kt',
@@ -97,16 +104,29 @@ export function isRunnerTestSourceFile(relativePath) {
 }
 export const requiredRunnerBuildEntries = Object.freeze([...runnerBuildEntries]);
 
+// Both full staging and source patches use these portable runtime boundaries.
+export const isDeveloperSourceFile = name => /(?:^|\/)(?:__tests__|tests?|specs?|fixtures?|devtools|docs|examples|benchmarks|coverage)(?:\/|$)|(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(name);
+export const isPrivateReleaseFile = name => /(?:\.env(?:\.[^/]*)?|\.log|\.db(?:-(?:wal|shm))?|\.sqlite3?(?:-(?:wal|shm))?|\.pem|\.key|\.p12|\.pfx|\.jks|\.keystore|\.bak|\.tmp)$/i.test(name) || /(?:^|\/)local\.properties$/i.test(name);
+export const isBinaryReleaseSource = name => /\.(?:exe|dll|sys|node|msi|msp|msix|appx|bat|cmd|ps1|vbs|wsf|com|scr|so|dylib|jar|zip|7z|rar|tar|tgz|gz)$/i.test(name);
+export function isPortableReleasePath(name) {
+  return typeof name === "string" && name.length > 0 && name.length <= 240 &&
+    !/[\\:\x00-\x1f\x7f<>"|?*]/.test(name) &&
+    name.split("/").every(part => part && !part.startsWith(".") && !/[. ]$/.test(part) &&
+      !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part) &&
+      new TextEncoder().encode(part).length <= 255);
+}
+export function isApplicationSourcePath(name) {
+  return typeof name === "string" && (applicationEntries.has(name) ||
+    applicationRoots.some(prefix => name.startsWith(prefix)));
+}
+
 export function isSetupSourceFile(relativePath) {
   if (typeof relativePath !== "string" || !relativePath) return false;
   const name = relativePath.replaceAll("\\", "/");
-  if (name.startsWith("/") || name.includes(":") || name.includes("\0")) return false;
-  const components = name.split("/");
-  if (components.some((part) => !part || part === "." || part === ".." || part.startsWith("."))) return false;
+  if (!isPortableReleasePath(name)) return false;
   if (excludedRoots.some(prefix => name.startsWith(prefix))) return false;
-  if (/(?:\.env|\.log|\.db|\.db-wal|\.db-shm|\.sqlite|\.sqlite3|\.sqlite3-wal|\.sqlite3-shm|\.pem|\.key|\.p12|\.pfx|\.bak|\.tmp)$/i.test(name)) return false;
-  if (applicationEntries.has(name)) return true;
-  return applicationRoots.some((prefix) => name.startsWith(prefix));
+  if (isPrivateReleaseFile(name) || isDeveloperSourceFile(name) || isBinaryReleaseSource(name)) return false;
+  return isApplicationSourcePath(name);
 }
 
 // Explicitly not allowed: docs/, tests/, devtools/, scripts/, old installer

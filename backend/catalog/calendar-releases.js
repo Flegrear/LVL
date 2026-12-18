@@ -1,6 +1,7 @@
 // Public, read-only release schedules. Times are preserved as instants so the
 // browser can place episodes on the correct day in the viewer's timezone.
 import { tmdbAuth } from "../integrations/tmdb.js";
+import { readBoundedResponse, discardResponseBody } from "../comics/response-body.js";
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86_400_000;
@@ -171,17 +172,27 @@ export function createReleaseCalendarService({
 } = {}) {
   const cache = new Map();
   const familyCache = new Map();
+  // Four complete calendar loads can overlap (including force-refresh
+  // successors). A retired cache entry still owns its producer until settled.
+  const activeLoads = new Set();
   let tvmazeSnapshot = null;
   let tvmazeRequest = null;
   // Keep the credential only in memory for equality checks. Cache keys must
   // never contain a private key, but changing one valid key for another must
   // invalidate requests and coverage made with the previous credential.
   let cachedTmdbCredential;
+  let credentialGeneration = 0;
 
   async function jsonFetch(url, options = {}, timeout = 25_000) {
     const response = await fetchImpl(url, { ...options, signal: AbortSignal.timeout(timeout) });
-    if (!response.ok) throw new Error(`Release provider HTTP ${response.status}`);
-    return response.json();
+    if (!response.ok) {
+      await discardResponseBody(response);
+      throw new Error(`Release provider HTTP ${response.status}`);
+    }
+    // TVmaze's full schedule is much larger than a paginated provider result.
+    const maxBytes = String(url) === String(tvmazeEndpoint) ? 32 * 1024 * 1024 : 8 * 1024 * 1024;
+    const bytes = await readBoundedResponse(response, maxBytes, "Release provider response is too large");
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   }
 
   // Keep a small number of provider requests in flight. A busy month can have
@@ -263,7 +274,7 @@ export function createReleaseCalendarService({
   async function animeFamily(seedIds, force = false) {
     const key = seedIds.join(",");
     const cached = familyCache.get(key);
-    if (!force && cached && now() - cached.at < 15 * 60_000) return cached.promise;
+    if (!force && cached && (cached.pending || now() - cached.at < 15 * 60_000)) return cached.promise;
     const promise = (async () => {
       const origins = new Map(seedIds.map((id) => [id, new Set([id])]));
       const details = new Map();
@@ -314,15 +325,21 @@ export function createReleaseCalendarService({
       });
       return { linkedById, events };
     })();
-    familyCache.set(key, { at: now(), promise });
-    promise.catch(() => { if (familyCache.get(key)?.promise === promise) familyCache.delete(key); });
-    if (familyCache.size > 6) familyCache.delete(familyCache.keys().next().value);
+    const entry = { at: 0, promise, pending: true };
+    familyCache.set(key, entry);
+    void promise.then(() => { entry.pending = false; entry.at = now(); },
+      () => { if (familyCache.get(key) === entry) familyCache.delete(key); });
+    while (familyCache.size > 6) {
+      const settled = [...familyCache].find(([, item]) => !item.pending);
+      if (!settled) break; // activeLoads bounds concurrent family producers.
+      familyCache.delete(settled[0]);
+    }
     return promise;
   }
 
   async function tv(force = false) {
-    if (!force && tvmazeSnapshot && now() - tvmazeSnapshot.at < 6 * 60 * 60_000) return tvmazeSnapshot.events;
     if (!force && tvmazeRequest) return tvmazeRequest;
+    if (!force && tvmazeSnapshot && now() - tvmazeSnapshot.at < 6 * 60 * 60_000) return tvmazeSnapshot.events;
     // A forced refresh supersedes an older request, even when that request is
     // still in flight. Its late completion cannot replace the new snapshot or
     // clear the new request's owner.
@@ -448,16 +465,37 @@ export function createReleaseCalendarService({
       const tmdbKey = scope === "list" ? String(getTmdbKey() || "") : "";
       if (scope === "list" && tmdbKey !== cachedTmdbCredential) {
         cachedTmdbCredential = tmdbKey;
-        cache.clear();
+        credentialGeneration++;
+        for (const [key] of cache) if (key.startsWith("list:")) cache.delete(key);
       }
-      const key = `${scope}:${from}:${to}:${scope === "list" ? Boolean(tmdbAuth(tmdbKey)) : ""}:${scope === "list" ? ids.join(",") : ""}`;
+      const generation = credentialGeneration;
+      const key = `${scope}:${from}:${to}:${scope === "list" ? generation : ""}:${scope === "list" ? ids.join(",") : ""}`;
       const cached = cache.get(key);
-      if (!force && cached && now() - cached.at < 15 * 60_000) return cached.promise;
-      const promise = load(range, ids, force, scope, tmdbKey);
-      cache.set(key, { at: now(), promise });
-      promise.catch(() => { if (cache.get(key)?.promise === promise) cache.delete(key); });
-      if (cache.size > 16) cache.delete(cache.keys().next().value);
-      return promise;
+      if (!force && cached && (cached.pending || now() < cached.expires)) return cached.promise;
+      if (activeLoads.size >= 4)
+        throw Object.assign(new Error("Release calendar is busy. Try again shortly."), { statusCode: 503 });
+      const entry = { expires: 0, promise: null, pending: true };
+      activeLoads.add(entry);
+      entry.promise = Promise.resolve().then(() => load(range, ids, force, scope, tmdbKey)).then(value => {
+        if (scope === "list" && (generation !== credentialGeneration || tmdbKey !== String(getTmdbKey() || "")))
+          throw Object.assign(new Error("Release calendar settings changed. Try again."), { statusCode: 409 });
+        const incomplete = Object.values(value.coverage).some(item => item.status === "partial" || item.status === "unavailable");
+        entry.expires = now() + (incomplete ? 60_000 : 15 * 60_000);
+        return value;
+      }).catch(error => {
+        if (cache.get(key) === entry) cache.delete(key);
+        throw error;
+      }).finally(() => {
+        entry.pending = false;
+        activeLoads.delete(entry);
+      });
+      cache.set(key, entry);
+      while (cache.size > 16) {
+        const settled = [...cache].find(([, item]) => !item.pending);
+        if (!settled) break;
+        cache.delete(settled[0]);
+      }
+      return entry.promise;
     },
   };
 }

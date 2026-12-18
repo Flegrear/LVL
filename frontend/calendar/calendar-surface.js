@@ -2,6 +2,30 @@
 // and hourly grid, and weekday-aligned month cells in LVL's monochrome palette.
 import { artworkFallback, escapeHtml, icon } from "../ui/ui.js";
 
+// Keep decoded poster nodes alive while schedule updates replace their cards.
+// Matching on the original artwork URL also preserves a successfully loaded
+// fallback after the primary image failed.
+export function paintCalendarSurface(root, markup, doc = typeof document === "undefined" ? null : document) {
+  if (!doc?.createElement || !root?.replaceChildren || !root.querySelectorAll) {
+    root.innerHTML = markup;
+    return;
+  }
+  const template = doc.createElement("template");
+  template.innerHTML = markup;
+  const imageKey = (img) => `${img.dataset.calendarImageKey}\0${img.dataset.calendarImageSource}\0${img.parentElement?.className || ""}`;
+  const oldImages = new Map();
+  for (const img of root.querySelectorAll("img[data-calendar-image-key]")) {
+    const key = imageKey(img);
+    if (!oldImages.has(key)) oldImages.set(key, []);
+    oldImages.get(key).push(img);
+  }
+  for (const img of template.content.querySelectorAll("img[data-calendar-image-key]")) {
+    const previous = oldImages.get(imageKey(img))?.shift();
+    if (previous) img.replaceWith(previous);
+  }
+  root.replaceChildren(template.content);
+}
+
 const key = (value) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
 const fromKey = (value) => {
   const [year, month, day] = value.split("-").map(Number);
@@ -41,41 +65,35 @@ function agendaItem(event, selected) {
   </div>`;
 }
 
-function dayStrip(anchor, today, dayCounts) {
-  const start = monday(anchor);
-  return `<nav class="calendar-date-strip" aria-label="Choose a release date">
-    ${Array.from({ length: 14 }, (_, i) => {
-      const date = plusDays(start, i);
-      const dateKey = key(date);
-      const selected = key(anchor) === dateKey;
-      const current = key(today) === dateKey;
-      return `<button type="button" data-calendar-date="${dateKey}" class="${selected ? "is-selected" : ""}${current ? " is-today" : ""}" aria-pressed="${selected}" aria-label="${escapeHtml(format(date, { weekday: "long", month: "long", day: "numeric" }))}, ${countLabel(dayCounts.get(dateKey) || 0)}">
-        <span>${escapeHtml(format(date, { weekday: "short" }))}</span><strong>${date.getDate()}</strong><i aria-hidden="true" class="${current ? "is-today" : dayCounts.get(dateKey) ? "has-releases" : ""}"></i>
-      </button>`;
-    }).join("")}
-  </nav>`;
+function byReleaseDate(events) {
+  const byDate = new Map();
+  for (const event of events) {
+    if (!byDate.has(event.date)) byDate.set(event.date, []);
+    byDate.get(event.date).push(event);
+  }
+  return byDate;
 }
 
-function eventBuckets(events, dateKey) {
+function timedHours(events) {
   const hours = new Map();
-  let untimed = 0;
   for (const event of events) {
-    if (event.date !== dateKey) continue;
     const hour = localHour(event);
-    if (hour === null) { untimed++; continue; }
+    if (hour === null) continue;
     if (!hours.has(hour)) hours.set(hour, []);
     hours.get(hour).push(event);
   }
-  return { hours, untimed };
+  return hours;
 }
 
-function timedColumns(events, dates, today) {
+const dateLabels = () => new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" });
+
+function timedColumns(byDate, dates, today) {
   return `<div class="calendar-time-grid${dates.length > 1 ? " is-week" : ""}" style="--calendar-columns:${dates.length}">
     <div class="calendar-time-axis" aria-hidden="true">${Array.from({ length: 24 }, (_, h) =>
       `<span style="top:${h * 60}px">${String(h).padStart(2, "0")}:00</span>`).join("")}</div>
     <div class="calendar-time-columns">${dates.map((date) => {
       const dateKey = key(date);
-      const { hours } = eventBuckets(events, dateKey);
+      const hours = timedHours(byDate.get(dateKey) || []);
       const nowLine = key(today) === dateKey
         ? `<span class="calendar-now-line" aria-hidden="true" style="top:${today.getHours() * 60 + today.getMinutes()}px"><i></i></span>` : "";
       return `<div class="calendar-time-column${dateKey === key(today) ? " is-today" : ""}">
@@ -95,42 +113,15 @@ function timedColumns(events, dates, today) {
   </div>`;
 }
 
-function dayView(events, anchor, today, selected, agendaLimit, hourFocus, releaseState, panelWidth) {
-  const dateKey = key(anchor);
-  const dayEvents = events.filter((event) => event.date === dateKey);
-  const agenda = hourFocus === ""
-    ? dayEvents : dayEvents.filter((event) => hourFocus === "unknown"
-      ? !event.timestamp : localHour(event) === Number(hourFocus));
-  const untimed = dayEvents.filter((event) => !event.timestamp).length;
-  const label = format(anchor, { month: "long", day: "numeric" });
-  return `<div class="calendar-day-layout">
-    <aside class="calendar-quest-panel" aria-label="Releases on ${escapeHtml(label)}">
-      <header class="calendar-quest-head">
-        <div><h3>${escapeHtml(label)}</h3><p>${countLabel(agenda.length)}${hourFocus === "" ? " scheduled" : " at the selected time"}</p></div>
-        <span class="calendar-quest-count">${dayEvents.length}</span>
-      </header>
-      ${hourFocus !== "" ? `<div class="calendar-agenda-filter"><span>${hourFocus === "unknown" ? "No confirmed time" : `${String(hourFocus).padStart(2, "0")}:00`}</span><button type="button" data-calendar-clear-hour>All times</button></div>` : ""}
-      <div class="calendar-agenda-list">
-        ${agenda.length ? agenda.slice(0, agendaLimit).map((event) => agendaItem(event, selected)).join("")
-          : `<div class="calendar-day-empty">${icon("clock")}<span>${releaseState === "loading" ? "Loading release schedules…" : "No releases scheduled"}</span><small>Choose another date or filter.</small></div>`}
-        ${agenda.length > agendaLimit ? `<button type="button" data-calendar-more class="calendar-load-more">Show more releases (${agenda.length - agendaLimit} remaining)</button>` : ""}
-      </div>
-    </aside>
-    <button type="button" class="calendar-panel-resizer" data-calendar-resize role="separator" aria-orientation="vertical" aria-label="Resize release list" aria-valuemin="240" aria-valuemax="520" aria-valuenow="${panelWidth}" title="Drag to resize release list"></button>
-    <section class="calendar-timeline-pane" aria-label="Hourly release schedule">
-      ${untimed ? `<div class="calendar-untimed"><span>${untimed} release${untimed === 1 ? "" : "s"} without a confirmed hour</span><button type="button" data-calendar-hour="${dateKey}:unknown">View</button></div>` : ""}
-      <div class="calendar-timeline-scroll">${timedColumns(dayEvents, [anchor], today)}</div>
-      ${dayEvents.every((event) => !event.timestamp) ? `<div class="calendar-grid-hint">${releaseState === "loading" ? "Loading timed releases…" : untimed ? "Release hours are unconfirmed. See the release list on the left." : "No timed releases scheduled for this day."}</div>` : ""}
-    </section>
-  </div>`;
-}
-
 function weekView(events, anchor, today, selectedDay, selected, agendaLimit, hourFocus, releaseState, panelWidth) {
   const start = monday(anchor);
   const dates = Array.from({ length: 7 }, (_, i) => plusDays(start, i));
   const weekKeys = new Set(dates.map(key));
   const focusDate = weekKeys.has(selectedDay) ? selectedDay : key(anchor);
-  const dayEvents = events.filter((event) => event.date === focusDate);
+  const byDate = byReleaseDate(events);
+  const dayEvents = byDate.get(focusDate) || [];
+  const fullDate = dateLabels();
+  const weekday = new Intl.DateTimeFormat(undefined, { weekday: "short" });
   const agenda = hourFocus === "" ? dayEvents : dayEvents.filter((event) => hourFocus === "unknown"
     ? !event.timestamp : localHour(event) === Number(hourFocus));
   const label = format(fromKey(focusDate), { weekday: "short", month: "short", day: "numeric" });
@@ -148,36 +139,32 @@ function weekView(events, anchor, today, selectedDay, selected, agendaLimit, hou
     <section class="calendar-week-view" aria-label="Weekly release schedule">
     <div class="calendar-week-headers"><span></span>${dates.map((date) => {
       const dateKey = key(date);
-      const count = events.filter((event) => event.date === dateKey).length;
-      return `<button type="button" data-calendar-date="${dateKey}" class="${dateKey === focusDate ? "is-selected" : ""}${dateKey === key(today) ? " is-today" : ""}" aria-label="Select ${escapeHtml(format(date, { weekday: "long", month: "long", day: "numeric" }))}">
-        <small>${escapeHtml(format(date, { weekday: "short" }))}</small><strong>${date.getDate()}</strong><i>${count ? countLabel(count) : ""}</i>
+      const count = byDate.get(dateKey)?.length || 0;
+      return `<button type="button" data-calendar-date="${dateKey}" class="${dateKey === focusDate ? "is-selected" : ""}${dateKey === key(today) ? " is-today" : ""}" aria-label="Select ${escapeHtml(fullDate.format(date))}">
+        <small>${escapeHtml(weekday.format(date))}</small><strong>${date.getDate()}</strong><i>${count ? countLabel(count) : ""}</i>
       </button>`;
     }).join("")}</div>
     <div class="calendar-week-untimed">${dates.map((date) => {
       const dateKey = key(date);
-      const rows = events.filter((event) => event.date === dateKey && !event.timestamp);
+      const rows = (byDate.get(dateKey) || []).filter((event) => !event.timestamp);
       return `<div class="calendar-week-untimed-day">${rows.slice(0, 2).map((event) =>
         `<button type="button" data-calendar-event="${escapeHtml(event.id)}" aria-label="${escapeHtml(`${event.title} - ${event.code || "Premiere"} - Time TBA`)}"><span class="calendar-week-untimed-art">${poster(event)}</span><span class="calendar-week-untimed-copy"><strong>${escapeHtml(event.title)}</strong><small>${escapeHtml(event.code || "Premiere")}</small></span></button>`).join("")}
         ${rows.length > 2 ? `<button type="button" class="calendar-week-untimed-more" data-calendar-hour="${dateKey}:unknown">+${rows.length - 2} more</button>` : ""}
       </div>`;
     }).join("")}</div>
-    <div class="calendar-timeline-scroll">${timedColumns(events, dates, today)}</div>
+    <div class="calendar-timeline-scroll">${timedColumns(byDate, dates, today)}</div>
     </section>
   </div>`;
 }
 
-function monthView(events, month, anchor, today, compact = false) {
+function monthView(events, month, today) {
   const start = monday(new Date(month.getFullYear(), month.getMonth(), 1, 12));
   const endOfMonth = new Date(month.getFullYear(), month.getMonth() + 1, 0, 12);
   const last = plusDays(endOfMonth, (7 - endOfMonth.getDay()) % 7);
   const count = Math.round((last - start) / 86400000) + 1;
-  const byDate = new Map();
-  for (const event of events) {
-    if (!byDate.has(event.date)) byDate.set(event.date, []);
-    byDate.get(event.date).push(event);
-  }
-  return `<div class="calendar-month-view${compact ? " is-compact" : ""}">
-    ${compact ? `<h3>${escapeHtml(format(month, { month: "long", year: "numeric" }))}</h3>` : ""}
+  const byDate = byReleaseDate(events);
+  const fullDate = dateLabels();
+  return `<div class="calendar-month-view">
     <div class="calendar-month-weekdays">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((name) => `<span>${name}</span>`).join("")}</div>
     <div class="calendar-month-cells" style="--calendar-weeks:${count / 7}">${Array.from({ length: count }, (_, i) => {
       const date = plusDays(start, i);
@@ -185,16 +172,16 @@ function monthView(events, month, anchor, today, compact = false) {
       const rows = byDate.get(dateKey) || [];
       const outside = date.getMonth() !== month.getMonth();
       // Two large posters plus a visible +N affordance fit even in dense weeks.
-      const limit = compact ? 0 : 2;
-      return `<div class="calendar-month-cell${outside ? " is-outside" : ""}${dateKey === key(anchor) ? " is-selected" : ""}">
+      const limit = 2;
+      return `<div class="calendar-month-cell${outside ? " is-outside" : ""}${dateKey === key(month) ? " is-selected" : ""}">
         <div class="calendar-month-cell-head">
-          <button type="button" data-calendar-date="${dateKey}" class="${dateKey === key(today) ? "is-today" : ""}" aria-label="Select ${escapeHtml(format(date, { weekday: "long", month: "long", day: "numeric" }))}, ${countLabel(rows.length)}">${date.getDate()}</button>
-          ${rows.length ? `<button type="button" class="calendar-month-open" data-calendar-open-day="${dateKey}" title="Open week schedule">${compact ? rows.length : icon("chevron-right")}</button>` : ""}
+          <button type="button" data-calendar-date="${dateKey}" class="${dateKey === key(today) ? "is-today" : ""}" aria-label="Select ${escapeHtml(fullDate.format(date))}, ${countLabel(rows.length)}">${date.getDate()}</button>
+          ${rows.length ? `<button type="button" class="calendar-month-open" data-calendar-open-day="${dateKey}" title="Open week schedule">${icon("chevron-right")}</button>` : ""}
         </div>
-        ${limit ? `<div class="calendar-month-events">${rows.slice(0, limit).map((event) =>
+        <div class="calendar-month-events">${rows.slice(0, limit).map((event) =>
           `<button type="button" data-calendar-event="${escapeHtml(event.id)}" aria-label="${escapeHtml(`${event.title} - ${event.code || "Premiere"}`)}"><span class="calendar-month-event-art">${poster(event)}</span><span class="calendar-month-event-copy"><strong>${escapeHtml(event.title)}</strong><small>${escapeHtml(event.code || "Premiere")}${event.episodeTitle ? ` - ${escapeHtml(event.episodeTitle)}` : ""}</small></span></button>`).join("")}
           ${rows.length > limit ? `<button type="button" class="calendar-month-more" data-calendar-open-day="${dateKey}">+${rows.length - limit} more</button>` : ""}
-        </div>` : `<div class="calendar-mini-dots">${rows.length ? `<i></i>` : ""}</div>`}
+        </div>
       </div>`;
     }).join("")}</div>
   </div>`;
@@ -212,7 +199,7 @@ function releaseDetails(event, sourceDetail = null, sourceAvailable = false) {
 }
 
 export function renderCalendarSurface({
-  mode, anchor, today, type, scope = "list", events, selected, agendaLimit,
+  mode, anchor, today, type, events, selected, agendaLimit,
   hourFocus, coverage, releaseState, releaseUpdatedAt, libraryPending,
   indexedSeriesCount, trackedSeriesCount, savedTitleCount = 0, panelWidth = 340, selectedDay = key(anchor),
   sourceDetail = null, sourceAvailable = false,
@@ -220,7 +207,8 @@ export function renderCalendarSurface({
   const selectedEvent = events.find((event) => event.id === selected);
   // The month grid includes dates from adjacent months for complete weeks.
   // Keep those cards accessible, but don't call them this month's releases.
-  const count = mode === "month" ? events.filter((event) => event.date?.slice(0, 7) === key(anchor).slice(0, 7)).length
+  const yearMonth = key(anchor).slice(0, 7);
+  const count = mode === "month" ? events.filter((event) => event.date?.slice(0, 7) === yearMonth).length
     : events.length;
   const dateLabel = mode === "week" ? `Week of ${format(monday(anchor), { month: "short", day: "numeric", year: "numeric" })}`
     : format(anchor, { month: "long", year: "numeric" });
@@ -256,7 +244,7 @@ export function renderCalendarSurface({
     </div>
     <div class="calendar-workspace">
       ${mode === "week" ? weekView(events, anchor, today, selectedDay, selected, agendaLimit, hourFocus, releaseState, panelWidth)
-        : monthView(events, anchor, anchor, today)}
+        : monthView(events, anchor, today)}
       ${releaseDetails(selectedEvent, sourceDetail, sourceAvailable)}
     </div>
     <footer class="calendar-status-line" role="status"><span>${escapeHtml(statusLabel)}${libraryPending ? ` - Loaded ${indexedSeriesCount}/${trackedSeriesCount} saved shows` : ""}${releaseUpdatedAt ? ` - Updated ${escapeHtml(format(new Date(releaseUpdatedAt), { hour: "2-digit", minute: "2-digit" }))}` : ""}</span><span>Hover an episode to check torrent sources and reported peers.</span></footer>

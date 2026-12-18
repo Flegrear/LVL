@@ -364,6 +364,35 @@ export function createChapterReadSummaryController(state, fetchSummary, repaint 
   return { apply, load };
 }
 
+const chapterRowKey = (item) => `${item.chapter}\n${item.volume ?? ""}`;
+
+// Refresh as one snapshot whenever the available rows or units change.
+// Raw chapter identity is intentional: do not merge provider labels here.
+function indexChapterRows(items, units) {
+  const counts = new Map();
+  const byKey = new Map();
+  const byChapter = new Map();
+  for (const item of items) {
+    counts.set(item.chapter, (counts.get(item.chapter) || 0) + 1);
+    const key = chapterRowKey(item);
+    if (!byKey.has(key)) byKey.set(key, item);
+  }
+  for (const unit of units) {
+    if (!byChapter.has(unit.chapter)) byChapter.set(unit.chapter, []);
+    byChapter.get(unit.chapter).push(unit);
+  }
+  const duplicated = chapter => counts.get(chapter) > 1;
+  const unitsFor = (item) => {
+    const matches = byChapter.get(item.chapter) || [];
+    if (matches.length <= 1 && !duplicated(item.chapter)) return matches;
+    const volume = String(item.volume ?? "");
+    const exact = matches.filter(unit => String(unit.volume ?? "") === volume);
+    // Missing volume metadata is safe only for unique chapter numbers.
+    return exact.length ? exact : duplicated(item.chapter) ? [] : matches;
+  };
+  return { byKey, duplicated, unitsFor };
+}
+
 // options: { workId, comic, index, files, langs, head (element for the note and tools; else a heading is drawn),
 //   onRead(readerId, page, chapter), onChooseSources() }
 export function mountChapterList(container, options) {
@@ -394,7 +423,15 @@ export function mountChapterList(container, options) {
   };
   const inRange = (first, last, value) => first != null && value != null
     && Number(value) >= Number(first) && Number(value) <= Number(last || first);
-  const duplicated = (chapter) => all.filter((item) => item.chapter === chapter).length > 1;
+  let rowIndex = indexChapterRows(all, state.units);
+  const replaceRows = (items, units = state.units) => {
+    rowIndex = indexChapterRows(items, units);
+    state.units = units;
+    all = items;
+    volumeCount = countVolumes();
+  };
+  const duplicated = (chapter) => rowIndex.duplicated(chapter);
+  const unitsFor = (item) => rowIndex.unitsFor(item);
   const onDisk = (item) => files.some((file) => {
     if (file.chapter) {
       if (!inRange(file.chapter, file.chapterEnd, item.chapter)) return false;
@@ -410,20 +447,10 @@ export function mountChapterList(container, options) {
   const scope = head || container;
   const body = container.querySelector(".comic-chapter-body");
 
-  function list() {
-    return chapterPresentation(all, { grouped: grouped(), descending: state.sort === "desc" }).flatMap((group) => group.items);
+  function presentation() {
+    return chapterPresentation(all, { grouped: grouped(), descending: state.sort === "desc" });
   }
 
-  const keyOf = (item) => `${item.chapter}\n${item.volume ?? ""}`;
-  const unitsFor = (item) => {
-    const matches = state.units.filter((unit) => unit.chapter === item.chapter);
-    const volume = String(item.volume ?? "");
-    const exact = matches.filter((unit) => String(unit.volume ?? "") === volume);
-    // A source missing volume metadata maps to the row only when the chapter
-    // number appears once. Duplicated chapter labels need explicit volumes.
-    const ambiguous = all.filter((candidate) => candidate.chapter === item.chapter).length > 1;
-    return exact.length ? exact : ambiguous ? [] : matches;
-  };
   const chapterRead = (item) => {
     if (!state.readConfirmed) return null;
     const ambiguous = duplicated(item.chapter);
@@ -439,7 +466,7 @@ export function mountChapterList(container, options) {
 
   function paint() {
     if (!isCurrentMount()) return;
-    const items = list();
+    const groups = presentation();
     const readCount = state.readConfirmed ? all.filter(chapterRead).length : 0;
     scope.querySelector("[data-chapter-note]").innerHTML = escapeHtml(t("{count} chapters", { count: all.length }))
       + (volumeCount ? `<span>${escapeHtml(t("{count} volumes", { count: volumeCount }))}</span>` : "")
@@ -453,17 +480,11 @@ export function mountChapterList(container, options) {
       if (counter) counter.textContent = t("{count} selected", { count: state.selected.size });
       for (const button of toolbar.querySelectorAll("[data-chapter-mark]")) button.disabled = !state.selected.size || state.saving;
     }
-    // Explicit flat mode never makes volume headings, even when metadata has
-    // conflicting or missing numbers. Desktop retains its previous grouping.
-    // 'items' is already ordered. Re-sorting it here forced flat lists back to
-    // ascending every time the title bar requested descending order.
-    const groups = grouped() ? chapterPresentation(items, { grouped: true })
-      : [{ key: "", volume: null, title: "", items }];
     let budget = state.shown;
     let hidden = 0;
     const rows = groups.map((group) => {
       const collapsed = grouped() && isCollapsed(group.key);
-      const read = group.items.filter(isRead).length;
+      const read = grouped() && volumeCount ? group.items.filter(isRead).length : 0;
       const heading = grouped() && volumeCount ? `<li class="comic-volume-head"><button type="button" data-volume-toggle="${escapeHtml(group.key)}" aria-expanded="${!collapsed}">${icon("chevron-down")}`
         + `<span class="comic-volume-head__name">${escapeHtml(group.volume ? t("Volume {number}", { number: group.volume }) : t("Not in a volume yet"))}</span>`
         + (group.title ? `<span class="comic-source__meta">${escapeHtml(group.title)}</span>` : "")
@@ -481,7 +502,7 @@ export function mountChapterList(container, options) {
             ?? 0)
           : (duplicated(item.chapter) ? 0 : state.available[item.chapter] || 0);
         return chapterRowMarkup(item, { read: isRead(item), readPending: state.readPending, available: sourceCount + (local ? 1 : 0), onDisk: local, flat: !grouped(),
-          selecting: state.selecting, selectable: unitsFor(item).length > 0, selected: state.selected.has(keyOf(item)), key: keyOf(item), compactAndroid });
+          selecting: state.selecting, selectable: unitsFor(item).length > 0, selected: state.selected.has(chapterRowKey(item)), key: chapterRowKey(item), compactAndroid });
       }).join("");
     }).join("");
     const status = state.availabilityError || state.failedSources.length
@@ -587,14 +608,14 @@ export function mountChapterList(container, options) {
     }
     if (event.target.closest("[data-chapter-select-shown]")) {
       for (const row of body.querySelectorAll(".comic-chapter-row[data-chapter-key]")) {
-        const item = all.find((candidate) => keyOf(candidate) === row.dataset.chapterKey);
-        if (item && unitsFor(item).length) state.selected.add(keyOf(item));
+        const item = rowIndex.byKey.get(row.dataset.chapterKey);
+        if (item && unitsFor(item).length) state.selected.add(chapterRowKey(item));
       }
       return paint();
     }
     const mark = event.target.closest("[data-chapter-mark]");
     if (mark && state.selected.size && !state.saving) {
-      const ids = [...new Set(all.filter((item) => state.selected.has(keyOf(item))).flatMap((item) => unitsFor(item).map((unit) => unit.id)))];
+      const ids = [...new Set(all.filter((item) => state.selected.has(chapterRowKey(item))).flatMap((item) => unitsFor(item).map((unit) => unit.id)))];
       if (await markUnits(ids, mark.dataset.chapterMark === "read")) {
         state.selected.clear();
         state.selecting = false;
@@ -615,7 +636,7 @@ export function mountChapterList(container, options) {
   };
   mountOwner.signal.addEventListener("abort", cancelPress, { once: true });
   const startSelection = (key) => {
-    const item = all.find((candidate) => keyOf(candidate) === key);
+    const item = rowIndex.byKey.get(key);
     if (!item || state.saving) return;
     state.selecting = true;
     state.selected.clear();
@@ -672,7 +693,7 @@ export function mountChapterList(container, options) {
     if (event.target.closest("[data-comic-select-chapter]")) {
       const key = row.dataset.chapterKey;
       if (state.selected.has(key)) state.selected.delete(key);
-      else if (unitsFor(all.find((item) => keyOf(item) === key) || {}).length) state.selected.add(key);
+      else if (unitsFor(rowIndex.byKey.get(key) || {}).length) state.selected.add(key);
       return paint();
     }
     const read = event.target.closest("[data-comic-open-chapter]");
@@ -703,15 +724,14 @@ export function mountChapterList(container, options) {
       state.failedSources = (result.sources || []).filter((source) => source.error).map((source) => source.name || source.sourceId || t("Source")).slice(0, 8);
       state.available = result.counts || {};
       state.availableByUnit = result.countsByUnit || null;
-      all = annotateMissingSourceChapters(mergeSourceChapters(indexItems, result.chapters || []), result);
-      state.units = result.units || [];
-      volumeCount = countVolumes();
+      const items = mergeSourceChapters(indexItems, result.chapters || []);
+      replaceRows(annotateMissingSourceChapters(items, result), result.units || []);
       if (container.isConnected && isCurrentMount()) paint();
       return { ok: true, chapters: all.length, failedSources: [...state.failedSources] };
     } catch (error) {
       if (request !== availabilityRequest || !isCurrentMount()) return { ok: false, superseded: true };
       state.availabilityError = String(error?.message || t("Couldn't load chapters."));
-      all = all.filter(item => !item.inferredMissing).map(item => ({ ...item, missingSources: [] }));
+      replaceRows(all.filter(item => !item.inferredMissing).map(item => ({ ...item, missingSources: [] })));
       if (container.isConnected && isCurrentMount()) paint();
       return { ok: false, error: state.availabilityError };
     }
@@ -750,7 +770,7 @@ export function mountChapterList(container, options) {
       if (!target) return;
       const key = target?.volume ?? "";
       if (grouped() && isCollapsed(key)) setVolumeOpen(key, true);
-      const at = list().filter((item) => !grouped() || !isCollapsed(item.volume ?? ""))
+      const at = presentation().flatMap(group => group.items).filter((item) => !grouped() || !isCollapsed(item.volume ?? ""))
         .findIndex((item) => item.chapter === target.chapter && String(item.volume ?? "") === String(target.volume ?? ""));
       if (at >= state.shown) state.shown = at + 1;
       paint();

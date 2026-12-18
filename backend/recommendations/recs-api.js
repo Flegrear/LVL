@@ -18,10 +18,10 @@ export async function handleRecsApi(req, res, url) {
   }
   if (pathname === "/api/recs/refresh") {
     if (req.method !== "POST") return methodNotAllowed(res, ["POST"]);
-    const running = recs.status().running;
+    const { promise, alreadyRunning } = recs.requestRefresh();
     // Answers right away; the page polls /api/recs while the refresh runs.
-    recs.refresh({ trigger: "manual" }).catch((error) => console.warn("Recommendations refresh failed:", error.message));
-    json(res, 202, { ...recs.overview(), alreadyRunning: Boolean(running) });
+    promise.catch((error) => console.warn("Recommendations refresh failed:", error.message));
+    json(res, 202, { ...recs.overview(), alreadyRunning });
     return true;
   }
   if (pathname === "/api/recs/settings") return post((body) => recs.updateSettings({ mode: body.mode, intervalDays: body.intervalDays }));

@@ -5,7 +5,9 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assertFileInventory, assertReleaseVersion, checkedJson, hashFile, listOrdinaryFiles,
-  readVersionIdentity, verifyReviewedInputs } from '../scripts/release-provenance.mjs';
+  readVersionIdentity, verifyReviewedInputs, assertUnlinkedPath } from '../scripts/release-provenance.mjs';
+import { isApplicationSourcePath, isSetupSourceFile, isPrivateReleaseFile } from '../scripts/release-inputs.mjs';
+import { verifyRunnerReceipt } from '../ext-runner/build.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -30,7 +32,7 @@ const mustExist = [
 ];
 
 const forbiddenTop = new Set([
-  '.git', 'docs', 'devtools', 'tests', 'scripts', 'installer', 'data', '.cos-subagent',
+  '.git', 'docs', 'devtools', 'tests', 'scripts', 'installer', 'data', '.cos-subagent', 'examples',
   'package-lock.json', 'node_modules-source', 'learning', 'frontend/learning', 'backend/learning',
 ]);
 const privateFile = /(?:\.sqlite(?:3)?(?:-(?:shm|wal))?|\.db(?:-(?:shm|wal))?|\.log|\.pem|\.p12|\.pfx)$/i;
@@ -60,19 +62,21 @@ export function validatePayload(payload, { checkRuntime = false, candidateVersio
   const files = walk(root, root);
   for (const relative of mustExist) assert.ok(files.includes(relative), `Missing installer payload input: ${relative}`);
   for (const relative of files) {
+    assert.ok(!/^examples\//i.test(relative), `Source-only example in installer payload: ${relative}`);
     if (relative.startsWith('node_modules/')) {
       const segments = relative.split('/');
       const file = segments.at(-1);
       assert.ok(!segments.slice(2, -1).some((segment) => dependencyDevelopmentDir.has(segment.toLowerCase())),
         `Developer-only npm dependency directory in setup: ${relative}`);
       assert.ok(!dependencyTestFile.test(file), `Dependency test file in setup: ${relative}`);
-      assert.ok(!privateFile.test(relative), `Private dependency file in setup: ${relative}`);
+      assert.ok(!privateFile.test(relative) && !isPrivateReleaseFile(relative), `Private dependency file in setup: ${relative}`);
       assert.ok(!dependencyDocumentation.test(file) || licenceFile.test(file), `Dependency documentation or typings in setup: ${relative}`);
       const prebuild = segments.indexOf('prebuilds');
       assert.ok(prebuild < 0 || segments[prebuild + 1] === 'win32-x64', `Native build for another platform in setup: ${relative}`);
       continue;
     }
-    assert.ok(!privateFile.test(relative), `Private payload file: ${relative}`);
+    assert.ok(!privateFile.test(relative) && !isPrivateReleaseFile(relative), `Private payload file: ${relative}`);
+    if (isApplicationSourcePath(relative)) assert.ok(isSetupSourceFile(relative), `Unapproved installed source: ${relative}`);
     assert.ok(!relative.startsWith('.'), `Dotfile in payload: ${relative}`);
   }
   assert.equal(fs.readFileSync(path.join(root, 'LVL.exe')).toString('ascii', 0, 2), 'MZ', 'Launcher must be a Windows PE executable');
@@ -109,6 +113,9 @@ export function validatePayload(payload, { checkRuntime = false, candidateVersio
         throw new Error(`Installer staged app source differs from reviewed commit: ${relative}`);
       }
     }
+    for (const relative of files.filter(isApplicationSourcePath)) {
+      if (!expected.appFiles.includes(relative)) throw new Error(`Unexpected installed source in reviewed payload: ${relative}`);
+    }
     sourceProof = { reviewedCommit, sourceInputs: expected.inputs, payload: listOrdinaryFiles(root) };
   }
   if (checkRuntime) {
@@ -136,8 +143,39 @@ export function recheckReleasePayload(payload, receiptFile, { reviewedCommit, ca
       receipt.reviewedCommit !== reviewedCommit || receipt.candidateVersion !== candidateVersion) {
     throw new Error('Windows post-compilation release receipt identity mismatch');
   }
-  assertFileInventory(path.resolve(payload), receipt.generatedPayload);
+  const inventory = assertFileInventory(path.resolve(payload), receipt.generatedPayload);
+  if (inventory.some(item => /^examples\//i.test(item.path)))
+    throw new Error('Source-only example in extracted installer payload');
   return { reviewedCommit, candidateVersion, generatedFiles: receipt.generatedPayload.length };
+}
+
+function ordinaryHash(file) {
+  assertUnlinkedPath(file);
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0) throw new Error(`Invalid artifact input: ${file}`);
+  return { bytes: stat.size, sha256: hashFile(file) };
+}
+
+// Receipt created after compilation and before the public checksum is emitted.
+// Compiler identity is recorded; the independent extractor verifies the final
+// installer payload against the already-reviewed staging receipt.
+export function recordFinalInstaller({ installer, payload, payloadReceipt, compiler, reviewedCommit, candidateVersion }) {
+  recheckReleasePayload(payload, payloadReceipt, { reviewedCommit, candidateVersion });
+  return { schemaVersion: 1, kind: 'lvl-windows-final-installer', reviewedCommit, candidateVersion,
+    installer: ordinaryHash(installer), compiler: ordinaryHash(compiler),
+    payloadReceiptSha256: ordinaryHash(payloadReceipt).sha256,
+    hostNode: process.version };
+}
+
+export function verifyExtractedInstaller({ installer, extracted, payloadReceipt, artifactReceipt, reviewedCommit, candidateVersion }) {
+  const receipt = typeof artifactReceipt === 'string' ? checkedJson(artifactReceipt) : artifactReceipt;
+  const identity = ordinaryHash(installer);
+  if (receipt?.schemaVersion !== 1 || receipt.kind !== 'lvl-windows-final-installer' ||
+      receipt.reviewedCommit !== reviewedCommit || receipt.candidateVersion !== candidateVersion ||
+      receipt.installer?.bytes !== identity.bytes || receipt.installer?.sha256 !== identity.sha256 ||
+      receipt.payloadReceiptSha256 !== ordinaryHash(payloadReceipt).sha256)
+    throw new Error('Final Windows installer or receipt identity mismatch');
+  return recheckReleasePayload(extracted, payloadReceipt, { reviewedCommit, candidateVersion });
 }
 
 // The bundled runner is Eclipse Temurin 21 (its licence allows shipping the jlink
@@ -161,6 +199,28 @@ function checkRunner(root) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (['--record-final-installer', '--verify-extracted-installer'].includes(process.argv[2])) {
+    const record = process.argv[2] === '--record-final-installer';
+    const [installer, payload, payloadReceipt, artifactReceipt, compilerOrCommit, commitOrVersion, version] = process.argv.slice(3);
+    if ((record && process.argv.length !== 10) || (!record && process.argv.length !== 9))
+      throw new Error('Final installer receipt requires installer, payload/extracted root, payload receipt, artifact receipt, [compiler for record], reviewed commit and version');
+    if (record) {
+      const proof = recordFinalInstaller({ installer, payload, payloadReceipt, compiler: compilerOrCommit,
+        reviewedCommit: commitOrVersion, candidateVersion: version });
+      assertUnlinkedPath(artifactReceipt);
+      fs.writeFileSync(artifactReceipt, JSON.stringify(proof, null, 2) + '\n', { flag: 'wx' });
+      console.log(JSON.stringify(proof));
+    } else console.log(JSON.stringify(verifyExtractedInstaller({ installer, extracted: payload,
+      payloadReceipt, artifactReceipt, reviewedCommit: compilerOrCommit, candidateVersion: commitOrVersion })));
+    process.exit(0);
+  }
+  if (process.argv[2] === '--verify-runner-copy') {
+    if (process.argv.length !== 6 || process.argv[4] !== '--reviewed-commit')
+      throw new Error('Runner copy verification requires a path and reviewed commit');
+    console.log(JSON.stringify({ verifiedRunnerFiles: verifyRunnerReceipt({
+      reviewedCommit: process.argv[5], outputDir: process.argv[3] }).output.length }));
+    process.exit(0);
+  }
   if (!process.argv[2]) throw new Error('Usage: node installer/verify.mjs <payload>');
   const argv = process.argv.slice(3);
   const options = { checkRuntime: true };

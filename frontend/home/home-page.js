@@ -6,7 +6,7 @@ import {
   shelfMarkup, shelfScrollLeft, forgetShelfScrolls, skeletonHeroMarkup, skeletonShelfMarkup, toast,
 } from "../ui/ui.js";
 import {
-  buildHomeFeed, catalogCardItem, categoryNoun, heroSlideItem, libraryCategory,
+  buildHomeFeed, catalogCardItem, categoryNoun, heroSlideItem, indexCatalogSeries, libraryCategory,
   libraryRecommendations, savedWhen,
 } from "../catalog/home-feed.js";
 import { animeBrowser, clientFeatures, homeBrowseCategory, state } from "../../app.js";
@@ -15,24 +15,28 @@ import { fetchJson } from "../app/http.js";
 import { renderWatchChapters } from "../watch/watch-page.js";
 import { libraryArtCached } from "../watch/episode-navigation.js";
 import {
-  addCatalogPlaceholder, buildLibrarySeries, librarySeriesChapterCount, librarySeriesForCatalog,
+  addCatalogPlaceholder, buildLibrarySeries, librarySeriesChapterCount,
 } from "../library/library-data.js";
 import { libraryCardImage, renderLibrary } from "../library/library-page.js";
 import { openHomeTitle, openLibrarySeries, prefetchTitleMeta, savedTitleBadge } from "../title/title-page.js";
 import { animeBrowserMarkup, loadAnimeBrowser, renderAnimeBrowserResults } from "./anime-browser.js";
+import { homeTitleIndex, replaceHomeTitleIndex } from "../catalog/home-title-index.js";
+import { tvVideoItems } from "../tv/tv-watch-only.js";
+export { homeTitleIndex } from "../catalog/home-title-index.js";
 
 export const HOME_CATALOG_REFRESH_MS = 10 * 60 * 1000;
 let homeCatalogLoadPromise = null;
 let homeCatalogQueuedLoad = null;
 let homeCatalogQueuedForce = false;
 let homeCatalogQueuedRotate = false;
+let homeCatalogEpoch = 0;
 
-export let homeTitleIndex = new Map();
 let homeHeroController = null;
 let homeCatalogError = "";
 // The saved lists are showing because fetching fresh ones failed.
 let homeCatalogSavedOnly = false;
 let homeSavedRefresh = null;
+let homeSavedRefreshEpoch = 0;
 let homeSavedRefreshAt = 0;
 let homeRenderedCategory = "";
 let homeSavedPlace = null;
@@ -50,27 +54,25 @@ let homeRowsTask = 0;
 // Hovering or focusing a card for a moment starts loading its details (see
 // prefetchTitleMeta), so opening it rarely waits for the catalog.
 let homePrefetchTimer = 0;
+const homePrefetchContainers = new WeakSet();
 function queueHomeTitlePrefetch(event) {
   window.clearTimeout(homePrefetchTimer);
   const id = event.target.closest?.("[data-title-id]")?.dataset.titleId;
-  if (id) homePrefetchTimer = window.setTimeout(() => prefetchTitleMeta(homeTitleIndex.get(id)), 150);
+  if (id) homePrefetchTimer = window.setTimeout(() => {
+    if ($("#view-home")?.classList.contains("is-active")) prefetchTitleMeta(homeTitleIndex.get(id));
+  }, 150);
 }
-for (const container of [$("#home-rows"), $("#home-hero")]) {
-  container?.addEventListener("pointerover", queueHomeTitlePrefetch, { passive: true });
-  container?.addEventListener("focusin", queueHomeTitlePrefetch);
+function installHomePrefetch(hero, rows) {
+  for (const container of [hero, rows]) {
+    if (homePrefetchContainers.has(container)) continue;
+    homePrefetchContainers.add(container);
+    container.addEventListener("pointerover", queueHomeTitlePrefetch, { passive: true });
+    container.addEventListener("focusin", queueHomeTitlePrefetch);
+  }
 }
 
 function rebuildHomeTitleIndex() {
-  homeTitleIndex = new Map();
-  [state.homeCatalog.series, state.homeCatalog.movies, state.homeCatalog.anime].forEach((list) => {
-    (Array.isArray(list) ? list : []).forEach((meta) => {
-      if (meta?.id && !homeTitleIndex.has(meta.id)) homeTitleIndex.set(meta.id, meta);
-    });
-  });
-}
-
-function homeLibraryMembership(librarySeries = buildLibrarySeries()) {
-  return (meta) => Boolean(librarySeriesForCatalog(meta, librarySeries));
+  replaceHomeTitleIndex(state.homeCatalog);
 }
 
 function homeLibraryItems(librarySeries) {
@@ -115,13 +117,12 @@ function homeRowMarkup(row, { category, isInLibrary }) {
   });
 }
 
-function homeHeroSlides(hero, isInLibrary) {
-  const savedSeries = buildLibrarySeries();
+function homeHeroSlides(hero, findSaved) {
   return hero.map((meta) => {
-    const match = librarySeriesForCatalog(meta, savedSeries);
+    const match = findSaved(meta);
     return {
       ...heroSlideItem(meta),
-      actions: [heroLibraryButtonMarkup(isInLibrary(meta), savedTitleBadge(match)?.label), heroDetailsButtonMarkup()],
+      actions: [heroLibraryButtonMarkup(Boolean(match), savedTitleBadge(match)?.label), heroDetailsButtonMarkup()],
     };
   });
 }
@@ -194,7 +195,8 @@ export function renderLibraryRecommendations(seriesGroups = buildLibrarySeries()
       : skeletonShelfMarkup({ count: 8 });
     return;
   }
-  const isInLibrary = homeLibraryMembership(seriesGroups);
+  const findSaved = indexCatalogSeries(seriesGroups);
+  const isInLibrary = (meta) => Boolean(findSaved(meta));
   const picks = libraryRecommendations(state.homeCatalog, { seed: state.homeCatalog.seed, isInLibrary });
   const markup = shelfMarkup({
     id: "library-recommended",
@@ -319,6 +321,7 @@ export function renderHome() {
   // Every route back to Home (switchView → loadHomeCatalog) renders it, so skip hidden renders.
   // They would also lose row scroll positions, which can't be restored on a hidden view.
   if (!$("#view-home")?.classList.contains("is-active")) return;
+  installHomePrefetch(hero, rows);
   setActiveTab($("#home-tabs"), homeBrowseCategory);
   $("#home-panel")?.setAttribute("aria-labelledby", `home-tab-${homeBrowseCategory}`);
   $("#home-topbar")?.classList.toggle("is-solid", window.scrollY > 24);
@@ -343,14 +346,15 @@ export function renderHome() {
   }
   const place = captureHomePlace(hero, rows);
   const librarySeries = buildLibrarySeries();
-  const isInLibrary = homeLibraryMembership(librarySeries);
+  const findSaved = indexCatalogSeries(librarySeries);
+  const isInLibrary = (meta) => Boolean(findSaved(meta));
   const feed = buildHomeFeed(state.homeCatalog, {
     category: homeBrowseCategory,
     seed: state.homeCatalog.seed,
     isInLibrary,
     library: homeLibraryItems(librarySeries),
   });
-  const heroHtml = heroMarkup(homeHeroSlides(feed.hero, isInLibrary));
+  const heroHtml = heroMarkup(homeHeroSlides(feed.hero, findSaved));
   const rowMarkup = feed.rows.map((row) => homeRowMarkup(row, { category: feed.category, isInLibrary }));
   if (feed.category === "anime") {
     const topIndex = feed.rows.findIndex((row) => row.id === "top-anime");
@@ -419,7 +423,8 @@ export function renderHome() {
   if (later.length) {
     // A few rows per task, so a click while they arrive is not held up.
     const step = () => {
-      if (task !== homeRowsTask || !rows.isConnected || homeRenderedCategory !== feed.category) return;
+      if (task !== homeRowsTask || !rows.isConnected || homeRenderedCategory !== feed.category
+        || !$("#view-home")?.classList.contains("is-active")) return;
       rows.insertAdjacentHTML("beforeend", later.splice(0, HOME_ROWS_PER_TASK).join(""));
       bindShelves(rows);
       refreshImages(rows);
@@ -476,15 +481,18 @@ export async function loadHomeCatalog({ force = false, rotate = false, skipFresh
     homeCatalogError = "";
     if ($("#view-home")?.classList.contains("is-active")) renderHome();
   }
+  const epoch = ++homeCatalogEpoch;
   homeCatalogLoadPromise = (async () => {
     try {
       const data = await fetchJson("/api/catalog/home");
+      if (epoch !== homeCatalogEpoch) return;
+      if (!data.stale) homeCatalogSavedOnly = false;
       applyHomeCatalog(data, { rotate });
       // Saved lists (just after a start, or while Cinemeta fails): ask for
       // fresh ones now instead of in ten minutes.
-      if (data.stale) void refreshSavedHomeCatalog();
-      else homeCatalogSavedOnly = false;
+      if (data.stale && epoch === homeCatalogEpoch) void refreshSavedHomeCatalog();
     } catch (error) {
+      if (epoch !== homeCatalogEpoch) return;
       if (state.homeLoaded) {
         toast(error.message || "Could not refresh the Home catalog", { tone: "error" });
       } else {
@@ -504,9 +512,9 @@ function applyHomeCatalog(data, { rotate = false, keepSeed = false } = {}) {
   const seed = keepSeed && state.homeLoaded ? state.homeCatalog.seed
     : (Number(data.seed) || Math.floor(Date.now() / HOME_CATALOG_REFRESH_MS)) + (rotate ? 1 : 0);
   state.homeCatalog = {
-    movies: data.movies || [],
-    series: data.series || [],
-    anime: data.anime || [],
+    movies: tvVideoItems(data.movies),
+    series: tvVideoItems(data.series),
+    anime: tvVideoItems(data.anime),
     seed,
     stale: Boolean(data.stale),
     partial: Boolean(data.partial),
@@ -524,15 +532,25 @@ function applyHomeCatalog(data, { rotate = false, keepSeed = false } = {}) {
 // One request that skips the server's saved copy. If Cinemeta still doesn't
 // answer, Home keeps the saved lists and says so (homeSavedNoteMarkup).
 function refreshSavedHomeCatalog({ manual = false } = {}) {
-  if (homeSavedRefresh) return homeSavedRefresh;
+  if (homeSavedRefresh) {
+    if (homeSavedRefreshEpoch === homeCatalogEpoch) return homeSavedRefresh;
+    // A normal request superseded the background one. Allow one follow-up
+    // after it drains; it cannot publish or block a newer stale snapshot forever.
+    const requestedEpoch = homeCatalogEpoch;
+    return homeSavedRefresh.then(() => requestedEpoch === homeCatalogEpoch
+      && (manual || state.homeCatalog?.stale) ? refreshSavedHomeCatalog({ manual: true }) : undefined);
+  }
   if (!manual && Date.now() - homeSavedRefreshAt < 60_000) return Promise.resolve();
   homeSavedRefreshAt = Date.now();
+  const epoch = homeSavedRefreshEpoch = ++homeCatalogEpoch;
   homeSavedRefresh = (async () => {
     try {
       const data = await fetchJson("/api/catalog/home?refresh=1");
+      if (epoch !== homeCatalogEpoch) return;
       homeCatalogSavedOnly = Boolean(data.stale);
       applyHomeCatalog(data, { keepSeed: true });
     } catch {
+      if (epoch !== homeCatalogEpoch) return;
       homeCatalogSavedOnly = true;
       if ($("#view-home")?.classList.contains("is-active")) renderHome();
     }

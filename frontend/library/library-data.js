@@ -1,9 +1,9 @@
 // Library entries, series and chapters, and their artwork.
 import { toast } from "../ui/ui.js";
-import { libraryCategory } from "../catalog/home-feed.js";
+import { catalogIdentity, libraryCategory } from "../catalog/home-feed.js";
 import { libraryFileScope } from "../../shared/media/series-sources.js";
 import { readAniListAccount } from "../anilist/anilist-auto-client.js";
-import { state } from "../../app.js";
+import { state, POPUP_HANDOFF } from "../../app.js";
 import { persistentAppStateReady, saveLibrary } from "../app/saved-state.js";
 import { $ } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
@@ -13,6 +13,7 @@ import { episodeSortKey, partitionTorrentVideos, sortedVideoFiles } from "../pla
 import { renderLibrary, updateLibrarySummary } from "./library-page.js";
 import { catalogResultYear, compareLibrarySourceRefsByPeers } from "../catalog/catalog-search.js";
 import { autoLinkNewlyAddedAnime } from "../anilist/anilist-sync.js";
+import { isTvLibraryVideoEntry, tvWatchOnly } from "../tv/tv-watch-only.js";
 
 const artworkFetches = new Map();
 
@@ -405,11 +406,10 @@ export function librarySeriesForEntry(entry, items = buildLibrarySeries()) {
 // Catalog-backed badges, search results and Discover exclusion require an
 // exact catalog ID and media kind. A display title is not verified ownership.
 export function librarySeriesForCatalog(meta, items = buildLibrarySeries()) {
-  const id = String(meta?.id || meta?.catalogId || "");
-  if (!/^tt\d{5,12}$/i.test(id)) return null;
-  const type = meta?.type === "movie" ? "movie" : "series";
-  const matches = items.filter((series) => series.catalogId?.toLowerCase() === id.toLowerCase()
-    && series.type === type);
+  const identity = catalogIdentity(meta);
+  if (!identity) return null;
+  const matches = items.filter((series) => series.catalogId?.toLowerCase() === identity.id
+    && series.type === identity.type);
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -452,10 +452,12 @@ export function libraryPlaybackSeriesForEntry(owner) {
 export function buildLibrarySeries() {
   migrateLegacyLibraryIdentities();
   const groups = new Map();
+  const onlyVideo = tvWatchOnly();
   // A retained legacy Library snapshot may include null/non-record slots.
   // Ignore them in the derived view without deleting their persisted bytes.
   (Array.isArray(state.library) ? state.library : []).forEach((entry) => {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+    if (onlyVideo && !isTvLibraryVideoEntry(entry)) return;
     // A removed Library listing can retain its saved chapter/source records.
     // Re-adding the title unhides those records without losing watch history.
     if (entry.libraryHidden === true) return;

@@ -36,7 +36,9 @@ export const readerNames = new class extends Map {
 
 // ---- Library cache (one request; refreshed after every change). Keys are
 // "anilist-<id>" or "local-<hash>" (files without an AniList match).
-const library = { entries: new Map(), loaded: false, pending: null };
+const library = { entries: new Map(), loaded: false, pending: null, pendingChanges: null,
+  queuedPending: null, needsRefresh: false };
+const LIBRARY_PENDING_CHANGE_LIMIT = 1024;
 export const comicKey = (value) => {
   if (typeof value === "string" && WORK_ID.test(value)) return value;
   const id = Number(value?.anilistId ?? value);
@@ -45,22 +47,86 @@ export const comicKey = (value) => {
 export function loadLibrary({ force = false } = {}) {
   // A return from the reader may already be refreshing progress. A sort that
   // happens during that request must wait for it, not reuse the older cache.
+  if (library.queuedPending) return library.queuedPending;
   if (library.pending) return library.pending;
-  if (library.loaded && !force) return Promise.resolve(library.entries);
-  library.pending = comicsApi.library()
+  if (library.loaded && !force && !library.needsRefresh) return Promise.resolve(library.entries);
+  const pending = readLibrarySnapshot().finally(() => retireLibraryRead(pending));
+  library.pending = pending;
+  return pending;
+}
+function retireLibraryRead(owner) {
+  if (library.pending !== owner) return;
+  library.pending = null;
+  library.pendingChanges = null;
+}
+function readLibrarySnapshot() {
+  // A confirmed local write can finish while an older GET is in flight.
+  // Replay only changes confirmed during this request, including removals.
+  const changes = { entries: new Map(), overflow: false, invalidated: false, settled: false };
+  library.pendingChanges = changes;
+  return comicsApi.library()
     .then((payload) => {
-      library.entries = new Map((payload.entries || []).map((entry) => [comicKey(entry.id || entry), entry]));
+      // A confirmed write without an exact entry payload needs a GET that
+      // began after that write. Do not publish the obsolete snapshot.
+      if (changes.invalidated) return readLibrarySnapshot();
+      changes.settled = true;
+      // Do not install an ambiguous snapshot if the bounded overlay filled.
+      // Keep confirmed entries intact; a later refresh gets a fresh snapshot.
+      if (changes.overflow) throw Error("Comics Library changed during refresh; try again");
+      const entries = new Map((payload.entries || []).map((entry) => [comicKey(entry.id || entry), entry]));
+      for (const [key, entry] of changes.entries) {
+        if (entry) entries.set(key, entry);
+        else entries.delete(key);
+      }
+      library.entries = entries;
       library.loaded = true;
+      library.needsRefresh = false;
       return library.entries;
-    })
-    .finally(() => { library.pending = null; });
-  return library.pending;
+    }, (error) => {
+      if (changes.invalidated) return readLibrarySnapshot();
+      changes.settled = true;
+      throw error;
+    });
+}
+// Only confirmed mutations lacking a complete entry/tombstone use this path.
+// Normal reads (including force) still share a single pending request. A
+// mutation arriving during a successor GET invalidates that read in turn.
+export function refreshLibraryAfterWrite() {
+  library.needsRefresh = true;
+  if (library.queuedPending) return library.queuedPending;
+  if (!library.pending) return loadLibrary({ force: true });
+  const changes = library.pendingChanges;
+  if (changes && !changes.settled) {
+    changes.invalidated = true;
+    return library.pending;
+  }
+  // The snapshot was already installed (or failed) before this confirmation,
+  // but its pending promise has not retired yet. Publish the queued owner now
+  // so every subsequent read waits for the post-write snapshot instead.
+  const queued = library.pending.catch(() => {}).then(() => {
+    // Promote the same promise before starting its GET. Later confirmations
+    // can invalidate that GET, or queue another if it has already settled.
+    library.pending = queued;
+    library.queuedPending = null;
+    return readLibrarySnapshot();
+  }).finally(() => retireLibraryRead(queued));
+  library.queuedPending = queued;
+  return queued;
 }
 export const libraryEntry = (key) => library.entries.get(comicKey(key)) || null;
 export const cachedEntries = () => (library.loaded ? [...library.entries.values()] : []);
 export function rememberEntry(key, entry) {
-  if (entry) library.entries.set(comicKey(key), entry);
-  else library.entries.delete(comicKey(key));
+  const id = comicKey(key);
+  if (entry) library.entries.set(id, entry);
+  else library.entries.delete(id);
+  const changes = library.pendingChanges;
+  if (!changes || changes.overflow) return;
+  if (!changes.entries.has(id) && changes.entries.size >= LIBRARY_PENDING_CHANGE_LIMIT) {
+    changes.overflow = true;
+    changes.entries.clear();
+    return;
+  }
+  changes.entries.set(id, entry || null);
 }
 
 export function formatLabel(comic) {

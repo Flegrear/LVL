@@ -151,8 +151,12 @@ object AppFiles {
     }
 
     /** Swaps a prepared update in (the server must be stopped). False if nothing was swapped. */
-    fun swapInUpdate(context: Context): Boolean {
-        return AppFilesTransaction.swapUpdate(dir(context), next(context), old(context))
+    fun swapInUpdate(context: Context, prepared: File = next(context)): Boolean {
+        // Only a direct sibling owned by this update or the historical
+        // app.next may be promoted; the transaction revalidates its marker.
+        if (prepared.absoluteFile.parentFile != context.filesDir.absoluteFile ||
+            !Regex("app\\.next(?:-[0-9a-f-]{36})?").matches(prepared.name)) return false
+        return AppFilesTransaction.swapUpdate(dir(context), prepared, old(context))
     }
 
     /** True while a swapped-in update hasn't started yet (the previous version is kept). */

@@ -32,7 +32,8 @@ import { createPopupRoutes, createPopupWindow } from "./backend/media/popup-wind
 import { createPopupProgram } from "./backend/media/popup-program.js";
 import { createMediaResourceShutdown } from "./backend/media/media-shutdown.js";
 import { createUpdatePolicy } from "./backend/app-updates/update-policy.js";
-import { json, localRequestRejected, methodNotAllowed, readJsonBody } from "./backend/app/http-helpers.js";
+import { json, localRequestRejected, methodNotAllowed, readJsonBody, port, createLocalRequestOwner } from "./backend/app/http-helpers.js";
+import { createDrainTrace, drainServerOwners, closeDrainedDatabase } from "./backend/app/shutdown.js";
 import { addBuiltInAssets, PUBLIC_ASSETS, serveStatic } from "./backend/app/static-files.js";
 import { handleApi } from "./backend/app/api-routes.js";
 import {
@@ -42,11 +43,13 @@ import {
 import { emitProgressiveReady } from "./backend/streaming/torrent-stream.js";
 import { isVideoConversionAvailable } from "./backend/streaming/transcode.js";
 import { catalogSearchResults } from "./backend/catalog/catalog-api.js";
+import { stopOptimizedPosters } from "./backend/catalog/artwork.js";
 import { requestNativeUpdate } from "./backend/app-updates/updates-api.js";
 import { enforcePlayerStorage, runStorageOperation } from "./backend/persistence/storage-api.js";
+import { TV_EPHEMERAL_TORRENTS } from "./backend/torrents/tv-rolling-store.js";
 
 export const root = path.dirname(fileURLToPath(import.meta.url));
-export const port = Number(process.env.PORT || 4173);
+export { port };
 export const IS_ANDROID_RUNTIME = process.platform === "android";
 export const APP_VERSION = (() => { try { return String(JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || ""); } catch { return ""; } })();
 // Started by the Windows tray launcher (launcher/Launcher.cs), which stops the app by closing stdin.
@@ -286,7 +289,9 @@ export let updatePolicy = null;
 // backend/features/registry.js; core routes always take precedence.
 const serverFeatures = createServerFeatureHost(SERVER_FEATURES, { coreAssets: PUBLIC_ASSETS });
 for (const [route, asset] of serverFeatures.assets) PUBLIC_ASSETS.set(route, asset);
-const server = http.createServer(async (req, res) => {
+// Socket closure is not proof that an async HTTP handler stopped using SQLite.
+// Track handler completion independently of the response and socket lifetime.
+async function handleRequest(req, res) {
   try {
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
     if (url.pathname.startsWith("/api/")) {
@@ -296,8 +301,7 @@ const server = http.createServer(async (req, res) => {
         // This narrow additive endpoint is Core-owned. It takes the same
         // local-origin guard as every existing mutable /api route before
         // offering or consuming an account/profile bootstrap claim.
-        if (!localRequestRejected(req, res))
-          await (url.pathname.endsWith("/section")
+        await (url.pathname.endsWith("/section")
             ? legacyBootstrapClaimSectionApi
             : url.pathname.endsWith("/restore")
               ? legacyBootstrapClaimRestoreApi : legacyBootstrapClaimApi)(req, res, {
@@ -320,6 +324,16 @@ const server = http.createServer(async (req, res) => {
       json(res, error.statusCode || 500, { error: error.message || "Internal server error" });
     else if (!res.writableEnded && !res.destroyed) res.destroy();
   }
+}
+const drainTrace = process.env.LVL_DRAIN_TRACE === "1" ? createDrainTrace() : undefined;
+const requestOwner = createLocalRequestOwner(handleRequest, { trace: drainTrace });
+function emitDrainTrace() {
+  if (!drainTrace) return;
+  try { console.warn("LVL drain trace:", JSON.stringify(drainTrace.seal())); }
+  catch { /* diagnostics cannot change the shutdown outcome */ }
+}
+const server = http.createServer((req, res) => {
+  void requestOwner.handle(req, res).catch(error => console.error("HTTP request failed:", error));
 });
 
 // All owned asynchronous work and scheduled callbacks are acquired only after listen.
@@ -347,19 +361,6 @@ function timerOwned(callback, delay, interval = false) {
   ownedTimers.add(timer);
   return timer;
 }
-async function closeListener() {
-  if (!server.listening) return;
-  await new Promise((resolve) => {
-    let finished = false;
-    const finish = () => { if (finished) return; finished = true; clearTimeout(deadline); resolve(); };
-    const deadline = setTimeout(() => { server.closeAllConnections?.(); finish(); }, 1800);
-    deadline.unref?.();
-    try {
-      server.close(finish);
-      server.closeIdleConnections?.();
-    } catch { finish(); }
-  });
-}
 // stopScheduler snapshots both the active recommendation refresh and the
 // independent library import before fencing their last possible SQLite writes.
 // Its bounded drain is the only supported shutdown contract after stopping.
@@ -368,47 +369,43 @@ function drainRecommendations(timeoutMs = 5200) {
   return Promise.resolve(recs.stopScheduler({ timeoutMs }))
     .then(result => result?.drained === true, () => false);
 }
-async function boundedSettled(tasks, timeoutMs) {
-  let deadline;
-  try {
-    return await Promise.race([
-      Promise.allSettled(tasks).then(() => true),
-      new Promise(resolve => {
-        deadline = setTimeout(() => resolve(false), timeoutMs);
-        deadline.unref?.();
-      }),
-    ]);
-  } finally { clearTimeout(deadline); }
-}
 async function shutdown({ exitCode = 0 } = {}) {
   if (shuttingDown) return;
   shuttingDown = true;
-  const forced = setTimeout(() => process.exit(exitCode || 0), 8000);
+  requestOwner.closeAdmission();
+  const forced = setTimeout(() => { emitDrainTrace(); process.exit(exitCode || 1); }, 8000);
   forced.unref?.();
   // Any failure before a drain completes must retain the database handle;
   // a stopped scheduler's status.running alone doesn't include libraryRun.
   let recsDrained = !recs;
-  let ownedWorkDrained = false;
+  let cacheDrain = null;
+  let featureDrain = null;
+  let requestDrain = null;
   let recommendations = Promise.resolve(true);
   // Acquire the media owner before the first await so every new admission sees
   // its closed fence, including requests already suspended in an async route.
   const mediaShutdown = stopOwnedMedia();
+  const postersShutdown = stopOptimizedPosters();
   try {
     for (const timer of ownedTimers) { clearInterval(timer); clearTimeout(timer); }
     ownedTimers.clear();
     recommendations = drainRecommendations();
     // server.close immediately stops accepting requests. Close keepalive sockets
     // before tearing down services that could still be serving requests.
-    await closeListener();
-    const services = serverFeatures.stop({ timeoutMs: 1500 });
-    const caches = boundedSettled([
-      indexedVideoCache.stopAll?.(),
-      progressiveIndexCache.stopAll?.(),
-      ...ownedWork,
-    ], 1600);
-    await services;
-    ownedWorkDrained = await caches;
-    if (!ownedWorkDrained) { console.warn("LVL shutdown: cache work exceeded drain deadline"); exitCode = 1; }
+    [featureDrain, requestDrain, cacheDrain] = await drainServerOwners({
+      server, requestOwner, serverFeatures, trace: drainTrace,
+      cacheTasks: () => [
+        ["posters", postersShutdown],
+        ["indexed-cache", indexedVideoCache.stopAll?.()],
+        ["progressive-cache", progressiveIndexCache.stopAll?.()],
+        ...[...ownedWork].map((work, index) => [`background:${index}`, work]),
+      ],
+    });
+    if (!featureDrain.drained || !requestDrain.drained) {
+      console.warn("LVL shutdown: feature or HTTP request work remains", { featureDrain, requestDrain });
+      exitCode = 1;
+    }
+    if (!cacheDrain.drained) { console.warn("LVL shutdown: cache work did not drain", cacheDrain); exitCode = 1; }
     // Media's owner handles child close confirmation, pop-up disposal and
     // exact-incarnation torrent retirement. Calling it once preserves its
     // singleton contract if another stop path has already begun.
@@ -426,12 +423,14 @@ async function shutdown({ exitCode = 0 } = {}) {
     console.error("LVL shutdown:", error);
     exitCode = 1;
   } finally {
-    // Never close a SQLite connection beneath an in-flight recommendations
-    // writer. On deadline expiry, leave its handle for process teardown.
-    if (recsDrained && ownedWorkDrained && !recs?.status?.().running) {
-      try { appDatabase?.close(); } catch (error) { console.warn("Database close:", error); exitCode = 1; }
-    } else exitCode = 1;
+    // Never close SQLite beneath an unfinished HTTP, feature or background
+    // owner. On deadline expiry, leave its handle for process teardown.
+    try {
+      if (!closeDrainedDatabase(appDatabase, { recsDrained, cacheDrain, featureDrain, requestDrain,
+        recsRunning: recs?.status?.().running }, drainTrace)) exitCode = 1;
+    } catch (error) { console.warn("Database close:", error); exitCode = 1; }
     clearTimeout(forced);
+    emitDrainTrace();
     process.exit(exitCode);
   }
 }
@@ -491,23 +490,25 @@ server.listen(port, "127.0.0.1", () => {
     initializeOwnedRuntime();
     console.log(`LVL running at http://127.0.0.1:${port}`);
     timerOwned(() => { if (!shuttingDown) trackOwned(popupProgram.ensure(), "Pop-up program"); }, 5000);
-    if (IS_ANDROID_RUNTIME || storage.limits().remuxCacheEnabled === false) {
+    if (!TV_EPHEMERAL_TORRENTS && (IS_ANDROID_RUNTIME || storage.limits().remuxCacheEnabled === false)) {
       trackOwned(indexedVideoCache.purgeAll(), "Indexed-cache cleanup");
       trackOwned(progressiveIndexCache.purgeAll(), "Progressive-index cleanup");
     }
     // Android retains verified download pieces; desktop reclaims only its own
     // orphaned session directories, after ownership has been proven.
-    if (IS_ANDROID_RUNTIME) {
+    if (IS_ANDROID_RUNTIME && !TV_EPHEMERAL_TORRENTS) {
       trackOwned(runStorageOperation(() => storage.enforcePlayer()).then(({ evicted }) => {
         if (evicted.length) console.log(`Player storage: trimmed ${evicted.length} older download(s) over the limit`);
       }), "Startup cleanup");
-    } else {
+    } else if (!IS_ANDROID_RUNTIME) {
       trackOwned(runStorageOperation(() => storage.clearOrphans()).then(removed => {
         if (removed) console.log(`Player storage: removed ${removed} download folder(s) left by an earlier run`);
       }), "Startup cleanup");
     }
     recs.startScheduler();
-    timerOwned(() => { if (!shuttingDown) trackOwned(enforcePlayerStorage(), "Scheduled storage check"); }, 30_000, true);
+    // Turning off TV writes is not a request to remove earlier downloads.
+    if (!TV_EPHEMERAL_TORRENTS)
+      timerOwned(() => { if (!shuttingDown) trackOwned(enforcePlayerStorage(), "Scheduled storage check"); }, 30_000, true);
     if (updatePolicy) {
       timerOwned(() => { if (!shuttingDown) trackOwned(updatePolicy.tick(), "Update policy"); }, 5000);
       timerOwned(() => { if (!shuttingDown) trackOwned(updatePolicy.tick(), "Update policy"); }, 30_000, true);

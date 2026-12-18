@@ -1,5 +1,35 @@
 package io.github.flegrear.lvl
 
+import java.util.concurrent.TimeUnit
+
+/** Never return authority over helper-owned files while the exact child lives. */
+internal fun awaitUpdateChild(
+    child: Process, timeoutMs: Long,
+    onQuarantine: () -> Unit = {},
+): Boolean {
+    var interrupted = false
+    val completed = try {
+        child.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+        interrupted = true
+        false
+    }
+    if (!completed) {
+        runCatching { child.destroyForcibly() }
+        try { child.waitFor(5, TimeUnit.SECONDS) } catch (_: InterruptedException) { interrupted = true }
+        if (child.isAlive) {
+            // Dedicated updater worker only. Its unique staging directory is
+            // quarantined; no other generation may reuse or delete it.
+            runCatching { onQuarantine() }
+            while (child.isAlive) {
+                try { child.waitFor() } catch (_: InterruptedException) { interrupted = true }
+            }
+        }
+    }
+    if (interrupted) Thread.currentThread().interrupt()
+    return completed
+}
+
 /**
  * One process-wide reservation for Android's Node startup, app-file recovery,
  * rollback, and terminal status publication. The same gate is shared by all

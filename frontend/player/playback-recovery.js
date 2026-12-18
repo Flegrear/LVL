@@ -1,3 +1,11 @@
+/**
+ * @typedef {number | string | null} SourceGeneration
+ * @typedef {{sameSourceRetries: number, maxSourceSwitches: number, progressResetSeconds: number, stallAfterMs: number}} RecoveryPolicy
+ * @typedef {{sourceKey: string, sourceGeneration: SourceGeneration, pendingSourceKey: string, retryCount: number, sourceSwitches: number, attemptedSourceKeys: string[], progressAnchorSeconds: number | null, lastProgressSeconds: number | null, cancelled: boolean, exhausted: boolean}} RecoveryState
+ * @typedef {{sourceGeneration?: SourceGeneration}} GenerationOptions
+ * @typedef {{type: "none" | "give-up", reason: string, sourceKey: string} | {type: "retry-source", reason: string, sourceKey: string, attempt: number} | {type: "switch-source", reason: string, sourceKey: string, fromSourceKey: string, switchAttempt: number}} RecoveryAction
+ * @typedef {{state: RecoveryState, action: RecoveryAction}} RecoveryDecision
+ */
 export const DEFAULT_PLAYBACK_RECOVERY_POLICY = Object.freeze({
   sameSourceRetries: 1,
   maxSourceSwitches: 2,
@@ -9,6 +17,7 @@ export const DEFAULT_PLAYBACK_RECOVERY_POLICY = Object.freeze({
 // format problem. Network stalls alone should not convert a playable HDR/4K
 // stream into SDR H.264, because conversion cannot create missing torrent data.
 // canConvert: false (LVL's Android app, for now) has no conversion to switch to.
+/** @param {string | undefined} mode @param {string} reason @param {unknown} [mediaErrorCode] */
 export function playbackRetryStrategy(mode, reason, mediaErrorCode = null, { canConvert = true } = {}) {
   if (mode === "torrent-direct") {
     return canConvert && reason === "error" && [3, 4].includes(Number(mediaErrorCode))
@@ -17,28 +26,34 @@ export function playbackRetryStrategy(mode, reason, mediaErrorCode = null, { can
   return "restart-transcode";
 }
 
+/** @param {unknown} value */
 function sourceKey(value) {
   return String(value ?? "").trim();
 }
 
+/** @param {unknown} value @returns {SourceGeneration} */
 function sourceGeneration(value) {
   if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : null;
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+/** @param {GenerationOptions | undefined} options */
 function hasGeneration(options) {
   return options?.sourceGeneration !== undefined;
 }
 
+/** @param {RecoveryState} state @param {GenerationOptions} options */
 function isStaleGeneration(state, options) {
   return hasGeneration(options) && sourceGeneration(options.sourceGeneration) !== state.sourceGeneration;
 }
 
+/** @param {unknown} value @param {number} fallback */
 function finiteNonNegative(value, fallback) {
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : fallback;
 }
 
+/** @param {Partial<RecoveryPolicy>} [policy] @returns {RecoveryPolicy} */
 function normalizePolicy(policy = {}) {
   return {
     sameSourceRetries: Math.floor(finiteNonNegative(policy.sameSourceRetries, DEFAULT_PLAYBACK_RECOVERY_POLICY.sameSourceRetries)),
@@ -48,6 +63,7 @@ function normalizePolicy(policy = {}) {
   };
 }
 
+/** @param {readonly unknown[]} [values] @returns {string[]} */
 function uniqueSourceKeys(values = []) {
   const seen = new Set();
   const keys = [];
@@ -60,6 +76,7 @@ function uniqueSourceKeys(values = []) {
   return keys;
 }
 
+/** @param {unknown} libraryId @param {unknown} fileIndex */
 export function playbackRecoverySourceKey(libraryId, fileIndex) {
   const id = sourceKey(libraryId);
   // Number(null) and Number("") are both zero, but only an explicit index 0
@@ -70,6 +87,7 @@ export function playbackRecoverySourceKey(libraryId, fileIndex) {
   return `${id}:${index}`;
 }
 
+/** @param {string} [currentSourceKey] @param {SourceGeneration} [currentSourceGeneration] @returns {RecoveryState} */
 export function createPlaybackRecoveryState(currentSourceKey = "", currentSourceGeneration = null) {
   const key = sourceKey(currentSourceKey);
   return {
@@ -86,14 +104,28 @@ export function createPlaybackRecoveryState(currentSourceKey = "", currentSource
   };
 }
 
+/** @param {RecoveryState | null | undefined} state @param {string} [currentSourceKey] @param {GenerationOptions} [options] */
 export function resetPlaybackRecovery(state, currentSourceKey = state?.sourceKey || "", options = {}) {
   return createPlaybackRecoveryState(currentSourceKey,
     hasGeneration(options) ? options.sourceGeneration : state?.sourceGeneration);
 }
 
+// A route departure invalidates callbacks, not the adopted source's recovery
+// incident. A cancelled alternate still consumes its switch budget; only
+// sustained newly observed playback can replenish it.
+/** @param {RecoveryState} state @param {string} currentSourceKey @param {number} previous @param {number} next @returns {RecoveryState} */
+export function rebindPlaybackRecoveryGeneration(state, currentSourceKey, previous, next) {
+  if (!state || !currentSourceKey || state.sourceKey !== currentSourceKey
+    || state.sourceGeneration !== previous || !Number.isSafeInteger(previous) || previous < 0
+    || !Number.isSafeInteger(next) || next !== previous + 1) return state;
+  return { ...state, sourceGeneration: next, pendingSourceKey: "",
+    progressAnchorSeconds: null, lastProgressSeconds: null };
+}
+
 // A requested recovery switch is remembered in pendingSourceKey. Confirming that exact source
 // preserves the incident history so a bad pair of sources cannot bounce back and forth forever.
 // Any other source change is treated as an explicit/new playback choice and starts fresh.
+/** @param {RecoveryState | null | undefined} state @param {string} currentSourceKey @param {GenerationOptions} [options] @returns {RecoveryState} */
 export function changePlaybackRecoverySource(state, currentSourceKey, options = {}) {
   const current = state || createPlaybackRecoveryState();
   const key = sourceKey(currentSourceKey);
@@ -122,6 +154,7 @@ export function changePlaybackRecoverySource(state, currentSourceKey, options = 
 // magnet resolution or startup returns false). Keep the failed target in attemptedSourceKeys and
 // keep the switch budget consumed, but release the pending guard so recovery can choose the next
 // untried alternate while the old source remains current.
+/** @param {RecoveryState | null | undefined} state @param {GenerationOptions} [options] @returns {RecoveryState} */
 export function failPlaybackRecoverySwitch(state, { sourceGeneration: failedAttemptGeneration } = {}) {
   const current = state || createPlaybackRecoveryState();
   if (!current.pendingSourceKey) return current;
@@ -130,11 +163,13 @@ export function failPlaybackRecoverySwitch(state, { sourceGeneration: failedAtte
       : sourceGeneration(failedAttemptGeneration) };
 }
 
+/** @param {RecoveryState | null | undefined} state @returns {RecoveryState} */
 export function cancelPlaybackRecovery(state) {
   const current = state || createPlaybackRecoveryState();
   return { ...current, pendingSourceKey: "", cancelled: true };
 }
 
+/** @param {RecoveryState | null | undefined} state @param {GenerationOptions & {sourceKey?: string, currentTimeSeconds?: unknown, seeking?: boolean, reanchor?: boolean, policy?: Partial<RecoveryPolicy>}} [options] @returns {RecoveryState} */
 export function recordPlaybackProgress(state, {
   sourceKey: currentSourceKey = state?.sourceKey || "",
   sourceGeneration: currentSourceGeneration,
@@ -174,6 +209,7 @@ export function recordPlaybackProgress(state, {
   return { ...current, lastProgressSeconds: Math.max(previous || 0, seconds) };
 }
 
+/** @param {RecoveryState | null | undefined} state @param {GenerationOptions & {sourceKey?: string, alternateSourceKeys?: readonly string[], reason?: string, policy?: Partial<RecoveryPolicy>}} [options] @returns {RecoveryDecision} */
 export function requestPlaybackRecovery(state, {
   sourceKey: currentSourceKey = state?.sourceKey || "",
   sourceGeneration: currentSourceGeneration,
@@ -228,6 +264,7 @@ export function requestPlaybackRecovery(state, {
   return { state: exhausted, action: { type: "give-up", reason, sourceKey: key } };
 }
 
+/** @param {{waitingSinceMs?: unknown, nowMs?: unknown, paused?: boolean, seeking?: boolean, ended?: boolean, readyState?: number, haveFutureData?: number, stallAfterMs?: number}} [options] */
 export function isPlaybackStallExpired({
   waitingSinceMs,
   nowMs,

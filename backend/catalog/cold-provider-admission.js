@@ -31,6 +31,7 @@ export function createColdProviderAdmission({ maxDistinct = MAX_COLD_PROVIDER_KE
       return request;
     },
     pendingCount() { return inFlight.size; },
+    pendingWork() { return [...inFlight.values()]; },
   };
 }
 

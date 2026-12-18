@@ -31,11 +31,12 @@ let reader = null;
 let readerKey = "";
 let readerPushed = false;
 let readerRoute = null;
+const readerProofs = new WeakMap();
+let committingReader = null;
 // The visible reader and the latest navigation intent have separate lifetimes:
 // a rejected target must never invalidate the reader that was already open.
 let readerGeneration = 0;
 let navigationGeneration = 0;
-let pendingReaderKey = "";
 const resumeRecords = new Map();
 // Across consecutive mounted instances of the SAME work/chapter, progress
 // requests must retain their causal order. Authorize each snapshot while the
@@ -268,7 +269,6 @@ function closeReader() {
   reader = null;
   readerKey = "";
   readerRoute = null;
-  pendingReaderKey = "";
 }
 
 const readerIdValid = (value) => typeof value === "string" && /^(?:f[0-9a-f]{16}|ex-[0-9a-f]{20})$/.test(value);
@@ -617,6 +617,7 @@ async function prepareReader(section, ctx, route, isAllowed, target = null, targ
     }
     const root = stage.querySelector(".reader");
     if (!root) throw Error("The selected reader did not open.");
+    readerProofs.set(instance, info);
     return { instance, root, key, route, replayPending, verifiedRecovery,
       recoveredPending: recoveredPending
       ? { page: recoveredPending.page, sourceId: recoveredPending.sourceId } : null,
@@ -638,7 +639,6 @@ async function handoverReader(section, ctx, route, valid, unit = null, targetNam
   const previousPage = { id: page.id, data: page.data };
   const previousGeneration = readerGeneration;
   const key = `${route.id}|${route.read}`;
-  pendingReaderKey = key;
   let prepared = null;
   let committed = false;
   try {
@@ -652,8 +652,11 @@ async function handoverReader(section, ctx, route, valid, unit = null, targetNam
     const newGeneration = ++readerGeneration;
     try {
       if (replaceUrl) {
-        const accepted = ctx.switchView("comic", { query: routeAt(route), historyMode: "replace" });
-        if (accepted === false) throw Error("The selected chapter route was rejected.");
+        committingReader = reader;
+        try {
+          const accepted = ctx.switchView("comic", { query: routeAt(route), historyMode: "replace" });
+          if (accepted === false) throw Error("The selected chapter route was rejected.");
+        } finally { committingReader = null; }
       }
       if (!routeIsCurrent(route)) throw Error("The selected reader route was not accepted.");
       if ((cascadeNotice || reverseBridge) && previous) {
@@ -720,25 +723,41 @@ async function handoverReader(section, ctx, route, valid, unit = null, targetNam
       }
     }
     throw error;
-  } finally {
-    if (pendingReaderKey === key) pendingReaderKey = "";
   }
 }
 
 async function syncReader(section, ctx, route) {
   if (!route.read) return closeReader();
   const key = `${route.id}|${route.read}`;
-  if (reader && readerKey === key) return true;
+  // Internal handovers synchronously activate their new route before mounting
+  // its reader; only that exact internal activation may skip reconciliation.
+  if (reader && reader === committingReader && readerKey === key) return true;
   // Reentrant activations supersede a previous pending attempt, even if its
   // target ID matches; the previous callback may now have been cancelled.
   const serial = ++navigationGeneration;
-  const valid = () => navigationGeneration === serial && routeIsCurrent(route) && ctx.viewActive?.("comic") !== false;
-  const strictResume = new URLSearchParams(window.location.search).get("resume") === "1";
+  const search = window.location.search;
+  const valid = () => navigationGeneration === serial && routeIsCurrent(route)
+    && window.location.search === search && ctx.viewActive?.("comic") !== false;
+  const strictResume = new URLSearchParams(search).get("resume") === "1";
   try {
-    return await handoverReader(section, ctx, route, valid, resumeExpectation(window.location.search));
+    const target = resumeExpectation(search);
+    if (reader && readerKey === key) {
+      // The mounted reader's exact verified metadata, not the URL's claims,
+      // authorizes a same-file strict resume. Reject conflicting expectations.
+      if (target) verifyReaderInfo(route, readerProofs.get(reader), target);
+      if (route.page !== null && route.page !== readerRoute.page) {
+        const actual = reader.goToPage(route.page);
+        if (!Number.isSafeInteger(actual)) throw Error("The selected page could not be opened.");
+        readerRoute.page = actual;
+      }
+      history.replaceState(history.state, "", `/comic${routeAt(readerRoute)}`);
+      return true;
+    }
+    return await handoverReader(section, ctx, route, valid, target);
   } catch (error) {
     if (navigationGeneration !== serial) return false;
     if (reader && readerRoute && routeIsCurrent(readerRoute)) {
+      if (valid()) history.replaceState(history.state, "", `/comic${routeAt(readerRoute)}`);
       toast(t(error?.message || "Cannot open the selected chapter."));
       return false;
     }

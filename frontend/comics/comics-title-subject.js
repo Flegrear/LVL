@@ -4,7 +4,7 @@
 import { escapeHtml, toast } from "../ui/ui.js";
 import { t } from "../ui/ui-i18n.js";
 import { comicsApi, favoriteSourcePreviewTicket, validSourcePreviewTicket } from "./comics-api.js";
-import { comicKey, formatLabel, libraryEntry, loadLibrary } from "./comics-render.js";
+import { comicKey, formatLabel, libraryEntry, loadLibrary, refreshLibraryAfterWrite } from "./comics-render.js";
 import { bindComicAbout, comicAboutMarkup, mangaBlocks, matchMarkup, resumeComicReading, resumeReaderQuery } from "./comics-manga.js";
 import { chapterSortPreference, groupPreference, previewSourceChapterListMarkup, saveChapterSortPreference, saveGroupPreference } from "./comics-chapters.js";
 import { pushScore } from "./comics-tracking.js";
@@ -16,6 +16,8 @@ let aboutFor = { id: "", comic: null };
 const STATUS_TEXT = { RELEASING: "Releasing", FINISHED: "Finished", HIATUS: "On hiatus", CANCELLED: "Cancelled", NOT_YET_RELEASED: "Not yet released" };
 // work id -> { state: "loading" | "ready" | "missing", comic, index, files, ratings }
 export const comicTitles = new Map();
+const COMIC_TITLE_LIMIT = 128;
+const COMIC_TITLE_RETRY_MS = 60_000;
 
 // Session-only source previews. Never populate comicTitles: that map is also
 // used to enable saved-work chapters, reader actions and rating controls.
@@ -69,17 +71,41 @@ export function registerComicSourcePreview(input) {
 
 export function loadComicTitle(id, ctx) {
   const known = comicTitles.get(id);
-  if (known) return known.pending || Promise.resolve(known);
-  const entry = { state: "loading", comic: null, index: null, files: [], overall: null };
+  if (known) {
+    comicTitles.delete(id);
+    comicTitles.set(id, known);
+    const ttl = known.comic?.status === "FINISHED" ? 60 * 60_000 : 10 * 60_000;
+    if (known.pending) return known.pending;
+    if (known.failedAt != null ? Date.now() - known.failedAt < COMIC_TITLE_RETRY_MS
+      : Number.isFinite(known.fetchedAt) && Date.now() - known.fetchedAt < ttl)
+      return Promise.resolve(known);
+  } else if (comicTitles.size >= COMIC_TITLE_LIMIT) {
+    const route = new URLSearchParams(globalThis.location?.search || "");
+    const victim = [...comicTitles].find(([key, value]) =>
+      !value.pending && key !== route.get("id") && key !== route.get("item"));
+    if (!victim) return Promise.resolve(null);
+    comicTitles.delete(victim[0]);
+  }
+  const entry = { state: "loading", comic: null, index: null, files: [], overall: null,
+    ...known, failedAt: null };
   comicTitles.set(id, entry);
-  entry.pending = Promise.all([
+  entry.pending = Promise.allSettled([
     comicsApi.work(id),
-    comicsApi.units(id).catch(() => ({ volumes: [] })),
-    comicsApi.files(id).then((data) => data.files || []).catch(() => []),
-    loadLibrary().catch(() => null),
-    id.startsWith("anilist-") ? fetch(`/api/comics/work/${id}/ratings`).then((response) => (response.ok ? response.json() : null)).catch(() => null) : null,
-  ]).then(([work, index, files, _library, ratings]) => {
+    comicsApi.units(id),
+    comicsApi.files(id),
+    loadLibrary(),
+    id.startsWith("anilist-") ? fetch(`/api/comics/work/${id}/ratings`).then((response) => (response.ok ? response.json() : null)) : null,
+  ]).then(([workResult, indexResult, filesResult, _library, ratingsResult]) => {
     if (comicTitles.get(id) !== entry) return;
+    const work = workResult.value;
+    if (!work?.comic) {
+      entry.failedAt = Date.now();
+      entry.state = entry.comic ? "ready" : "missing";
+      return;
+    }
+    const index = indexResult.value || entry.index;
+    const files = Array.isArray(filesResult.value?.files) ? filesResult.value.files : entry.files;
+    const ratings = ratingsResult.value;
     const fetched = work?.comic;
     let comic = fetched;
     if (fetched?.local && fetched?.sourceOnly) {
@@ -99,7 +125,10 @@ export function loadComicTitle(id, ctx) {
         ...(matchedAnilistId && !fetched.matchedTitle && typeof (work?.matchedTitle || display?.title) === "string"
           ? { matchedTitle: work?.matchedTitle || display.title } : {}) };
     }
-    Object.assign(entry, { state: "ready", comic, index, files, overall: Number(ratings?.overall) || null });
+    const partial = !indexResult.value || !Array.isArray(filesResult.value?.files);
+    Object.assign(entry, { state: "ready", comic, index, files,
+      overall: ratingsResult.status === "fulfilled" ? Number(ratings?.overall) || null : entry.overall,
+      fetchedAt: Date.now(), failedAt: partial ? Date.now() : null, partial });
     if (matchedLocalSource(comic) && (anilistComicScore(comic) === null || !comic.matchedTitle)) {
       const matchedId = comic.matchedAnilistId;
       // Optional local GET metadata may omit AniList's title/rating. Fetch
@@ -131,7 +160,11 @@ export function loadComicTitle(id, ctx) {
         }
       }).catch(() => { /* local match remains valid while catalog is unavailable */ });
     }
-  }, () => { entry.state = "missing"; }).finally(() => {
+  }).catch(() => {
+    if (comicTitles.get(id) !== entry) return;
+    entry.failedAt = Date.now();
+    entry.state = entry.comic ? "ready" : "missing";
+  }).finally(() => {
     entry.pending = null;
     if (comicTitles.get(id) === entry) ctx.refreshTitlePage?.();
   });
@@ -282,8 +315,9 @@ export const comicTitleSubject = {
           + '<p data-comic-source-add-status role="' + (preview.error ? "alert" : "status")
           + '" aria-live="polite">' + escapeHtml(preview.error || (preview.pending ? t("Adding…") : "")) + '</p></section>' };
     }
+    void loadComicTitle(id, ctx);
     const known = comicTitles.get(id);
-    if (!known) { void loadComicTitle(id, ctx); return null; }
+    if (!known) return null;
     if (known.state === "loading") return null;
     if (known.state === "missing" || !known.comic) return { missing: true };
     return { ...describeComic(known.comic, { index: known.index, files: known.files,
@@ -374,7 +408,7 @@ export const comicTitleSubject = {
             sourcePreviews.delete(previewId);
             if (activePreviewChapters?.id === previewId) activePreviewChapters.cancel();
             if (comicTitles.get(workId)?.state !== "ready") comicTitles.delete(workId);
-            await loadLibrary({ force: true }).catch(() => null);
+            await refreshLibraryAfterWrite().catch(() => null);
             if (!routeCurrent()) return; // Navigation during POST must not be hijacked.
             try {
               await ctx.openFeatureTitle?.({ feature: "comics", item: workId, historyMode: "replace" });
@@ -416,17 +450,19 @@ export const comicTitleSubject = {
     if (!known?.comic || !parts.hero) return;
     aboutFor = { id, comic: known.comic };
     const refreshMatchedLocal = async (workId) => {
-      if (workId !== id || !known.comic.local || !known.comic.sourceOnly) return;
       // A match changes metadata ONLY, not this local reader/work identity.
-      // Retire the old GET /work snapshot first, even if the Library request
-      // fails, then resolve fresh metadata on the SAME feature title route.
-      comicTitles.delete(id);
-      const matchSlot = parts.hero.querySelector("[data-comic-header-match]");
-      if (matchSlot) matchSlot.dataset.matchWork = "";
-      await loadLibrary({ force: true }).catch(() => null);
+      // The caller already confirmed this exact local ID with the API.
+      // Retire its old snapshot independently of the initiating route.
+      comicTitles.delete(workId);
+      await refreshLibraryAfterWrite().catch(() => null);
+    };
+    const paintMatchedLocal = (workId) => {
       const query = new URLSearchParams(window.location.search);
-      if (query.get("f") === "comics" && query.get("item") === id)
+      if (query.get("f") === "comics" && query.get("item") === workId) {
+        const matchSlot = parts.hero.querySelector("[data-comic-header-match]");
+        if (matchSlot) matchSlot.dataset.matchWork = "";
         ctx.refreshTitlePage?.();
+      }
     };
     {
       // The title-page owner supplies this hero. Fill the existing gap below
@@ -448,10 +484,10 @@ export const comicTitleSubject = {
           slot.innerHTML = markup;
           slot.dataset.matchWork = id;
         }
-        bindComicAbout(slot, () => aboutFor, ctx, { onSourceMatched: refreshMatchedLocal });
+        bindComicAbout(slot, () => aboutFor, ctx, { onSourceMatched: refreshMatchedLocal, onSourceMatchedPaint: paintMatchedLocal });
       }
     }
-    if (parts.about && !androidTitle()) bindComicAbout(parts.about, () => aboutFor, ctx, { onSourceMatched: refreshMatchedLocal });
+    if (parts.about && !androidTitle()) bindComicAbout(parts.about, () => aboutFor, ctx, { onSourceMatched: refreshMatchedLocal, onSourceMatchedPaint: paintMatchedLocal });
     const rating = parts.hero.querySelector("#title-lvl-rating-slot");
     // Core's video rating renderer empties this slot on each draw; fill it again.
     // LVL Manga ratings belong to this saved LOCAL work, independently of

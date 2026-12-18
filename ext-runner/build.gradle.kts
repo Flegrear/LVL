@@ -104,7 +104,38 @@ dependencies {
 
 tasks.jar {
     archiveFileName.set("lvl-ext-runner.jar")
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
     manifest { attributes("Main-Class" to "lvl.runner.MainKt", "Multi-Release" to "true") }
+}
+
+// Record every resolved compile/runtime artifact (including transitive inputs)
+// separately from the distributable JAR inventory. This is an observation of
+// actual dependency bytes, not a substitute for a reviewed dependency lock.
+tasks.register("runnerDependencyReceipt") {
+    val receipt = layout.buildDirectory.file("runner-dependencies.json")
+    val snapshot = layout.buildDirectory.dir("runner-dependency-inputs")
+    outputs.file(receipt)
+    outputs.dir(snapshot)
+    outputs.upToDateWhen { false }
+    doLast {
+        val directory = snapshot.get().asFile
+        if (!directory.exists()) directory.mkdirs()
+        check(directory.isDirectory && directory.list()?.isEmpty() == true) { "A clean dependency snapshot is required" }
+        val rows = listOf("compileClasspath", "runtimeClasspath").flatMap { name ->
+            configurations.getByName(name).incoming.artifacts.artifacts.map { artifact ->
+                val file = artifact.file
+                val digest = MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+                    .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                val target = directory.resolve(digest).resolve(file.name)
+                if (!target.exists()) file.copyTo(target)
+                listOf(name, artifact.id.componentIdentifier.displayName, file.name, digest)
+            }
+        }.sortedBy { it.joinToString("\t") }
+        val out = receipt.get().asFile
+        out.parentFile.mkdirs()
+        out.writeText(groovy.json.JsonOutput.toJson(rows) + "\n")
+    }
 }
 
 // build/dist: lvl-ext-runner.jar + lib/*.jar (POM-only artifacts left out).

@@ -5,7 +5,7 @@ import { continuationVideoQuality } from "../player/video-quality-intent.js";
 import { autoNextInline, autoNextToggle, state } from "../../app.js";
 import { $ } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
-import { viewActive } from "../app/navigation.js";
+import { navigationRouteEpoch, viewActive } from "../app/navigation.js";
 import { revealPlayerControls } from "../player/player-core.js";
 import {
   claimPlaybackIntent, playbackLoadRequestId, playLibraryEpisode,
@@ -20,7 +20,7 @@ import {
   addCatalogChapterSource, catalogChapterTarget, chapterUpcoming, invalidateManualCatalogPlayback,
   manualCatalogPlaybackId, savedCatalogChapters,
 } from "../title/title-chapters.js";
-import { homeTitleIndex } from "../home/home-page.js";
+import { homeTitleIndex } from "../catalog/home-title-index.js";
 import { compareStreamsByPeers } from "../catalog/catalog-search.js";
 
 export async function findWatchEpisodeSources(action, { force = false } = {}) {
@@ -174,6 +174,66 @@ function catalogChapterListFrom(meta) {
 // Home's catalog first, then one metadata request per title. Series share the request that
 // brings their chapter list (catalogChapterList).
 export const movieArtRecords = new Map();
+const CATALOG_CACHE_LIMIT = 128;
+const CATALOG_RETRY_MS = 60_000;
+
+function catalogRecord(records, type, id, onReady) {
+  const record = records.get(id);
+  if (record) {
+    records.delete(id);
+    records.set(id, record);
+  }
+  if (record?.pending) {
+    if (onReady && !record.listeners.includes(onReady)) record.listeners.push(onReady);
+    return record;
+  }
+  const now = Date.now();
+  const ttl = type === "movie" || /^(ended|finished|completed)$/i.test(record?.meta?.status || "")
+    ? 60 * 60_000 : 10 * 60_000;
+  if (record?.failedAt != null ? now - record.failedAt < CATALOG_RETRY_MS
+    : Number.isFinite(record?.fetchedAt) && now - record.fetchedAt < ttl) return record;
+  if (!record && records.size >= CATALOG_CACHE_LIMIT) {
+    const victim = [...records].find(([, value]) => !value.pending);
+    if (!victim) return null;
+    records.delete(victim[0]);
+  }
+  const next = { ...record, meta: record?.meta || null, list: record?.list || null,
+    pending: true, failedAt: null, error: "", listeners: onReady ? [onReady] : [] };
+  records.set(id, next);
+  fetchJson(`/api/catalog/meta?type=${type}&id=${encodeURIComponent(id)}`)
+    .then((data) => {
+      if (records.get(id) !== next) return;
+      if (!data?.meta) throw Error("No catalog metadata was included in the response");
+      next.meta = data.meta;
+      next.fetchedAt = Date.now();
+      if (type === "series") {
+        const list = catalogChapterListFrom(next.meta);
+        if (list.seasons.length) next.list = list;
+        else {
+          next.failedAt = Date.now();
+          next.error = "No episodes were included in the catalog response";
+        }
+      }
+    })
+    .catch((error) => {
+      if (records.get(id) !== next) return;
+      next.failedAt = Date.now();
+      next.error = error?.message || "";
+    })
+    .finally(() => {
+      next.pending = false;
+      const listeners = next.listeners;
+      next.listeners = [];
+      if (records.get(id) !== next) return;
+      if (type === "series") updateChapterButtons();
+      listeners.forEach((listener) => { try { listener(type === "series" ? next.list : next.meta); } catch {} });
+    });
+  return next;
+}
+
+export function catalogMovieMeta(id, onReady = null) {
+  return catalogRecord(movieArtRecords, "movie", id, onReady)?.meta || null;
+}
 
 export function libraryArtCached(series) {
   const id = series?.catalogId;
@@ -187,61 +247,14 @@ export function libraryArtFor(series, onReady = null, { full = false } = {}) {
   const cached = libraryArtCached(series);
   if (!full && (cached?.background || cached?.description)) return cached;
   if (series.type !== "movie") {
-    const record = catalogChapterLists.get(id);
-    if (record?.meta) return record.meta;
-    if (record?.list && !record.meta) return cached;
     catalogChapterList(id, onReady);
-    return cached;
+    return catalogChapterLists.get(id)?.meta || cached;
   }
-  const record = movieArtRecords.get(id);
-  if (record?.meta) return record.meta;
-  if (record?.pending) {
-    if (onReady && !record.listeners.includes(onReady)) record.listeners.push(onReady);
-    return cached;
-  }
-  if (record?.failedAt && Date.now() - record.failedAt < 60_000) return cached;
-  const next = { meta: null, pending: true, failedAt: 0, listeners: onReady ? [onReady] : [] };
-  movieArtRecords.set(id, next);
-  fetchJson(`/api/catalog/meta?type=movie&id=${encodeURIComponent(id)}`)
-    .then((data) => { next.meta = data.meta || null; })
-    .catch(() => { next.failedAt = Date.now(); })
-    .finally(() => {
-      next.pending = false;
-      const listeners = next.listeners;
-      next.listeners = [];
-      if (next.meta) listeners.forEach((listener) => { try { listener(next.meta); } catch {} });
-    });
-  return cached;
+  return catalogMovieMeta(id, onReady) || cached;
 }
 
 export function catalogChapterList(catalogId, onReady = null) {
-  const record = catalogChapterLists.get(catalogId);
-  if (record?.list) return record.list;
-  if (record?.pending) {
-    if (onReady && !(record.listeners || []).includes(onReady)) record.listeners = [...(record.listeners || []), onReady];
-    return null;
-  }
-  if (record?.failedAt && Date.now() - record.failedAt < 60_000) return null;
-  const next = { list: null, pending: true, failedAt: 0, listeners: onReady ? [onReady] : [] };
-  catalogChapterLists.set(catalogId, next);
-  fetchJson(`/api/catalog/meta?type=series&id=${encodeURIComponent(catalogId)}`)
-    .then((data) => {
-      next.meta = data.meta || null;
-      const list = catalogChapterListFrom(next.meta);
-      if (!list.seasons.length) {
-        next.failedAt = Date.now();
-        next.error = "No episodes were included in the catalog response";
-      } else next.list = list;
-    })
-    .catch((error) => { next.failedAt = Date.now(); next.error = error.message || ""; })
-    .finally(() => {
-      next.pending = false;
-      updateChapterButtons();
-      const listeners = next.listeners || [];
-      next.listeners = [];
-      listeners.forEach((listener) => { try { listener(next.list); } catch {} });
-    });
-  return null;
+  return catalogRecord(catalogChapterLists, "series", catalogId, onReady)?.list || null;
 }
 
 export function currentCatalogNeighbors() {
@@ -268,6 +281,7 @@ export async function playCatalogNeighbor({ entry, list }, chapter) {
   // selection or leaving Watch must win even if that lookup resolves later.
   let expectedLoadId = playbackLoadRequestId;
   const expectedManualSelection = manualCatalogPlaybackId;
+  const watchRoute = navigationRouteEpoch();
   const code = chapterCode(chapter.season, chapter.episode);
   const view = {
     meta: { id: entry.catalogId, type: "series", name: entry.displayTitle || entry.title, poster: entry.coverUrl || "", aliases: entry.aliases || [] },
@@ -285,7 +299,7 @@ export async function playCatalogNeighbor({ entry, list }, chapter) {
   if (!claimed) return;
   expectedLoadId = claimed.requestId;
   const stillCurrent = () => playbackIntentOwner.canContinue(claimed.intent)
-    && viewActive("watch") && playbackLoadRequestId === expectedLoadId
+    && viewActive("watch") && navigationRouteEpoch() === watchRoute && playbackLoadRequestId === expectedLoadId
     && manualCatalogPlaybackId === expectedManualSelection;
   let accepted = false;
   try {

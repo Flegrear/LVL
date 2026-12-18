@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { isSetupSourceFile, isRunnerReleaseSourceFile,
+import { isSetupSourceFile, isRunnerReleaseSourceFile, isApplicationSourcePath,
+  isPrivateReleaseFile, isBinaryReleaseSource, isDeveloperSourceFile, isPortableReleasePath,
   requiredRunnerBuildEntries, reviewedAndroidReleaseFiles } from './release-inputs.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -18,18 +19,85 @@ const WINDOWS_BUILD = Object.freeze([
   'runtime/windows-install-transaction.mjs', 'installer/notices.mjs',
   'installer/setup.iss', 'installer/build.ps1', 'installer/stage.mjs',
   'installer/verify.mjs', 'scripts/release-inputs.mjs',
-  'scripts/release-provenance.mjs', 'scripts/release-gates.mjs',
+  'scripts/release-provenance.mjs', 'scripts/release-gates.mjs', 'scripts/release-owner.ps1',
 ]);
 const ANDROID_BUILD = Object.freeze([
   'package-lock.json', 'runtime/update-apply.mjs',
   'runtime/windows-install-transaction.mjs',
   'scripts/release-inputs.mjs', 'scripts/release-provenance.mjs',
-  'scripts/release-gates.mjs',
+  'scripts/release-gates.mjs', 'scripts/release-owner.ps1',
   ...reviewedAndroidReleaseFiles,
 ]);
 
 export const sha256Bytes = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 export function hashFile(file) { return sha256Bytes(fs.readFileSync(file)); }
+
+// Validate every existing component, including junctions on Windows. Call
+// immediately before mutating generated outputs; a linked ancestor is never
+// an owned build directory.
+export function assertUnlinkedPath(target) {
+  const absolute = path.resolve(target);
+  for (let cursor = absolute; ; cursor = path.dirname(cursor)) {
+    const stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) throw new Error(`Build path traverses a symlink or junction: ${cursor}`);
+    if (cursor !== absolute && stat && !stat.isDirectory()) throw new Error(`Build ancestor is not a directory: ${cursor}`);
+    if (path.dirname(cursor) === cursor) break;
+  }
+  return absolute;
+}
+
+export function assertBuildOutput(root, target) {
+  root = assertUnlinkedPath(root);
+  target = assertUnlinkedPath(target);
+  const relative = path.relative(root, target);
+  if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep))
+    throw new Error(`Build output outside its owned root: ${target}`);
+  return target;
+}
+
+// Fixed Gradle/installer paths have one owner. Stale lock files fail closed;
+// a failed run never guesses that another process's output is safe to delete.
+export function acquireBuildLock(root, lockFile, { token = crypto.randomUUID() } = {}) {
+  const file = assertBuildOutput(root, lockFile);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  assertBuildOutput(root, file);
+  let fd;
+  try {
+    fd = fs.openSync(file, 'wx', 0o600);
+    fs.writeFileSync(fd, token);
+    fs.fsyncSync(fd);
+  } catch (error) {
+    if (fd !== undefined) fs.closeSync(fd);
+    throw new Error(`Build lock unavailable: ${file}: ${error.message}`);
+  }
+  fs.closeSync(fd);
+  let released = false;
+  return () => {
+    if (released) return;
+    assertBuildOutput(root, file);
+    if (fs.readFileSync(file, 'utf8') !== token) throw new Error(`Build lock owner changed: ${file}`);
+    fs.unlinkSync(file);
+    released = true;
+  };
+}
+
+// Shared by Windows/Android release builders and their Node child processes.
+// A delegated child must present the exact token of its parent's lock.
+export function acquireSharedBuildLock(root) {
+  const lock = assertBuildOutput(root, path.join(root, 'build/lvl-release.lock'));
+  const previous = process.env.LVL_RELEASE_BUILD_OWNER;
+  if (previous !== undefined) {
+    if (!/^[a-f0-9-]{36}$/i.test(previous) || fs.readFileSync(lock, 'utf8') !== previous)
+      throw new Error('Build owner token does not match the worktree lock');
+    return () => {};
+  }
+  const token = crypto.randomUUID();
+  const unlock = acquireBuildLock(root, lock, { token });
+  process.env.LVL_RELEASE_BUILD_OWNER = token;
+  return () => {
+    try { unlock(); } finally { delete process.env.LVL_RELEASE_BUILD_OWNER; }
+  };
+}
 
 function git(root, args, encoding = 'utf8') {
   return execFileSync('git', ['-C', root, ...args], {
@@ -132,10 +200,18 @@ function commitEntries(root, commit) {
 
 export function verifyReviewedInputs({ root = ROOT, reviewedCommit, platform = 'windows',
   extraPaths = null, requireAppRoots = true } = {}) {
-  root = path.resolve(root);
+  root = assertUnlinkedPath(root);
   if (!['windows', 'android'].includes(platform)) throw new Error('Invalid release platform');
   const { entries, objectFormat, commit } = commitEntries(root, reviewedCommit);
+  for (const relative of entries.keys()) {
+    if (isApplicationSourcePath(relative) && (isPrivateReleaseFile(relative) || isBinaryReleaseSource(relative) ||
+        (!isDeveloperSourceFile(relative) && !isPortableReleasePath(relative)))) {
+      throw new Error(`Unapproved private or binary installed input in reviewed commit: ${relative}`);
+    }
+  }
   const appFiles = [...entries.keys()].filter(isSetupSourceFile).sort();
+  if (new Set(appFiles.map(name => name.normalize('NFC').toLowerCase())).size !== appFiles.length)
+    throw new Error('Case-insensitive collision in reviewed application source paths');
   for (const required of REQUIRED_APP) {
     if (!appFiles.includes(required)) throw new Error(`Reviewed commit lacks required source: ${required}`);
   }
@@ -167,7 +243,15 @@ export function verifyReviewedInputs({ root = ROOT, reviewedCommit, platform = '
     const bytes = fs.readFileSync(ordinary(root, relative));
     const objectId = crypto.createHash(objectFormat)
       .update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-    if (objectId !== entry.oid) throw new Error(`Release input differs from reviewed commit: ${relative}`);
+    if (objectId !== entry.oid) {
+      // Diagnose CRLF-only checkout drift without ever accepting normalized bytes.
+      const canonical = git(root, ['cat-file', 'blob', entry.oid], 'buffer');
+      const text = bytes.toString('utf8');
+      const lineEndingsOnly = !bytes.includes(0) && Buffer.from(text).equals(bytes) &&
+        Buffer.from(text.replace(/\r\n/g, '\n')).equals(canonical);
+      throw new Error(`Release input differs from reviewed commit: ${relative}${lineEndingsOnly
+        ? ' (CRLF checkout drift; create an isolated checkout with core.autocrlf=false before checkout)' : ''}`);
+    }
     inventory.push({ path: relative, blob: entry.oid, sha256: sha256Bytes(bytes), bytes: bytes.length });
   }
   return { schemaVersion: 1, mode: 'release', platform, reviewedCommit: commit,
@@ -210,6 +294,7 @@ export function readVersionIdentity(root, candidateVersion, platform = 'windows'
 }
 
 export function listOrdinaryFiles(root) {
+  assertUnlinkedPath(root);
   if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`Missing inventory root: ${root}`);
   const entries = [];
   function walk(absolute, relative) {
@@ -236,6 +321,25 @@ export function assertFileInventory(root, inventory, { exclusions = [] } = {}) {
   const current = listOrdinaryFiles(root).filter(entry => !exclusions.includes(entry.path));
   if (JSON.stringify(current) !== JSON.stringify(inventory)) throw new Error(`Generated stage inventory mismatch: ${root}`);
   return current;
+}
+
+// Gradle snapshots the resolved original artifacts in a content-addressed
+// directory. Independently read every file instead of trusting receipt hashes.
+export function verifyDependencyFiles(root, rows, { allowPom = false } = {}) {
+  const expected = new Map();
+  const allowedName = allowPom ? /^[\w.+-]+\.(?:jar|aar|zip|pom)$/ : /^[\w.+-]+\.(?:jar|aar|zip)$/;
+  for (const row of rows) {
+    const [filename, sha256] = row.slice(-2);
+    if (typeof filename !== 'string' || !allowedName.test(filename) ||
+        typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256))
+      throw new Error('Invalid dependency snapshot identity');
+    expected.set(sha256 + '/' + filename, sha256);
+  }
+  const actual = listOrdinaryFiles(root);
+  if (!expected.size || actual.length !== expected.size ||
+      actual.some(row => expected.get(row.path) !== row.sha256 || row.bytes === 0))
+    throw new Error('Resolved dependency snapshot differs from receipt');
+  return actual;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

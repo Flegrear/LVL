@@ -9,13 +9,26 @@ import {
 import { animeBrowser, homeBrowseCategory } from "../../app.js";
 import { $ } from "../app/dom.js";
 import { fetchJson, postJson } from "../app/http.js";
-import { viewActive } from "../app/navigation.js";
+import { navigationRouteEpoch, viewActive } from "../app/navigation.js";
 import { buildLibrarySeries } from "../library/library-data.js";
 import { openTitlePage } from "../title/title-page.js";
-import { homeTitleIndex } from "./home-page.js";
+import { homeTitleIndex } from "../catalog/home-title-index.js";
 
 const animeBrowserTitleCache = new Map();
-let openingMediaKey = null;
+const ANIME_TITLE_CACHE_LIMIT = 150;
+const ANIME_TITLE_CACHE_TTL_MS = 10 * 60_000;
+function makeAnimeBrowserTitleCacheRoom() {
+  if (animeBrowserTitleCache.size < ANIME_TITLE_CACHE_LIMIT) return true;
+  // Pending owners cannot be evicted: hover and click must share their work.
+  for (const [key, record] of animeBrowserTitleCache) {
+    if (!record.pending) {
+      animeBrowserTitleCache.delete(key);
+      return true;
+    }
+  }
+  return false;
+}
+let openingMedia = null;
 export let animeBrowserPrefetchTimer = null;
 
 function animeBrowserExactCatalogMatch(media, candidates = []) {
@@ -28,7 +41,8 @@ function animeBrowserExactCatalogMatch(media, candidates = []) {
 export function resolveAnimeBrowserCatalog(media) {
   const key = media.key ? String(media.key) : Number(media.id);
   const cached = animeBrowserTitleCache.get(key);
-  if (cached && cached.until > Date.now()) return cached.promise;
+  if (cached && (cached.pending || cached.until > Date.now())) return cached.promise;
+  if (cached) animeBrowserTitleCache.delete(key);
   const linkedLibrary = buildLibrarySeries();
   const local = verifiedAnimeLibraryCatalogMatch(media, linkedLibrary)
     || animeBrowserExactCatalogMatch(media, [
@@ -40,11 +54,19 @@ export function resolveAnimeBrowserCatalog(media) {
   ]);
   if (local) {
     const promise = Promise.resolve(local);
-    animeBrowserTitleCache.set(key, { promise, until: Date.now() + 10 * 60_000 });
+    if (makeAnimeBrowserTitleCacheRoom())
+      animeBrowserTitleCache.set(key, { promise, pending: false, until: Date.now() + ANIME_TITLE_CACHE_TTL_MS });
     return promise;
   }
   const distinctNames = animeCatalogSearchNames(media);
   if (!distinctNames.length) return Promise.reject(new Error("This title has no searchable name."));
+  // At capacity, only existing work and local matches are admitted. A new
+  // click can retry after a pending lookup settles; prefetch already ignores errors.
+  if (!makeAnimeBrowserTitleCacheRoom()) {
+    const error = new Error("The catalog is busy. Please try again in a moment.");
+    error.code = "CATALOG_BUSY";
+    return Promise.reject(error);
+  }
   // Wait for every alias in the same batch. Two different known IMDb IDs
   // cannot be decided by which HTTP response happens to arrive first.
   const searchNames = (names) => resolveUniqueAnimeSearchBatch(media, names, async (title) => {
@@ -70,11 +92,15 @@ export function resolveAnimeBrowserCatalog(media) {
     }
     throw new Error("No verified LVL catalog match found for this anime.");
   });
-  animeBrowserTitleCache.set(key, { promise, until: Date.now() + 10 * 60_000 });
-  promise.catch(() => {
-    if (animeBrowserTitleCache.get(key)?.promise === promise) animeBrowserTitleCache.delete(key);
+  const record = { promise, pending: true, until: 0 };
+  animeBrowserTitleCache.set(key, record);
+  promise.then(() => {
+    if (animeBrowserTitleCache.get(key) !== record) return;
+    record.pending = false;
+    record.until = Date.now() + ANIME_TITLE_CACHE_TTL_MS;
+  }, () => {
+    if (animeBrowserTitleCache.get(key) === record) animeBrowserTitleCache.delete(key);
   });
-  if (animeBrowserTitleCache.size > 150) animeBrowserTitleCache.delete(animeBrowserTitleCache.keys().next().value);
   return promise;
 }
 const animeBrowserSelect = (label, name, values, hidden = false) => `<label${hidden ? " hidden" : ""}>${label}<select name="${name}">${values.map(([value, title]) =>
@@ -142,11 +168,13 @@ export function renderAnimeBrowserResults() {
   const status = $("#anime-browser-status");
   const more = $("#anime-browser-more");
   if (!grid || !status || !more) return;
-  status.textContent = animeBrowser.error || (animeBrowser.loading ? `Loading anime from ${animeBrowserSourceInfo().name}…` : animeBrowser.notice || "");
+  const opening = openingMedia && openingMedia.token === animeBrowser.openRequestId
+    && openingMedia.epoch === navigationRouteEpoch() ? openingMedia : null;
+  status.textContent = animeBrowser.error || (animeBrowser.loading ? `Loading anime from ${animeBrowserSourceInfo().name}…` : opening?.message || animeBrowser.notice || "");
   status.classList.toggle("is-error", Boolean(animeBrowser.error));
   const cards = animeBrowser.items.map((item) => {
     const key = animeBrowserItemKey(item);
-    return `<button class="anime-browser-card${openingMediaKey === key ? " is-resolving" : ""}" type="button" data-anime-id="${escapeHtml(key)}"${openingMediaKey === key ? ' aria-busy="true"' : ""}>
+    return `<button class="anime-browser-card${opening?.key === key ? " is-resolving" : ""}" type="button" data-anime-id="${escapeHtml(key)}"${opening?.key === key ? ' aria-busy="true"' : ""}>
     <span class="anime-browser-art"><img src="${escapeHtml(item.cover || artworkFallback(item.title))}" alt="" loading="lazy" decoding="async" data-fallback="poster" data-fallback-title="${escapeHtml(item.title)}"${item.coverFallback && item.coverFallback !== item.cover ? ` data-fallback-src="${escapeHtml(item.coverFallback)}"` : ""} /></span>
     <strong>${escapeHtml(item.title)}</strong>
     <span class="ui-visually-hidden">${escapeHtml([item.year, item.season && item.season[0] + item.season.slice(1).toLowerCase(), item.format, Number(item.score) > 0 && Number(item.score) <= 100 ? `${(Number(item.score) / 10).toFixed(1)}/10` : ""].filter(Boolean).join(" - "))}</span>
@@ -165,7 +193,7 @@ export function renderAnimeBrowserResults() {
 export async function loadAnimeBrowser({ append = false } = {}) {
   const token = ++animeBrowser.requestId;
   ++animeBrowser.openRequestId;
-  openingMediaKey = null;
+  openingMedia = null;
   const page = append ? animeBrowser.page + 1 : 1;
   const sourceName = animeBrowserSourceInfo().name;
   animeBrowser.loading = true;
@@ -243,7 +271,10 @@ export async function openAnimeBrowserTitle(id) {
   const media = animeBrowser.items.find((item) => animeBrowserItemKey(item) === key);
   if (!media) return;
   const token = ++animeBrowser.openRequestId;
-  openingMediaKey = key;
+  const owner = {key, token, epoch: navigationRouteEpoch(), message: `Finding ${media.title} in the LVL catalog…`};
+  openingMedia = owner;
+  const current = () => token === animeBrowser.openRequestId && openingMedia === owner
+    && owner.epoch === navigationRouteEpoch() && viewActive("home") && homeBrowseCategory === "anime";
   const status = $("#anime-browser-status");
   const card = [...($("#anime-browser-results")?.querySelectorAll("[data-anime-id]") || [])]
     .find((item) => item.dataset.animeId === key);
@@ -251,22 +282,26 @@ export async function openAnimeBrowserTitle(id) {
   card?.setAttribute("aria-busy", "true");
   if (status) {
     status.classList.remove("is-error");
-    status.textContent = `Finding ${media.title} in the LVL catalog…`;
+    status.textContent = owner.message;
   }
   try {
     const match = await resolveAnimeBrowserCatalog(media);
-    if (token !== animeBrowser.openRequestId || !viewActive("home") || homeBrowseCategory !== "anime") return;
+    if (!current()) return;
     openTitlePage({ id: match.id, type: match.type, meta: match });
   } catch (error) {
-    if (token === animeBrowser.openRequestId && status?.isConnected) {
+    if (current() && status?.isConnected) {
       status.textContent = error.message || "Could not open anime";
       status.classList.add("is-error");
     }
   } finally {
-    card?.classList.remove("is-resolving");
-    card?.removeAttribute("aria-busy");
-    if (token === animeBrowser.openRequestId) {
-      openingMediaKey = null;
+    // An older click must not clear the same card's newer pending feedback.
+    if (openingMedia === owner || openingMedia?.key !== key || !card?.isConnected) {
+      card?.classList.remove("is-resolving");
+      card?.removeAttribute("aria-busy");
+    }
+    if (openingMedia === owner) {
+      openingMedia = null;
+      if (status?.isConnected && status.textContent === owner.message) status.textContent = animeBrowser.notice || "";
       // A rerender can replace the original card during the lookup. Retire the
       // current card without erasing an error message set by the catch above.
       const latest = [...($("#anime-browser-results")?.querySelectorAll("[data-anime-id]") || [])]
@@ -282,8 +317,10 @@ function queueAnimeBrowserPrefetch(event) {
   const card = event.target.closest?.("[data-anime-id]");
   if (!card || !viewActive("home") || homeBrowseCategory !== "anime") return;
   window.clearTimeout(animeBrowserPrefetchTimer);
+  const epoch = navigationRouteEpoch();
   animeBrowserPrefetchTimer = window.setTimeout(() => {
     animeBrowserPrefetchTimer = null;
+    if (epoch !== navigationRouteEpoch() || !viewActive("home") || homeBrowseCategory !== "anime") return;
     const media = animeBrowser.items.find((item) => animeBrowserItemKey(item) === card.dataset.animeId);
     if (media && card.isConnected) void resolveAnimeBrowserCatalog(media).catch(() => {});
   }, 220);

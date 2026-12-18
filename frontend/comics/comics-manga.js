@@ -8,7 +8,7 @@
 import { buttonMarkup, emptyMarkup, escapeHtml, icon, refreshImages, tabsMarkup, bindTabs, setActiveTab, toast } from "../ui/ui.js";
 import { t } from "../ui/ui-i18n.js";
 import { comicsApi } from "./comics-api.js";
-import { STATUS_LABELS, comicKey, formatLabel, libraryEntry, loadLibrary, rememberEntry } from "./comics-render.js";
+import { STATUS_LABELS, comicKey, formatLabel, libraryEntry, refreshLibraryAfterWrite, rememberEntry } from "./comics-render.js";
 import { mountChapterList } from "./comics-chapters.js";
 import { comicSourcesSection, sourceLanguages } from "./comics-sources.js";
 import { pushScore, pushStatus } from "./comics-tracking.js";
@@ -289,7 +289,7 @@ export function comicAboutMarkup(comic, files = [], index = null, { includeMatch
 }
 
 // The About area's controls: open a file, open a related anime, match a local title.
-export function bindComicAbout(container, current, ctx, { onSourceMatched = () => {} } = {}) {
+export function bindComicAbout(container, current, ctx, { onSourceMatched = () => {}, onSourceMatchedPaint = () => {} } = {}) {
   if (container.dataset.comicsAbout) return;
   container.dataset.comicsAbout = "1";
   let searchSerial = 0;
@@ -324,10 +324,15 @@ export function bindComicAbout(container, current, ctx, { onSourceMatched = () =
       // Only the user's explicit pick/unmatch calls the new local-ID route.
       // The response is identity-checked in comicsApi.sourceMatch.
       await comicsApi.sourceMatch(id, next);
-      if (!currentRoute()) return;
-      searchController?.abort();
-      ++searchSerial;
+      const stillHere = currentRoute() && control.isConnected;
+      if (stillHere) {
+        searchController?.abort();
+        ++searchSerial;
+      }
+      // The confirmed shared mutation belongs to this exact work even when
+      // the initiating controls have retired. Only paint the still-owned UI.
       await onSourceMatched(id);
+      if (stillHere && currentRoute() && control.isConnected) onSourceMatchedPaint(id);
     } catch (error) {
       if (currentRoute()) toast(error?.message || t("Couldn't update this AniList match."));
     } finally {
@@ -337,8 +342,9 @@ export function bindComicAbout(container, current, ctx, { onSourceMatched = () =
   };
   const addVerifiedSourceInfo = async (id, button) => {
     const proof = noMatchProof;
-    const currentRoute = () => proof && container.isConnected && button.isConnected
-      && current().id === id && window.location.pathname + window.location.search === proof.route
+    const ownsRoute = () => proof && container.isConnected && button.isConnected
+      && current().id === id && window.location.pathname + window.location.search === proof.route;
+    const currentRoute = () => ownsRoute()
       && proof.serial === searchSerial && proof.results.contains(button)
       && proof.form.isConnected && container.contains(proof.form)
       && proof.form.querySelector('input[name="q"]')?.value.trim() === proof.draft;
@@ -354,17 +360,20 @@ export function bindComicAbout(container, current, ctx, { onSourceMatched = () =
       // A successful PUT must retire the old zero-result authority even if
       // the user navigated away before the response. Never repeat it silently.
       noMatchProof = null;
-      if (!stillHere) return;
-      searchController?.abort();
-      ++searchSerial;
+      if (stillHere) {
+        searchController?.abort();
+        ++searchSerial;
+      }
       // The existing same-ID refresh retires the old GET /work snapshot and
       // refetches server-verified fields and the local LVL rating control.
-      try { await onSourceMatched(id); }
+      try {
+        await onSourceMatched(id);
+        if (stillHere && ownsRoute()) onSourceMatchedPaint(id);
+      }
       catch {
         // The explicit source-info PUT already succeeded. Never present this
         // as a failed save or retry an ambiguous write automatically.
-        if (container.isConnected && current().id === id
-          && window.location.pathname + window.location.search === proof.route)
+        if (stillHere && ownsRoute())
           toast(t("Source information was saved, but the title could not refresh."));
       }
     } catch (error) {
@@ -400,7 +409,7 @@ export function bindComicAbout(container, current, ctx, { onSourceMatched = () =
       pick.disabled = true;
       try {
         const { workId: target } = await comicsApi.rematch(id, Number(pick.dataset.comicsMatchPick));
-        await loadLibrary({ force: true });
+        await refreshLibraryAfterWrite();
         return ctx.openFeatureTitle({ feature: "comics", item: target, historyMode: "replace" });
       } catch (error) { pick.disabled = false; return toast(error.message); }
     }
@@ -410,7 +419,7 @@ export function bindComicAbout(container, current, ctx, { onSourceMatched = () =
       if (isSourceOnly()) return changeSourceMatch(id, null, event.target.closest("[data-comics-unmatch]"));
       try {
         const { workId: target } = await comicsApi.rematch(id, null);
-        await loadLibrary({ force: true });
+        await refreshLibraryAfterWrite();
         return ctx.openFeatureTitle({ feature: "comics", item: target, historyMode: "replace" });
       } catch (error) { return toast(error.message); }
     }

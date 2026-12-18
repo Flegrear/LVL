@@ -4,6 +4,7 @@ import {
 } from "./frontend/ui/ui.js";
 import { normalizeHomeCategory } from "./frontend/catalog/home-feed.js";
 import { androidSectionsEnabled } from "./frontend/phone/android-sections.js";
+import { tvWatchOnly } from "./frontend/tv/tv-watch-only.js";
 import { installPlaybackTrace } from "./frontend/player/performance-trace.js";
 import { pauseWithReason } from "./frontend/player/pause-provenance.js";
 import { createRecsUi } from "./frontend/recommendations/recs-ui.js";
@@ -90,6 +91,7 @@ import { createTimelineScrubController } from "./frontend/player/phone-seek-inpu
 import { createOverlayEscapeCoordinator } from "./frontend/player/overlay-escape.js";
 import { registerPhonePlayerLifecycle, releaseAndroidTransportTouchFocus } from "./frontend/player/phone-seek-lifecycle.js";
 import { installPhonePlayerControls } from "./frontend/phone/player-controls.js";
+import { installResponsivePlayerBar } from "./frontend/player/responsive-toolbar.js";
 import {
   openTitleEpisodeContextMenu, openWatchEpisodeContextMenu, scrollWatchEpisodesOnWheel,
   setWatchTheaterMode, syncWatchEpisodeHeight, updateChapterButtons, wireWatchChapters,
@@ -361,7 +363,7 @@ const overlayEscape = createOverlayEscapeCoordinator({
       return target === openMenuState?.menu || [
         "app-notifications-popover", "catalog-search-shell", "player-source-menu",
         "player-audio-menu", "player-subtitle-menu", "player-speed-menu",
-        "phone-player-more-panel",
+        "phone-player-more-panel", "responsive-player-more-panel",
       ].includes(target.id);
     return false;
   },
@@ -375,13 +377,17 @@ const overlayEscape = createOverlayEscapeCoordinator({
       dismiss: () => closeUpdateNotificationPopover({ restoreFocus: true }) },
     { node: $("#catalog-search-shell"), active: catalogSearchIsOpen(),
       dismiss: () => closeCatalogSearch({ restoreFocus: true }) },
-    ...["#player-source-menu", "#player-audio-menu", "#player-subtitle-menu", "#player-speed-menu"]
-      .map((selector) => ({ node: player$(selector),
+    ...[["#player-source-menu", "#player-source-switcher"], ["#player-audio-menu", "#player-audio-switcher"],
+      ["#player-subtitle-menu", "#player-toggle-subs"], ["#player-speed-menu", "#speed-select"]]
+      .map(([selector, trigger]) => ({ node: player$(selector),
         active: frame.ownerDocument === document && player$(selector)?.hidden === false,
-        dismiss: () => { closePlayerPopovers(); player$("#speed-select")?.focus?.(); } })),
+        dismiss: () => { closePlayerPopovers(); player$(trigger)?.focus?.(); } })),
     { node: player$("#phone-player-more-panel"), active: frame.ownerDocument === document
       && player$("#phone-player-more-panel")?.hidden === false,
       dismiss: () => phonePlayerUi?.onAndroidBack?.() },
+    { node: player$("#responsive-player-more-panel"), active: frame.ownerDocument === document
+      && player$("#responsive-player-more-panel")?.hidden === false,
+      dismiss: () => responsivePlayerBar?.close({ restoreFocus: true }) },
     ...[...document.querySelectorAll("#title-hero .title-rating-wrap[open]")].map((node) => ({
       node, active: true, dismiss: () => { node.open = false; },
     })),
@@ -503,8 +509,10 @@ window.addEventListener("lvl:pull-refresh", (event) => {
     } else if (current === "home") {
       await loadHomeCatalog({ force: true });
     } else if (current === "library") {
-      const { loadLibrary } = await import("./frontend/comics/comics-render.js");
-      await loadLibrary({ force: true });
+      if (!tvWatchOnly()) {
+        const { loadLibrary } = await import("./frontend/comics/comics-render.js");
+        await loadLibrary({ force: true });
+      }
       renderLibrary();
     } else if (current === "calendar") {
       calendarUi.refresh();
@@ -1010,7 +1018,7 @@ $("#subtitle-preview-rotate")?.addEventListener("click", () => {
   if (androidLibrary) {
     // Feature tabs are installed before this wiring. Books follows Comics and
     // is always disabled, with no route, filter value or corresponding view.
-    if (booksTab) { booksTab.hidden = false; $("#library-filter")?.append(booksTab); }
+    if (booksTab && !tvWatchOnly()) { booksTab.hidden = false; $("#library-filter")?.append(booksTab); }
     const list = $("#library-status-filter");
     const menu = $("#library-status-menu");
     if (list && menu) menu.append(list); // One existing status list for every tab.
@@ -1404,9 +1412,30 @@ window.addEventListener("resize", () => {
   if (window.innerWidth <= 680) setSidebarExpanded(false, { persist: false });
 });
 
+const nativeTvWatch = Boolean(window.LvlAndroid && document.documentElement.classList.contains("lvl-tv"));
 frame.addEventListener("pointerenter", revealPlayerControls);
 frame.addEventListener("pointermove", revealPlayerControls);
-frame.addEventListener("pointerleave", hidePlayerControls);
+frame.addEventListener("pointerleave", nativeTvWatch ? schedulePlayerControlsHide : hidePlayerControls);
+if (nativeTvWatch) {
+  frame.addEventListener("lvl:tv-watch-chrome-wake", revealPlayerControls);
+  for (const type of ["playing", "pause", "ended", "seeking", "seeked"]) video.addEventListener(type, revealPlayerControls);
+  const menus = ["#player-speed-menu", "#player-source-menu", "#player-audio-menu", "#player-subtitle-menu", "#responsive-player-more-panel"];
+  const chromeWatch = new MutationObserver(() => {
+    if (!$("#view-watch")?.classList.contains("is-active")) return;
+    const holding = menus.some(id => frame.querySelector(id)?.hidden === false) ||
+      Boolean(frame.querySelector(".video-loading.is-seek-advisory:not([hidden])")) ||
+      Boolean(document.querySelector("dialog[open]"));
+    if (holding) revealPlayerControls();
+    else schedulePlayerControlsHide();
+  });
+  for (const id of [...menus, "#video-loading"]) {
+    const node = frame.querySelector(id);
+    if (node) chromeWatch.observe(node, { attributes: true, attributeFilter: id === "#video-loading" ? ["class", "hidden"] : ["hidden"] });
+  }
+  for (const dialog of document.querySelectorAll("dialog")) {
+    chromeWatch.observe(dialog, { attributes: true, attributeFilter: ["open"] });
+  }
+}
 // Focus may enter an opacity-hidden control via Tab. Reveal in the same
 // focusin event, before the browser can paint the new focused element.
 const playerChrome = $("#compat-controls");
@@ -1603,7 +1632,12 @@ $("#player-mute").addEventListener("click", () => {
   updateCompatControls();
 });
 $("#player-volume").addEventListener("input", (event) => {
-  void setVolumeFromControls(event.target.value);
+  // The phone adapter owns the hardware media-stream attenuation.
+  if (Object.hasOwn(event.target.dataset, "phoneAttenuation")) return;
+  const operation = setVolumeFromControls(event.target.value);
+  if (document.documentElement.classList.contains("lvl-tv")) {
+    void operation.then(() => document.dispatchEvent(new Event("lvl:tv-player-volume-changed")));
+  }
 });
 // A delegated click must belong to the rows actually rendered for this
 // playback load. A numeric stream index is not a cross-source identity.
@@ -1678,17 +1712,24 @@ $("#player-toggle-subs").addEventListener("click", toggleOwnedCaptionMenu);
 $("#floating-player-captions")?.addEventListener("click", toggleOwnedCaptionMenu);
 // Keep the original player menus as the only action owners. Phone controls
 // manage touch dismissal and geometry without installing duplicate handlers.
-const phonePlayerUi = installPhonePlayerControls({
+const phonePlayerUi = !document.documentElement.classList.contains("lvl-tv") && installPhonePlayerControls({
   win: window,
   closePopovers: () => closePlayerPopovers(),
+  onVolumeInteractionEnd: () => schedulePlayerControlsHide(),
+});
+// The inactive adapter is null, not false: native phone navigation calls close?.
+const responsivePlayerBar = phonePlayerUi ? null : installResponsivePlayerBar({
+  win: window, closePopovers: closePlayerPopovers, revealControls: revealPlayerControls,
+  onClose: schedulePlayerControlsHide,
 });
 registerPhonePlayerLifecycle({
   cancelScrub: () => phoneTimelineScrub?.cancel?.(),
-  onControlsHidden: () => phonePlayerUi?.onControlsHidden?.(),
+  onControlsHidden: () => { phonePlayerUi?.onControlsHidden?.(); responsivePlayerBar?.close(); },
 });
 registerPhonePlayerNavigationHook(() => {
   phoneTimelineScrub?.cancel?.();
   phonePlayerUi?.onNavigation?.();
+  responsivePlayerBar?.close();
 });
 $("#player-subtitle-menu")?.addEventListener("click", (event) => {
   const button = event.target.closest("button");

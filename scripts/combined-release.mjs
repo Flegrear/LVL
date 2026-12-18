@@ -333,7 +333,8 @@ function copyReview(platform, dir, tag, sourceCommit, out) {
         evidence.nativeArtifactId !== process.env.LVL_ANDROID_NATIVE_ARTIFACT_ID || evidence.nativeZipSha256 !== process.env.LVL_ANDROID_NATIVE_SHA256?.toLowerCase()) fail("Android signing/native provenance mismatch");
     const signature = path.join(dir, "signature-evidence.json");
     if (sha256(fs.readFileSync(signature)) !== evidence.signatureEvidenceSha256) fail("Android signature evidence changed");
-    const proof = verifyReleaseDirectory({ dir: assets, version: config.version, evidence: signature });
+    const proof = verifyReleaseDirectory({ dir: assets, version: config.version, evidence: signature,
+      requireFinalReceipt: true, reviewedCommit: sourceCommit, versionCode: config.versionCode });
     if (proof.signerSha256 !== evidence.signerSha256) fail("Android signer mismatch");
     entry = { version: config.version, versionCode: config.versionCode, apks: { arm64: recordFromFile(tag, assets, `LVL-${config.version}-arm64.apk`), x86_64: recordFromFile(tag, assets, `LVL-${config.version}-x86_64.apk`) }, checksums: recordFromFile(tag, assets, "SHA256SUMS"), notice: recordFromFile(tag, assets, "LVL-Android-RELEASE-NOTICE.txt") };
   }

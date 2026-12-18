@@ -9,7 +9,7 @@ import { json, localRequestRejected, methodNotAllowed, readJsonBody } from "./ht
 import { appStateBootstrapEndpoint, appStateEndpoint } from "./app-state.js";
 import {
   cancelTorrentAcquisition, createTorrentSession, discardReplacedDownload, fileDownloadMap,
-  getTorrentSession, releaseTorrentSessionLease, sessionPayload,
+  getTorrentSession, releaseTorrentSessionLease, sessionPayload, setTorrentLeasePause, setTorrentMediaOwner,
 } from "../torrents/torrent-sessions.js";
 import {
   copiedSeekOriginEndpoint, serveIndexedSeek, serveProgressiveSeek, serveRemuxWarmWindow,
@@ -24,28 +24,13 @@ import { downloadSubtitle, searchSubtitles } from "../subtitles/subtitle-search.
 import { romanizeSubtitles } from "../subtitles/romanize.js";
 import { searchLibraryArtwork, serveOptimizedPoster } from "../catalog/artwork.js";
 import { catalogMeta, homeCatalog, searchCatalog } from "../catalog/catalog-api.js";
+import { episodeArtwork } from "../catalog/episode-artwork.js";
 import { searchStreams } from "../catalog/streams.js";
 import { appUpdatesEndpoint } from "../app-updates/updates-api.js";
 import { alignSubtitleTracks, processSubtitleTrack } from "../subtitles/subtitle-alignment.js";
 import { handleStorageApi } from "../persistence/storage-api.js";
 import { handleRecsApi } from "../recommendations/recs-api.js";
 import { attachAndroidHealthProof } from "./server-identity.js";
-
-// Requests only LVL's own page may send. Requests sent by other sites (a page you visit can
-// post to 127.0.0.1) and under other host names (DNS rebinding) are refused, so no other
-// site can change your saved data or start a torrent.
-const LOCAL_ONLY_PATHS = new Set([
-  "/api/app-state", "/api/diagnostics/playback", "/api/browser-coach/status", "/api/browser-coach/decision",
-  "/api/browser-coach/voice-correction", "/api/browser-coach/open-extension-folder", "/api/images/poster",
-  "/api/torrents", "/api/recs", "/api/calendar/releases", "/api/ratings", "/api/health", "/api/clips", "/api/storage",
-]);
-const LOCAL_ONLY_PREFIXES = [
-  "/api/app-state/", "/api/app-updates/", "/api/popup/", "/api/coach/", "/api/torrents/", "/api/recs/",
-  "/api/torrent-acquisitions/",
-  "/api/anki/", "/api/ankiweb/", "/api/clips/", "/api/storage/",
-  "/api/subtitles/", "/api/learning/subtitles/",
-];
-const localOnly = (pathname) => LOCAL_ONLY_PATHS.has(pathname) || LOCAL_ONLY_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 
 const startsWith = (prefix) => (pathname) => pathname.startsWith(prefix);
 
@@ -146,6 +131,53 @@ async function discardReplacedDownloadsEndpoint(req, res) {
   const results = [];
   for (const ticket of tickets) results.push((await discardReplacedDownload(ticket)).status);
   json(res, 200, { results });
+}
+
+// A foreground adoption is not progress or a lease renewal. Only the opaque
+// scoped media owner may subsequently be carried on media requests.
+async function torrentMediaOwnerEndpoint(req, res, url, match) {
+  if (req.method !== "POST") return methodNotAllowed(res, ["POST"]);
+  let body;
+  try {
+    body = await readJsonBody(req, 1024);
+  } catch (error) {
+    if (!req.aborted && !res.destroyed && !res.writableEnded)
+      json(res, error.statusCode === 413 ? 413 : 400, { error: "invalid_torrent_media_owner" });
+    return true;
+  }
+  if (req.aborted || res.destroyed || res.writableEnded) return true;
+  if (url.search || !body || typeof body !== "object" || Array.isArray(body)
+      || Object.keys(body).sort().join(",") !== "fileIndex,generation,incarnation,leaseToken") {
+    json(res, 400, { error: "invalid_torrent_media_owner" });
+    return true;
+  }
+  const result = setTorrentMediaOwner(match[1], body);
+  json(res, result.status, result.status === 200 ? result.payload : { error: result.error });
+  return true;
+}
+
+// A single explicit owner transition, never a status/heartbeat renewal.
+// The lease token stays in the bounded JSON body, not in a new media URL.
+async function torrentPauseEndpoint(req, res, url, match) {
+  if (req.method !== "POST") return methodNotAllowed(res, ["POST"]);
+  let body;
+  try {
+    body = await readJsonBody(req, 1024);
+  } catch (error) {
+    if (!req.aborted && !res.destroyed && !res.writableEnded)
+      json(res, error.statusCode === 413 ? 413 : 400, { error: "invalid_torrent_pause_transition" });
+    return true;
+  }
+  if (req.aborted || res.destroyed || res.writableEnded) return true;
+  if (url.search || !body || typeof body !== "object" || Array.isArray(body)
+      || Object.keys(body).sort().join(",") !== "fileIndex,incarnation,leaseToken,paused,sequence") {
+    json(res, 400, { error: "invalid_torrent_pause_transition" });
+    return true;
+  }
+  // Revalidate the exact live incarnation and lease after the async body read.
+  const result = setTorrentLeasePause(match[1], body);
+  json(res, result.status, result.status === 200 ? result.payload : { error: result.error });
+  return true;
 }
 
 async function torrentEndpoint(req, res, url, torrentMatch) {
@@ -299,6 +331,8 @@ const API_ROUTES = [
   { path: "/api/torrents", handle: postOnly(createTorrentSession) },
   // Deletes downloads a client replaced, by the tickets their release returned.
   { path: "/api/torrents/discard", handle: postOnly(discardReplacedDownloadsEndpoint) },
+  { path: /^\/api\/torrents\/([0-9a-f-]+)\/pause$/, handle: torrentPauseEndpoint },
+  { path: /^\/api\/torrents\/([0-9a-f-]+)\/media-owner$/, handle: torrentMediaOwnerEndpoint },
   { path: /^\/api\/torrent-acquisitions\/([^/]+)$/, handle: async (req, res, _url, match) => {
     if (req.method !== "DELETE") return methodNotAllowed(res, ["DELETE"]);
     const result = await cancelTorrentAcquisition(match[1]);
@@ -321,6 +355,7 @@ const API_ROUTES = [
   { path: "/api/catalog/search", handle: searchCatalog },
   { path: "/api/catalog/home", handle: homeCatalog },
   { path: "/api/catalog/meta", handle: catalogMeta },
+  { path: "/api/catalog/episode-artwork", handle: episodeArtwork },
   { path: "/api/streams", handle: searchStreams },
   { path: "/api/anime/discover", handle: animeDiscoverEndpoint },
   { path: "/api/anime/mal-client-id", handle: postOnly(animeMalClientIdEndpoint) },
@@ -329,8 +364,7 @@ const API_ROUTES = [
 export async function handleApi(req, res, url) {
   // Route ownership must not decide whether a mutation gets a local-origin
   // check. A newly added API endpoint is protected before its handler runs.
-  if ((localOnly(url.pathname) || (req.method !== "GET" && req.method !== "HEAD"))
-      && localRequestRejected(req, res)) return true;
+  if (localRequestRejected(req, res)) return true;
   for (const route of API_ROUTES) {
     const match = typeof route.path === "string" ? route.path === url.pathname
       : route.path instanceof RegExp ? route.path.exec(url.pathname) : route.path(url.pathname);

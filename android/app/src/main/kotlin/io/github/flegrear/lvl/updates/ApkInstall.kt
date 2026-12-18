@@ -295,7 +295,8 @@ object ApkInstall {
         runCatching { StatFs(context.filesDir.absolutePath).availableBytes }.getOrNull()
 
     fun install(context: Context, apk: File, version: String, versionCode: Long,
-                onSessionCreated: (Int) -> Unit, ownedAttemptId: String? = null) {
+                onSessionCreated: (Int) -> Unit, ownedAttemptId: String? = null,
+                withOwner: ((() -> Unit) -> Unit) = { it() }) {
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(context.packageName)
@@ -304,15 +305,20 @@ object ApkInstall {
             setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
             if (Build.VERSION.SDK_INT >= 34) setPackageSource(PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE)
         }
-        val id = installer.createSession(params)
+        var createdSession: Int? = null
         var attempt: Attempt? = null
         try {
-            val created = begin(context, id, version, versionCode, ownedAttemptId)
-            attempt = created
-            // Notification delivery is optional; failure to retire an older
-            // surface must not prevent the verified PackageInstaller attempt.
-            runCatching { context.getSystemService(NotificationManager::class.java).cancel(7) }
-            onSessionCreated(id)
+            withOwner {
+                val id = installer.createSession(params)
+                createdSession = id
+                val created = begin(context, id, version, versionCode, ownedAttemptId)
+                attempt = created
+                // A retired updater must not dismiss its successor's reminder.
+                runCatching { context.getSystemService(NotificationManager::class.java).cancel(7) }
+                onSessionCreated(id)
+            }
+            val id = checkNotNull(createdSession)
+            val created = checkNotNull(attempt)
             Log.i(TAG, "Created LVL APK install session $id, apkBytes=${apk.length()}, dataAvailableBytes=${availableBytes(context)}")
             installer.openSession(id).use { session ->
                 session.openWrite("lvl.apk", 0, apk.length()).use { out ->
@@ -325,13 +331,17 @@ object ApkInstall {
                     .putExtra(EXTRA_LVL_SESSION_ID, id)
                     .putExtra(EXTRA_LVL_ATTEMPT_ID, created.id)
                 val pending = PendingIntent.getBroadcast(context, id, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
-                transition(context, created.id, id, "committing")
-                session.commit(pending.intentSender)
+                withOwner {
+                    check(transition(context, created.id, id, "committing") != null) { "The install attempt was replaced" }
+                    session.commit(pending.intentSender)
+                }
                 Log.i(TAG, "Committed LVL APK install session $id")
             }
         } catch (error: Exception) {
-            runCatching { installer.abandonSession(id) }
-            attempt?.let { runCatching { transition(context, it.id, id, "failed", error.message ?: "Installation couldn't start") } }
+            createdSession?.let { id ->
+                runCatching { installer.abandonSession(id) }
+                attempt?.let { runCatching { transition(context, it.id, id, "failed", error.message ?: "Installation couldn't start") } }
+            }
             throw error
         }
     }

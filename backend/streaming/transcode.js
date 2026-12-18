@@ -21,7 +21,7 @@ import {
 } from "../../server.js";
 import { json } from "../app/http-helpers.js";
 import {
-  internalTorrentSource, rejectOversizeVideo, scheduleSessionExpiry, trackOpenStream,
+  internalTorrentSource, rejectOversizeVideo, scheduleSessionExpiry, trackOpenStream, captureTorrentMediaProgress,
 } from "../torrents/torrent-sessions.js";
 import { copiedSeekOrigin } from "./torrent-stream.js";
 import { trackTorrentProducerRetirement } from "../torrents/directory-admission.js";
@@ -125,6 +125,8 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     json(res, 503, { error: "Media server is shutting down" });
     return;
   }
+  const armMediaProgress = requestUrl?.searchParams?.has("mediaOwner")
+    ? captureTorrentMediaProgress(session, fileIndex, requestUrl, req, res) : null;
   const traceToken = typeof playbackTrace !== "undefined" ? playbackTrace.captureToken(session.id, fileIndex) : null;
   const tracing = Boolean(traceToken);
   const file = session.torrent.files[fileIndex];
@@ -140,7 +142,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
     json(res, 413, { error: `Selected video is too large (max ${Math.round(MAX_TORRENT_VIDEO_BYTES / 1024 / 1024 / 1024)} GB)` });
     return;
   }
-  if (rejectOversizeVideo(res, file)) return;
+  if (rejectOversizeVideo(res, file, session)) return;
   if (!ffmpegPath) {
     json(res, 503, { error: "Bundled FFmpeg binary is unavailable" });
     return;
@@ -314,7 +316,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   // Fragment caches are strictly bound to their exact validated movie clock,
   // source, audio track and FFmpeg plan. Only an EOF-verified complete fMP4 is
   // safe for a native HTMLMediaElement replay. Partial moofs stay internal.
-  let remuxIdentity = plan.video.mode === "copy" ? {
+  let remuxIdentity = !session.ephemeral && plan.video.mode === "copy" ? {
     sessionId: session.id, sourceIdentity: session.infoHash, fileIndex,
     sourceLength: Number(file.length), startSeconds, effectiveStartSeconds,
     ...(explicitCopy ? {copyProbeGeneration,videoStreamIndex:media.video.streamIndex,
@@ -330,7 +332,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
   // recorder verifies complete EOF and the shared cache enforces a hard
   // per-record 64MiB cap. This never authorizes an HEVC/HDR MSE warm seek.
   let encodedAdmission = null;
-  if (!remuxIdentity && startSeconds > 0 && plan.video.mode === "h264"
+  if (!session.ephemeral && !remuxIdentity && startSeconds > 0 && plan.video.mode === "h264"
     && videoEncoder === "libx264" && media?.durationSeconds
     && remainingDuration > 0 && remainingDuration <= 180
     && typeof storage !== "undefined"
@@ -458,6 +460,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
           ...(hevcDiagnostic?hevcOutputDiagnosticHeaders({status:"complete-cache-unobserved"}):{}) });
         commitHevcCopyOwner();
         trackOpenStream(session, res, fileIndex);
+        armMediaProgress?.();
         // Closing the HTTP response also destroys a paused disk source.
         res.once("close", () => cacheStream.destroy());
         const cachePipe = explicitCopy ? pipeOwnedMediaResponse(cacheStream,req,res,copyOwnerCurrent) : pipeline(cacheStream,res);
@@ -664,6 +667,7 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
       ...(runAheadEligible ? { "X-LVL-Remux-Run-Ahead": "verified-local-bounded" } : {}) });
     commitHevcCopyOwner();
     res.flushHeaders?.();
+    armMediaProgress?.();
   }, {isCurrent:explicitCopy ? copyOwnerCurrent : null,
     observePrefix:hevcDiagnostic ? prefix=>{
       // Never await, retry or promote a result that arrives after this gate.
@@ -872,7 +876,10 @@ export async function transcodeTorrentFile(req, res, session, fileIndex, request
       // The recorder is optional, so never let it end the browser's response.
       const finalize = () => settleRecorder(code === 0 && !cancelledByClient
           && ffmpeg.stdout.readableEnded && remuxRecorder.transform.writableFinished);
-      if (remuxRecorder.transform.writableFinished || (retirement && remuxRecorder.transform.destroyed)
+      // A failed startup can close the recorder before the child closes.
+      // Waiting for an already delivered close would strand its cache owner.
+      if (remuxRecorder.transform.writableFinished || remuxRecorder.transform.closed
+          || (retirement && remuxRecorder.transform.destroyed)
           || !ffmpeg.stdout.readableEnded)
         finalize();
       else {

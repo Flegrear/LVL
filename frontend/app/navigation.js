@@ -12,7 +12,7 @@ import { closePlayerPopovers } from "../player/player-menus.js";
 import { clearManualFloating, updateFloatingPlayback } from "../player/floating-player.js";
 import {
   playLibraryEpisode, stopPlaybackIfHiddenAfterNavigation, watchPendingSelection,
-  clearNativeWatchSelection, restoreNativeWatchRecovery, captureSavedPlaybackSelection,
+  clearNativeWatchSelection, restoreAdoptedNativeWatchSelection, restoreNativeWatchRecovery, captureSavedPlaybackSelection,
 } from "../player/torrent-playback.js";
 import { playbackIntentOwner } from "../player/playback-intent.js";
 import { clearAutoNext } from "../watch/episode-navigation.js";
@@ -23,6 +23,7 @@ import { loadHomeCatalog, saveHomePlace } from "../home/home-page.js";
 import { refreshRandomPickIndicator } from "../home/random-pick.js";
 import { catalogSearchIsOpen, closeCatalogSearch } from "../catalog/catalog-search.js";
 import { androidSectionsEnabled } from "../phone/android-sections.js";
+import { tvHiddenLocation, tvHiddenView, tvWatchOnly } from "../tv/tv-watch-only.js";
 
 export function viewActive(name) {
   return Boolean($(`#view-${name}`)?.classList.contains("is-active"));
@@ -41,6 +42,10 @@ let watchRestoreSucceeded = false;
 let watchRestoreAttempt = null;
 let movieReturnSerial = 0;
 let movieReturnOrigin = null;
+let navigationEpoch = 0;
+// Async UI actions may bind to the current navigation incarnation, even when
+// a later navigation returns to exactly the same URL.
+export const navigationRouteEpoch = () => navigationEpoch;
 
 // Only a direct, owned title-to-Watch push may lend its previous history
 // entry to Storage Settings. Never attach a destination to unrelated Watch.
@@ -196,6 +201,7 @@ export function restoreLastWatchOnVisit() {
 
 export function viewFromLocation() {
   const pathname = window.location.pathname.replace(/\/$/, "") || "/";
+  if (tvWatchOnly() && tvHiddenLocation(pathname, window.location.search)) return "home";
   // Retired Android preview pages are noninteractive placeholders. A bookmarked
   // or restored /books or /learning URL reopens the working Watch catalog.
   if (androidSectionsEnabled() && (pathname === "/books" || pathname === "/learning")) return "home";
@@ -225,9 +231,19 @@ export function androidWatchTabDestination() {
 
 export function switchView(view, { historyMode = "push", restoreScroll = false, query } = {}) {
   const androidSections = androidSectionsEnabled();
+  if (tvWatchOnly()) {
+    // Canonicalize a reading bookmark/history entry in place, rather than
+    // leaving a dead Comics/Books/Study page in TV's Back stack.
+    if (tvHiddenLocation(window.location.pathname, window.location.search)) {
+      view = "home";
+      historyMode = "replace";
+      restoreScroll = false;
+    } else if (tvHiddenView(view)) return;
+  }
   // This check MUST precede search dismissal, player cleanup, scroll saves and
   // history writes: disabled future destinations have zero navigation effects.
   if (androidSections && (view === "books" || view === "learning")) return;
+  const epoch = ++navigationEpoch;
   // Old preview deep links are replaced, never added to the Back stack. This
   // also handles a browser history traversal to one of those old entries.
   if (androidSections && ["/books", "/learning"].includes(window.location.pathname.replace(/\/$/, ""))) {
@@ -337,7 +353,7 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   if (view === "watch" && state.currentSource?.sessionId && !state.transferStatsTimer)
     startTransferStats(state.currentSource.sessionId);
   if (view !== "watch") {
-    if (typeof clearNativeWatchSelection === "function") clearNativeWatchSelection();
+    if (typeof clearNativeWatchSelection === "function") clearNativeWatchSelection({ preserveAdopted: true });
     clearAutoNext();
     closePlayerPopovers();
     if ($("#player-subtitle-dialog")?.open) $("#player-subtitle-dialog").close();
@@ -422,7 +438,9 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   }
   if (view === "title") renderTitlePage();
   else if (document.title !== DEFAULT_DOCUMENT_TITLE) document.title = DEFAULT_DOCUMENT_TITLE;
+  if (epoch !== navigationEpoch) return;
   if (typeof refreshRandomPickIndicator === "function") refreshRandomPickIndicator();
+  if (epoch !== navigationEpoch) return;
   const previousKey = lastViewKey;
   lastViewKey = keepQuery ? `${view}${window.location.search}` : view;
   if (restoreScroll) {
@@ -430,26 +448,36 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
     const exact = saved?.url === window.location.pathname + window.location.search + window.location.hash
       && Number.isFinite(saved.scroll) && saved.scroll >= 0;
     const top = exact ? saved.scroll : viewScroll.get(lastViewKey) || 0;
-    requestAnimationFrame(() => window.scrollTo({ top, behavior: "instant" }));
+    requestAnimationFrame(() => {
+      if (epoch === navigationEpoch) window.scrollTo({ top, behavior: "instant" });
+    });
   } else if (previousKey && previousKey !== lastViewKey && previousScrollY !== 0) {
     window.scrollTo({ top: 0, behavior: "instant" });
   }
   if (view === "library") {
     renderLibrary();
+    if (epoch !== navigationEpoch) return;
     void loadHomeCatalog({ skipFreshLibraryRecommendations: true });
   }
+  if (epoch !== navigationEpoch) return;
   if (view === "calendar") calendarUi.activate();
   else calendarUi.deactivate();
+  if (epoch !== navigationEpoch) return;
   clientFeatures.showView(view);
+  if (epoch !== navigationEpoch) return;
   if (view === "settings") {
     renderSettings();
   }
   if (view === "home") void loadHomeCatalog();
+  if (epoch !== navigationEpoch) return;
   if (returningSettingsPlayback) {
     androidSettingsPlaybackDetour = false;
     // The Watch DOM and its actual route are active before any playback request.
     finishWatchSettingsDetour({ resume: true });
   } else if (view === "watch") restoreLastWatchOnVisit();
+  if (epoch !== navigationEpoch) return;
+  if (view === "watch" && typeof restoreAdoptedNativeWatchSelection === "function")
+    restoreAdoptedNativeWatchSelection();
 }
 
 // The phone popover state lives in the app shell, not the router. Register its

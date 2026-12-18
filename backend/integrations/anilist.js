@@ -5,6 +5,8 @@
  * requests (the limit is 30–90 a minute), and a 429 waits for Retry-After.
  */
 
+import { createProviderQueue, readProviderJson, discardResponseBody } from "./provider-response.js";
+
 export const ANILIST_ENDPOINT = "https://graphql.anilist.co";
 export const DETAILS_BATCH = 25;
 const LINKS_PER_ANIME = 25;
@@ -14,8 +16,9 @@ const LINKS_PER_ANIME = 25;
 // static AniList HTTPS origin. The bearer is transient: never put it in a
 // GraphQL variable, URL, error or persisted account record.
 const AUTH_VIEWER_QUERY = "query { Viewer { id name } }";
-const AUTH_LIST_QUERY = `query ($id: Int!) {
-  MediaListCollection(userId: $id, type: ANIME) {
+const AUTH_LIST_QUERY = `query ($id: Int!, $chunk: Int!) {
+  MediaListCollection(userId: $id, type: ANIME, chunk: $chunk, perChunk: 500) {
+    hasNextChunk
     user { id name }
     lists { entries {
       status progress score(format: POINT_10_DECIMAL) updatedAt
@@ -27,31 +30,49 @@ const AUTH_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const authFailure = (message, statusCode = 502) => Object.assign(new Error(message), { statusCode });
 
 async function readBoundedAuthResponse(response) {
-  const declared = Number(response.headers?.get?.("content-length"));
-  if (Number.isFinite(declared) && declared > AUTH_MAX_RESPONSE_BYTES)
-    throw authFailure("AniList returned an oversized authenticated list. Existing ratings were preserved.", 502);
-  if (!response.body?.getReader) throw authFailure("AniList returned an incomplete response. Existing ratings were preserved.");
-  const reader = response.body.getReader();
-  const chunks = [];
-  let bytes = 0;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > AUTH_MAX_RESPONSE_BYTES)
-        throw authFailure("AniList returned an oversized authenticated list. Existing ratings were preserved.");
-      chunks.push(value);
-    }
-  } finally {
-    if (bytes > AUTH_MAX_RESPONSE_BYTES) await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks.map((value) => Buffer.from(value))).toString("utf8"));
+    return await readProviderJson(response, "AniList");
   } catch {
     throw authFailure("AniList returned an invalid authenticated response. Existing ratings were preserved.");
   }
+}
+
+// One complete logical import; never publish an incomplete chunk or accept
+// a changed owner. Custom lists may legitimately repeat the same entry.
+// The upstream pagination API does not supply a snapshot revision.
+async function readCompleteCollection(send, query, variables, expectedOwner = null) {
+  const incomplete = () => authFailure("AniList returned an incomplete or conflicting account list. Existing ratings were preserved.");
+  const lists = [], seen = new Map();
+  let user = expectedOwner, bytes = 0, rows = 0;
+  for (let chunk = 1; chunk <= 24; chunk++) {
+    const collection = (await send(query, { ...variables, chunk }))?.MediaListCollection;
+    const owner = collection?.user;
+    if (!collection && chunk === 1 && !expectedOwner)
+      throw authFailure("That AniList user wasn't found, or their list is private.", 404);
+    if (!Number.isSafeInteger(owner?.id) || owner.id <= 0
+        || typeof owner.name !== "string" || !/^[A-Za-z0-9_-]{2,40}$/.test(owner.name)
+        || (user && (user.id !== owner.id || user.name !== owner.name))
+        || (variables.name && owner.name.toLowerCase() !== variables.name.toLowerCase())
+        || !Array.isArray(collection.lists) || typeof collection.hasNextChunk !== "boolean") throw incomplete();
+    user = owner;
+    bytes += Buffer.byteLength(JSON.stringify(collection));
+    if (bytes > AUTH_MAX_RESPONSE_BYTES || lists.length + collection.lists.length > 300) throw incomplete();
+    for (const list of collection.lists) {
+      if (!Array.isArray(list?.entries) || (rows += list.entries.length) > 11_000) throw incomplete();
+      for (const entry of list.entries) {
+        const id = entry?.media?.id;
+        if (!Number.isSafeInteger(id) || id <= 0
+            || !(entry.score === null || (typeof entry.score === "number" && Number.isFinite(entry.score) && entry.score >= 0 && entry.score <= 10))
+            || !(entry.progress === null || (Number.isSafeInteger(entry.progress) && entry.progress >= 0))) throw incomplete();
+        const signature = JSON.stringify([entry.score, entry.status ?? null, entry.progress, entry.updatedAt ?? null, entry.media.isAdult ?? null]);
+        if (seen.has(id) && seen.get(id) !== signature) throw incomplete();
+        seen.set(id, signature);
+      }
+      lists.push(list);
+    }
+    if (!collection.hasNextChunk) return { user, lists, hasNextChunk: false };
+  }
+  throw incomplete();
 }
 
 export async function verifyAuthenticatedAniListSession({
@@ -82,6 +103,7 @@ export async function verifyAuthenticatedAniListSession({
     } catch {
       throw authFailure("AniList verification could not reach the provider. Existing ratings were preserved.", 502);
     }
+    if (!response.ok) await discardResponseBody(response);
     if (response.status === 401)
       throw authFailure("AniList authorization expired or was revoked. Reconnect your account.", 401);
     if (response.status === 403 || response.status === 429)
@@ -99,16 +121,13 @@ export async function verifyAuthenticatedAniListSession({
     throw authFailure("AniList did not verify the signed-in account. Existing ratings were preserved.", 401);
   if (Viewer.id !== expectedUserId)
     throw authFailure("The connected AniList account changed. Reconnect before importing ratings.", 409);
-  const { MediaListCollection } = await send(AUTH_LIST_QUERY, { id: Viewer.id });
-  if (!MediaListCollection || !Array.isArray(MediaListCollection.lists)
-      || MediaListCollection.user?.id !== Viewer.id
-      || MediaListCollection.user?.name !== Viewer.name)
-    throw authFailure("AniList returned an incomplete account list. Existing ratings were preserved.", 502);
+  const MediaListCollection = await readCompleteCollection(send, AUTH_LIST_QUERY, { id: Viewer.id }, Viewer);
   return { Viewer, MediaListCollection };
 }
 
-const LIST_QUERY = `query ($name: String) {
-  MediaListCollection(userName: $name, type: ANIME) {
+const LIST_QUERY = `query ($name: String, $chunk: Int!) {
+  MediaListCollection(userName: $name, type: ANIME, chunk: $chunk, perChunk: 500) {
+    hasNextChunk
     user { id name }
     lists { entries {
       status progress score(format: POINT_10_DECIMAL) updatedAt
@@ -242,7 +261,7 @@ export function bestAniListMatch(results = [], { title = "", year = null, movie 
 }
 
 export function createAniListClient({ endpoint = ANILIST_ENDPOINT, fetchImpl = globalThis.fetch, minGapMs = 2100, timeoutMs = 20_000, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
-  let queue = Promise.resolve();
+  const enqueue = createProviderQueue("AniList");
   let lastAt = 0;
   let requests = 0;
 
@@ -259,22 +278,21 @@ export function createAniListClient({ endpoint = ANILIST_ENDPOINT, fetchImpl = g
     });
     if (response.status === 429 && attempt < 2) {
       const seconds = Math.min(65, Math.max(5, Number(response.headers?.get?.("retry-after")) || 60));
+      await discardResponseBody(response);
       await sleep(seconds * 1000);
       return send(query, variables, attempt + 1, raw);
     }
-    const payload = await response.json().catch(() => null);
+    const payload = await readProviderJson(response, "AniList");
     if (!response.ok || payload?.errors?.length) {
       const message = payload?.errors?.[0]?.message || `AniList answered HTTP ${response.status}`;
       throw Object.assign(new Error(!raw && /not found/i.test(message) ? "That AniList user wasn't found, or their list is private." : message), { status: response.status });
     }
-    return payload?.data || {};
+    if (!payload?.data || typeof payload.data !== "object" || Array.isArray(payload.data))
+      throw Object.assign(new Error("AniList returned an incomplete response"), { statusCode: 502 });
+    return payload.data;
   }
 
-  const request = (query, variables, raw = false) => {
-    const run = queue.then(() => send(query, variables, 0, raw));
-    queue = run.catch(() => {});
-    return run;
-  };
+  const request = (query, variables, raw = false) => enqueue(() => send(query, variables, 0, raw));
 
   return {
     get requests() { return requests; },
@@ -284,7 +302,9 @@ export function createAniListClient({ endpoint = ANILIST_ENDPOINT, fetchImpl = g
       return request(query, variables, true);
     },
     async userList(username) {
-      return normalizeAniListList(await request(LIST_QUERY, { name: String(username || "").trim() }));
+      return enqueue(async () => normalizeAniListList({
+        MediaListCollection: await readCompleteCollection(send, LIST_QUERY, { name: String(username || "").trim() }),
+      }));
     },
     /** Details (and, with links, the fans' recommendations) for up to DETAILS_BATCH ids per request. */
     async details(ids = [], { links = false } = {}) {

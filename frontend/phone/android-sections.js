@@ -10,9 +10,9 @@ export function androidSectionsEnabled(win = globalThis.window) {
 const SETTINGS_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33 1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82 1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const CALENDAR_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="5.5" width="17" height="15" rx="2"/><path d="M7.5 3.5v4M16.5 3.5v4M3.5 10h17M8 14h3M8 17.5h5"/></svg>';
 const BOOKS_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 6c-2.8-1.8-5.3-2-9-1v13c3.7-1 6.2-.8 9 1 2.8-1.8 5.3-2 9-1V5c-3.7-1-6.2-.8-9 1ZM12 6v13"/></svg>';
-// Comics is a speech-balloon panel, not the open-book silhouette of the
-// disabled future Books destination. Only the Android feature registers it.
-const COMICS_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 4.5h11a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H8l-4 3v-14a2 2 0 0 1 2-2Z"/><path d="M18 8.5h1a2 2 0 0 1 2 2v9l-3-2h-3"/><path d="M8 10h6M8 13h4"/></svg>';
+// A comic page with asymmetric panels, distinct from Books and Library.
+// Match the shared 24-unit outline icon system.
+const COMICS_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="4" y="3.5" width="16" height="17" rx="1.5"/><path d="M4 11h16M13 11v9.5M8 7h8"/></svg>';
 const androidComicsNavView = Object.freeze({
   ...androidComicsView,
   nav: Object.freeze({ ...androidComicsView.nav, icon: COMICS_ICON }),

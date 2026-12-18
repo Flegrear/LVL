@@ -76,6 +76,7 @@ namespace LanguageVideoLearner
         private ToolStripMenuItem checkItem;
         private ToolStripMenuItem installItem;
         private TcpListener bridge;
+        private readonly HashSet<TcpClient> bridgeClients = new HashSet<TcpClient>();
         private string secret;
         private bool automatic;
         private int intervalDays = AutomaticCheckIntervalDays;
@@ -566,7 +567,9 @@ namespace LanguageVideoLearner
                 secret = Convert.ToBase64String(random);
                 bridge = new TcpListener(IPAddress.Loopback, 0);
                 bridge.Start(4);
-                ThreadPool.QueueUserWorkItem(delegate { AcceptConnections(); });
+                TcpListener owner = bridge;
+                string ownerSecret = secret;
+                ThreadPool.QueueUserWorkItem(delegate { AcceptConnections(owner, ownerSecret); });
                 return ((IPEndPoint)bridge.LocalEndpoint).Port + ":" + secret;
             }
         }
@@ -581,28 +584,42 @@ namespace LanguageVideoLearner
                     bridge = null;
                 }
                 secret = null;
+                foreach (TcpClient client in bridgeClients)
+                    try { client.Close(); } catch (Exception) { }
+                bridgeClients.Clear();
             }
         }
 
-        private void AcceptConnections()
+        private void AcceptConnections(TcpListener owner, string ownerSecret)
         {
             while (true)
             {
                 TcpClient client;
                 try
                 {
-                    TcpListener listener;
-                    lock (gate) listener = bridge;
-                    if (listener == null) return;
-                    client = listener.AcceptTcpClient();
+                    client = owner.AcceptTcpClient();
                 }
                 catch (SocketException) { return; }
                 catch (ObjectDisposedException) { return; }
-                ThreadPool.QueueUserWorkItem(delegate { Answer(client); });
+                lock (gate)
+                {
+                    if (!ReferenceEquals(bridge, owner) || bridgeClients.Count >= 8)
+                    {
+                        client.Close();
+                        continue;
+                    }
+                    bridgeClients.Add(client);
+                }
+                Stopwatch deadline = Stopwatch.StartNew();
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { Answer(client, owner, ownerSecret, deadline); }
+                    finally { lock (gate) bridgeClients.Remove(client); }
+                });
             }
         }
 
-        private void Answer(TcpClient client)
+        private void Answer(TcpClient client, TcpListener owner, string ownerSecret, Stopwatch deadline)
         {
             using (client)
             {
@@ -614,20 +631,31 @@ namespace LanguageVideoLearner
                     MemoryStream bytes = new MemoryStream();
                     while (bytes.Length < 4096)
                     {
+                        long remaining = 3000 - deadline.ElapsedMilliseconds;
+                        if (remaining <= 0) return;
+                        stream.ReadTimeout = (int)remaining;
                         int ch = stream.ReadByte();
+                        if (deadline.ElapsedMilliseconds >= 3000) return;
                         if (ch == 10) break;
                         if (ch < 0) return;
                         bytes.WriteByte((byte)ch);
                     }
                     if (bytes.Length >= 4096) return;
-                    Dictionary<string, object> command = json.Deserialize<Dictionary<string, object>>(
-                        Encoding.UTF8.GetString(bytes.ToArray()));
+                    // A malformed UTF-8 request is not a valid command. Keep
+                    // the per-connection serializer separate from updater state.
+                    JavaScriptSerializer requestJson = new JavaScriptSerializer();
+                    Dictionary<string, object> command = requestJson.Deserialize<Dictionary<string, object>>(
+                        new UTF8Encoding(false, true).GetString(bytes.ToArray()));
                     string received = Value(command, "secret");
-                    string actual;
-                    lock (gate) actual = secret;
-                    if (string.IsNullOrEmpty(actual) || !EqualSecret(received, actual)) return;
-                    object result = HandleCommand(command);
-                    byte[] response = Encoding.UTF8.GetBytes(json.Serialize(result) + "\n");
+                    object result;
+                    lock (gate)
+                    {
+                        if (deadline.ElapsedMilliseconds >= 3000 ||
+                            !ReferenceEquals(bridge, owner) || !bridgeClients.Contains(client) ||
+                            !EqualSecret(received, ownerSecret)) return;
+                        result = HandleCommand(command);
+                    }
+                    byte[] response = Encoding.UTF8.GetBytes(requestJson.Serialize(result) + "\n");
                     stream.Write(response, 0, response.Length);
                 }
                 catch (Exception failure)

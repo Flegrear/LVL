@@ -5,6 +5,12 @@
   position:fixed; inset:0; z-index:2000; display:grid; grid-template-columns:300px minmax(0, 1fr); grid-template-rows:minmax(0, 1fr); background:var(--reader-bg); color:var(--reader-fg); font-family:var(--ui-font-sans); }
 .reader[data-sidebar="closed"] { grid-template-columns:0 minmax(0, 1fr); }
 .reader[data-sidebar="closed"] .reader__side { display:none; }
+/* Keep the reading surface at the same RGB brightness as the page filter.
+   The chrome remains legible and the fixed reader itself is never filtered. */
+.reader { --reader-content-bg:var(--reader-bg); }
+@supports (color:color-mix(in srgb, white, black)) {
+  .reader { --reader-content-bg:color-mix(in srgb, var(--reader-bg) var(--reader-brightness-percent, 100%), black); }
+}
 .reader[data-theme="dark"] { --reader-bg:#1b1b1d; --reader-chrome:#232326; --reader-field:#2b2b2f; --reader-pop:rgba(36,36,40,.98); }
 .reader[data-theme="sepia"] { --reader-bg:#f1e7d0; --reader-chrome:#e6d9bc; --reader-fg:#2e2617; --reader-line:rgba(46,38,23,.16); --reader-muted:rgba(46,38,23,.66);
   --reader-hover:rgba(46,38,23,.07); --reader-active:rgba(46,38,23,.14); --reader-field:#f6eedb; --reader-pop:rgba(240,230,207,.98); }
@@ -108,7 +114,7 @@
 .reader__hint { margin:22px 0 0; color:#aaa; font-size:13px; line-height:1.45; }
 
 /* Page */
-.reader__stage { position:relative; grid-row:2; display:flex; align-items:center; justify-content:center; min-height:0; overflow:auto; outline:none; background:var(--reader-bg); }
+.reader__stage { position:relative; grid-row:2; display:flex; align-items:center; justify-content:center; min-height:0; overflow:auto; outline:none; background:var(--reader-content-bg); }
 .reader[data-layout="vertical"] .reader__stage { display:block; }
 .reader__spread { display:flex; justify-content:center; align-items:center; gap:2px; max-width:100%; max-height:100%; height:100%; }
 .reader__page { user-select:none; -webkit-user-drag:none; filter:var(--reader-page-filter, none); }
@@ -158,7 +164,7 @@
 /* A chapter boundary is part of cascade reading, not a popup that replaces
    the last image. Keep scrolling past this marker to enter the next chapter. */
 .reader__chapter-boundary,
-.reader__chapter-start { box-sizing:border-box; width:min(100%,900px); margin:0 auto; color:var(--reader-fg); background:var(--reader-bg); text-align:center; }
+.reader__chapter-start { box-sizing:border-box; width:min(100%,900px); margin:0 auto; color:var(--reader-fg); background:var(--reader-content-bg); text-align:center; }
 .reader__chapter-boundary[hidden] { display:none; }
 .reader__chapter-boundary { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-height:74px; padding:12px 16px; border-top:1px solid var(--reader-line); }
 .reader__chapter-start { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-height:52px; padding:10px 16px; border-bottom:1px solid var(--reader-line); }

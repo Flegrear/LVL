@@ -1,5 +1,5 @@
 // The Watch page: episode list, title info, side panel and theater mode.
-import { artworkFallback, escapeHtml, icon, refreshImages, toast } from "../ui/ui.js";
+import { artworkFallback, chapterArtworkMarkup, escapeHtml, icon, refreshImages, toast } from "../ui/ui.js";
 import { boundedPosterUrl, formatRuntime, metahubVariant, posterSrcset } from "../catalog/home-feed.js";
 import { chapterCode, chapterWatchStatus } from "../../shared/media/series-sources.js";
 import { ANILIST_STATUS_LABELS, anilistProgressText, seriesAniList } from "../anilist/anilist-library.js";
@@ -10,11 +10,11 @@ import { frame, state, video } from "../../app.js";
 import { saveLibrary } from "../app/saved-state.js";
 import { $ } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
-import { navigateWatchToLibrary, switchView } from "../app/navigation.js";
+import { navigateWatchToLibrary, navigationRouteEpoch, switchView, viewActive } from "../app/navigation.js";
 import { closePopupMenu, contextMenuPosition, isNativeTextMenuTarget, openPopupMenu, wirePopupMenu } from "../ui/popup-menu.js";
 import { playerLoadingLibraryId, resumePlayback, seekPlayerTo, setPlayerLoadingTitle } from "../player/player-core.js";
 import { continuationVideoQuality } from "../player/video-quality-intent.js";
-import { playLibraryEpisode, watchPendingSelection } from "../player/torrent-playback.js";
+import { playbackLoadRequestId, playLibraryEpisode, watchPendingSelection } from "../player/torrent-playback.js";
 import {
   currentLibraryEpisode, explicitlyUnwatchedChapter, flushAniListUnwatches, markTitleChapterWatched,
   pendingAniListUnwatches, toggleEpisodeWatched, watchEpisodeStatus,
@@ -166,7 +166,7 @@ function renderWatchInfo(series, entry) {
   // Home's abbreviated synopsis is useful while loading, but does not contain
   // cast, status or the episode stills. Always request the full title record.
   const full = (series.type === "movie" ? movieArtRecords : catalogChapterLists).get(catalogId)?.meta;
-  if (!full && /^tt\d{5,12}$/.test(catalogId)) {
+  if (/^tt\d{5,12}$/.test(catalogId)) {
     if (series.type === "movie") libraryArtFor({ ...series, catalogId }, refreshWatchCatalogDetails, { full: true });
     else catalogChapterList(catalogId, refreshWatchCatalogDetails);
   }
@@ -341,7 +341,7 @@ export function renderWatchChapters() {
   const cached = hasCatalog ? catalogChapterLists.get(catalogId)?.list : null;
   // Fetch even when the collapsible chapter panel is closed. A previously
   // collapsed panel used to show only saved episodes indefinitely.
-  if (hasCatalog && !cached) catalogChapterList(catalogId, refreshWatchCatalogDetails);
+  if (hasCatalog) catalogChapterList(catalogId, refreshWatchCatalogDetails);
   const collected = new Map();
   if (cached) {
     for (const season of cached.seasons || []) {
@@ -383,12 +383,9 @@ export function renderWatchChapters() {
   if (seasonsNode) {
     seasonsNode.hidden = seasons.length < 2;
     const seasonsMarkup = seasons.length < 2 ? "" : `<h3 class="watch-side-heading">Seasons</h3><div class="watch-season-tiles">${seasons.map(([season, episodes]) => {
-      const still = episodes.find((item) => item.thumbnail)?.thumbnail || "";
-      const image = still || wideFallback;
-      const backup = still ? wideFallback : posterFallback;
-      const picture = image
-        ? `<img src="${escapeHtml(image)}" alt="" loading="lazy" decoding="async" data-fallback="wide" data-fallback-title="${escapeHtml(series.title)}"${backup && backup !== image ? ` data-fallback-src="${escapeHtml(backup)}"` : ""} />`
-        : `<img src="${escapeHtml(artworkFallback(series.title, { ratio: "wide", label: `Season ${season}` }))}" alt="" />`;
+      const still = episodes.find((item) => item.thumbnail) || episodes.find((item) => item.id);
+      const picture = chapterArtworkMarkup({ thumbnail: still?.thumbnail, imdbId: hasCatalog && still?.id ? catalogId : "",
+        season, episode: still?.episode, title: series.title, label: `Season ${season}`, backdrop: wideFallback, poster: posterFallback });
       const finished = episodes.filter((item) => watchEpisodeStatus(series, item).watched).length;
       return `<button type="button" class="watch-season-tile${String(season) === String(watchSelectedSeason) ? " is-selected" : ""}"
         data-watch-season="${season}" aria-pressed="${String(season) === String(watchSelectedSeason)}">
@@ -423,12 +420,9 @@ export function renderWatchChapters() {
           ...(lookup?.status === "ready" ? lookup.rows.map((stream) => ({ kind: "remote", stream, peers: Number(stream.peers) || 0 }))
             .filter((item) => !sourceRefs.some((ref) => String(ref.entry?.id || "").toLowerCase() === String(item.stream.infoHash || "").toLowerCase())) : []),
         ].sort((a, b) => b.peers - a.peers).slice(0, 3);
-        const thumbnail = chapter.thumbnail || wideFallback;
-        const backup = chapter.thumbnail ? wideFallback : posterFallback;
-        const picture = thumbnail
-          ? `<img src="${escapeHtml(thumbnail)}" alt="" loading="lazy" decoding="async" data-fallback="wide" data-fallback-title="${escapeHtml(series.title)}"${backup && backup !== thumbnail ? ` data-fallback-src="${escapeHtml(backup)}"` : ""} />`
-          : `<img src="${escapeHtml(artworkFallback(series.title, { ratio: "wide", label: code }))}" alt="" />`;
-        watchChapterActions.set(actionKey, { best, candidates, sourceRefs, saved: chapter.stored || null, catalog: chapter.id ? chapter : null, entry, series, list: cached, current });
+        const picture = chapterArtworkMarkup({ thumbnail: chapter.thumbnail, imdbId: hasCatalog && chapter.id ? catalogId : "",
+          season: chapter.season, episode: chapter.episode, title: series.title, label: code, backdrop: wideFallback, poster: posterFallback });
+        watchChapterActions.set(actionKey, { best, candidates, sourceRefs, saved: chapter.stored || null, catalog: chapter.id ? chapter : null, entry, series, list: cached, current, watchOwner: source });
         return `<li class="watch-episode${current ? " is-current" : ""}${status.watched ? " is-watched" : ""}" tabindex="0"
           data-watch-episode-code="${escapeHtml(actionKey)}" aria-label="${escapeHtml(`${code} ${name}, ${current ? "currently playing" : label}. Press Shift+F10 for actions`)}" aria-keyshortcuts="Shift+F10">
           <div class="watch-episode__shell">
@@ -643,13 +637,19 @@ export function wireWatchChapters() {
         const resumeAtSeconds = resume ? Math.max(0, (resume.positionMs - 5000) / 1000) : 0;
         void playLibraryEpisode(source.entry.id, Number(source.episode.fileIndex), { resumeAtSeconds, qualityIntent: continuationVideoQuality(state.currentSource) });
       } else if (action.catalog && action.list) {
+        const owner = watchPendingSelection || state.currentSource;
+        if (!owner || action.watchOwner !== owner || !viewActive("watch")) return;
+        const watchSourceClick = { owner, routeEpoch: navigationRouteEpoch(), loadId: playbackLoadRequestId };
         const view = {
           meta: { id: watchCatalogIdFor(action.series) || action.entry.catalogId, type: "series",
             name: action.entry.displayTitle || action.entry.title, poster: action.entry.coverUrl || "", aliases: action.entry.aliases || [] },
           seasons: action.list.seasons,
         };
-        void addCatalogChapterSource(view, action.catalog, chosen.stream, { play: true, quiet: true, qualityIntent: continuationVideoQuality(state.currentSource) })
-          .catch((error) => toast(error.message || "Could not play this episode source", { tone: "error" }));
+        void addCatalogChapterSource(view, action.catalog, chosen.stream, { play: true, quiet: true, qualityIntent: continuationVideoQuality(state.currentSource), watchSourceClick })
+          .catch((error) => {
+            if (error.name !== "AbortError" && viewActive("watch") && navigationRouteEpoch() === watchSourceClick.routeEpoch)
+              toast(error.message || "Could not play this episode source", { tone: "error" });
+          });
       }
       renderWatchChapters();
       return;

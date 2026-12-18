@@ -9,6 +9,8 @@
 // - Downloads the page makes from blob or data URLs are saved to Downloads by the app,
 //   because the WebView can't read those URLs once the page has revoked them.
 import * as sharedOverlayHost from "../ui/overlay-host.js";
+import { t } from "../ui/ui-i18n.js";
+import { createPlayerVolumeRail, setPlayerVolumePercent } from "../player/browser-media.js";
 
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const activeBridges = new WeakMap();
@@ -25,7 +27,7 @@ export function handleAndroidBack(win, doc, options) {
   if (closeTopmost(doc, options)) return true;
   return settingsBackHandlers.get(win)?.() === true;
 }
-const PLAYBACK_EVENTS = ["play", "playing", "pause", "ended", "emptied", "loadedmetadata", "seeked", "ratechange", "durationchange", "waiting"];
+const PLAYBACK_EVENTS = ["play", "playing", "pause", "ended", "emptied", "loadedmetadata", "seeking", "seeked", "ratechange", "durationchange", "waiting", "volumechange", "error"];
 // A phone held either way (tablets keep the page around the player).
 export const AUTO_FULLSCREEN_QUERY = "(hover: none) and (pointer: coarse) and (max-width: 680px), (hover: none) and (pointer: coarse) and (max-height: 680px)";
 
@@ -115,6 +117,175 @@ export function navigateAndroidBack(win, expectedHref) {
       typeof win.history?.back !== "function") return false;
   win.history.back();
   return true;
+}
+
+// Put all hardware gain behind the foreground Watch owner. This is separate
+// from Android's media stream and does not change the user's player mute.
+export function createNativePhoneVolume(win, doc, video, onChange) {
+  const frame = doc.getElementById("video-frame");
+  const watch = doc.getElementById("view-watch");
+  if (!frame || !watch || !video || /\bLVL-Android-TV\//i.test(win.navigator?.userAgent || "")
+      || doc.documentElement.classList.contains("lvl-tv")) return null;
+  const root = doc.documentElement;
+  const hud = createPlayerVolumeRail(win, frame, { id: "phone-volume-hud", label: t("Volume") });
+  const range = doc.getElementById("player-volume");
+  let key = "";
+  let owner = 0;
+  let serial = 0;
+  let value = 100;
+  let request = false;
+  let failedOwner = 0;
+  let level = null;
+  let adjustable = false;
+  let nativeMuted = false;
+  let sliderTimer = null;
+  let requestedStep = null;
+
+  const open = () => !doc.hidden && watch.classList.contains("is-active")
+    && !watch.classList.contains("is-floating") && !root.classList.contains("android-pip")
+    && !root.classList.contains("lvl-tv") && frame.classList.contains("has-video");
+  const currentKey = () => open() ? video.__lvlSourceOwner || video.currentSrc || "open-watch" : "";
+  const active = () => open() && Boolean(video.currentSrc)
+    && video.readyState >= 2 && video.videoWidth > 0
+    && !video.paused && !video.ended && !video.error && !video.seeking;
+  const local = () => {
+    try {
+      const source = video.currentSrc;
+      return source === video.src && !!source
+        && new URL(source, doc.baseURI).origin === new URL(doc.baseURI).origin;
+    } catch { return false; }
+  };
+  const muted = () => video.muted || video.volume === 0;
+  const available = () => active() && !muted() && local() && video.volume === 1
+    && !!(win.AudioContext || win.webkitAudioContext) && failedOwner !== owner;
+  const measured = () => {
+    const silence = muted() || nativeMuted;
+    const base = silence ? 0 : level ?? 0;
+    const boost = base === 100 ? value : 100;
+    return { base, boost, total: base === 100 ? boost : base, silence };
+  };
+  const paint = () => {
+    if (range?.dataset?.phoneAttenuation === undefined) return;
+    const { base, boost, total, silence } = measured();
+    range.disabled = !open() || !adjustable || level === null || silence;
+    if (range.value !== String(base)) range.value = String(base);
+    range.style.setProperty("--volume-fill", `${base}%`);
+    range.parentElement?.style.setProperty("--phone-boost-display", `${boost - 100}%`);
+    range.setAttribute("aria-valuetext", silence ? t("Muted") : level === null ? t("Use Android volume buttons") : `${total}%`);
+  };
+  const stopSlider = () => {
+    requestedStep = null;
+    if (sliderTimer !== null) win.clearTimeout(sliderTimer);
+    sliderTimer = null;
+  };
+  const clearBoost = () => {
+    serial += 1;
+    if (value !== 100 || request) {
+      // Reset gain without ever raising any pre-existing media attenuation.
+      void setPlayerVolumePercent(video, Math.round(video.volume * 100));
+    }
+    value = 100;
+    request = false;
+  };
+  const sync = () => {
+    const next = currentKey();
+    if (next !== key) {
+      clearBoost();
+      stopSlider();
+      hud.hide();
+      level = null;
+      adjustable = false;
+      nativeMuted = false;
+      key = next;
+      owner = owner >= 2_000_000_000 ? 1 : owner + 1;
+      failedOwner = 0;
+    }
+    if (!available() && (value !== 100 || request)) {
+      clearBoost();
+      hud.hide();
+    }
+    if (!open()) hud.hide();
+    paint();
+  };
+  const snapshot = () => {
+    sync();
+    return { volumeWatch: Boolean(key) && owner > 0 && open(), volumeOwner: owner,
+      volumeBoost: value, volumeMuted: muted(), volumeCanBoost: available() };
+  };
+  const show = (unavailable = false) => {
+    const { base, boost, silence } = measured();
+    hud.show(base, boost, { muted: silence, description: silence ? t("Muted")
+      : unavailable ? `${base}% · ${t("Audio boost unavailable")}` : "" });
+  };
+  const command = (message) => {
+    if (!message || typeof message !== "object") return false;
+    sync();
+    if (!message.owner || message.owner !== owner || !open()) return false;
+    if (message.reset === true) {
+      clearBoost();
+      hud.hide();
+      paint();
+      onChange();
+      return true;
+    }
+    const percent = message.mediaPercent;
+    if (percent !== null && (!Number.isInteger(percent) || percent < 0 || percent > 100)) return false;
+    level = percent;
+    adjustable = message.adjustable === true;
+    nativeMuted = message.nativeMuted === true;
+    if (message.clearBoost === true || nativeMuted || (level !== 100 && (value !== 100 || request))) clearBoost();
+    paint();
+    if (message.dismiss === true) hud.hide();
+    else if (message.show !== false && level !== null) show();
+    if (message.target === null) return true;
+    const target = message.target;
+    if (!Number.isInteger(target) || target < 100 || target > 200 || target % 5 !== 0
+        || muted() || nativeMuted || (target > 100 && (!available() || level < 100))) {
+      onChange();
+      return false;
+    }
+    const attempt = ++serial;
+    const fixedOwner = owner;
+    request = true;
+    void setPlayerVolumePercent(video, target).then((ok) => {
+      sync();
+      if (attempt !== serial || fixedOwner !== owner) return;
+      request = false;
+      if (!ok) {
+        value = 100;
+        failedOwner = owner;
+      } else value = target;
+      paint();
+      show(!ok);
+      onChange();
+    }, () => {
+      if (attempt !== serial || fixedOwner !== owner) return;
+      clearBoost();
+      failedOwner = owner;
+      paint();
+      show(true);
+      onChange();
+    });
+    return true;
+  };
+  const requestNative = (percent) => {
+    try { win.LvlAndroid?.phoneMediaVolume?.(owner, percent); } catch {}
+  };
+  range?.addEventListener?.("input", () => {
+    if (range.dataset?.phoneAttenuation === undefined || range.disabled || !adjustable || !open() || currentKey() !== key) return;
+    requestedStep = Math.round(Math.max(0, Math.min(100, Number(range.value) || 0)));
+    if (sliderTimer !== null) return;
+    const forOwner = owner;
+    sliderTimer = win.setTimeout(() => {
+      sliderTimer = null;
+      const step = requestedStep;
+      requestedStep = null;
+      if (step !== null && forOwner === owner && adjustable && open() && currentKey() === key) requestNative(step);
+    }, 65);
+  });
+  doc.addEventListener("visibilitychange", onChange);
+  win.addEventListener?.("focus", () => { onChange(); if (open() && owner > 0) requestNative(-1); });
+  return { command, snapshot };
 }
 
 export function playbackSnapshot(doc) {
@@ -227,16 +398,18 @@ export function startAndroidBridge(win = globalThis.window) {
   // E's reader owns scroll/page/chrome state; this class must never hide its content.
   const acknowledgeReaderImmersive = (on) => root.classList.toggle("android-reader-immersive", Boolean(on));
 
-  // Playback state: sent on player events and title changes, never on every timeupdate.
+  // Playback + volume authority are sent on relevant events, not every video frame.
   let lastSent = "";
+  let handsetVolume = null;
   const report = () => {
     const snapshot = playbackSnapshot(doc);
-    const text = JSON.stringify(snapshot);
+    const text = JSON.stringify(handsetVolume ? { ...snapshot, ...handsetVolume.snapshot() } : snapshot);
     if (text === lastSent) return;
     lastSent = text;
     try { native.playbackState(text); } catch {}
   };
   const video = doc.getElementById("video");
+  handsetVolume = createNativePhoneVolume(win, doc, video, report);
   for (const type of PLAYBACK_EVENTS) video?.addEventListener(type, report);
   const title = doc.getElementById("player-now-title");
   if (title && win.MutationObserver) new win.MutationObserver(report).observe(title, { childList: true, characterData: true, subtree: true });
@@ -249,7 +422,8 @@ export function startAndroidBridge(win = globalThis.window) {
   // On a phone a new video plays fullscreen right away, as video apps do. Once per video:
   // after the user leaves fullscreen it stays that way until another video starts or the
   // player is left.
-  const phone = win.matchMedia?.(AUTO_FULLSCREEN_QUERY);
+  const tv = root.classList.contains("lvl-tv") || /\bLVL-Android-TV\//i.test(win.navigator?.userAgent || "");
+  const phone = !tv && win.matchMedia?.(AUTO_FULLSCREEN_QUERY);
   const watch = doc.getElementById("view-watch");
   const settings = doc.getElementById("view-settings");
   const frame = doc.getElementById("video-frame");
@@ -260,21 +434,28 @@ export function startAndroidBridge(win = globalThis.window) {
       && Number.isSafeInteger(history.lvlAndroidSettingsBack) && history.lvlAndroidSettingsBack > 0
       && Boolean(video?.__lvlSourceOwner) && video.__lvlSourceOwner === fullscreenOffered;
   };
-  video?.addEventListener("play", () => {
-    // New player loads publish a stable file owner. The fallback retains the
-    // legacy bridge contract for pages without that source-owner integration.
+  const offerFullscreen = () => {
+    if (tv && (doc.hidden || !watch?.classList.contains("is-active") || watch.classList.contains("is-floating") ||
+        !frame?.classList.contains("has-video") || frame.classList.contains("is-sync-preroll") ||
+        frame.classList.contains("source-transition") || !video?.currentSrc ||
+        video.paused || video.ended || video.seeking || video.readyState < 2 || video.videoWidth < 1)) return;
+    // One stable file owner, even when a seek later recreates its decoder.
     const key = video.__lvlSourceOwner || `${video.currentSrc || video.src || ""}|${(title?.textContent || "").trim()}`;
     if (!key || key === fullscreenOffered) return;
     fullscreenOffered = key;
-    if (!phone?.matches || doc.fullscreenElement || root.classList.contains("android-pip") || root.classList.contains("android-fullscreen")) return;
+    if ((!tv && !phone?.matches) || doc.fullscreenElement || root.classList.contains("android-pip") || root.classList.contains("android-fullscreen")) return;
     report();
     setFullscreen(true);
-  });
+  };
+  // Phone keeps the existing Play/rotation behavior. TV waits for real,
+  // viewable playback instead of fullscreening a paused or preroll decoder.
+  video?.addEventListener(tv ? "playing" : "play", offerFullscreen);
   const observe = (element) => {
     if (element && win.MutationObserver) new win.MutationObserver(() => {
       // The router suspends an owned Watch player during its Settings detour.
       // Keep the prior offer so resuming that same file does not rotate again.
       if (watch && !watch.classList.contains("is-active") && !sameWatchSettingsOwner()) fullscreenOffered = null;
+      if (tv && element === frame) offerFullscreen();
       report();
     }).observe(element, { attributes: true, attributeFilter: ["class"] });
   };
@@ -333,6 +514,7 @@ export function startAndroidBridge(win = globalThis.window) {
     fullscreen: (on) => { root.classList.toggle("android-fullscreen", Boolean(on)); report(); },
     requestReaderImmersive: (on) => requestReaderImmersive(win, on),
     readerImmersive: acknowledgeReaderImmersive,
+    phoneVolume: (message) => handsetVolume?.command(message) === true,
     media: (command, value) => {
       const handled = runMediaCommand(doc, String(command), Number(value));
       if (handled && command === "seek") report();

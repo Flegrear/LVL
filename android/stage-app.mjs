@@ -25,9 +25,9 @@ import { fileURLToPath } from "node:url";
 import AdmZip from "adm-zip";
 import { isSetupSourceFile } from "../scripts/release-inputs.mjs";
 import { verifyReviewedInputs, readVersionIdentity, hashFile, listOrdinaryFiles,
-  sha256Bytes } from "../scripts/release-provenance.mjs";
-import { checkNativeSources, readAndroidVersion, stampAndroidRuntime,
-  verifyPinnedExtensionSource } from "./tools/release-check.mjs";
+  sha256Bytes, assertBuildOutput, acquireSharedBuildLock } from "../scripts/release-provenance.mjs";
+import { checkNativeSources, readAndroidVersion, stampAndroidRuntime } from "./tools/release-check.mjs";
+import { verifyPinnedExtensionSource } from "./tools/final-release-check.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STAGE = path.join(ROOT, "build", "android-stage");
@@ -199,7 +199,8 @@ async function downloadPinnedSource(source, destination) {
 // Exported for narrow release tests; importing the module must not execute the
 // ordinary CLI staging (npm, extension fetch, native copy). No extra helper file.
 export async function stageNativeReleaseAssets({ projectRoot = ROOT, assetsDir = ASSETS,
-  nativeDir = NATIVE, cacheDir = path.join(projectRoot, "build", "android-source-cache"), sourceRef = null } = {}) {
+  nativeDir = NATIVE, cacheDir = path.join(projectRoot, "build", "android-source-cache"), sourceRef = null,
+  offline = false } = {}) {
   const sourceDir = path.join(assetsDir, "lvl-native-source");
   const licenseDir = path.join(assetsDir, "lvl-native-licenses");
   if (fs.existsSync(sourceDir) || fs.existsSync(licenseDir)) {
@@ -236,7 +237,10 @@ export async function stageNativeReleaseAssets({ projectRoot = ROOT, assetsDir =
   const archivePaths = new Map();
   for (const source of NATIVE_SOURCES) {
     const cached = path.join(cacheDir, source.name);
-    if (!fs.existsSync(cached)) await downloadPinnedSource(source, cached);
+    if (!fs.existsSync(cached)) {
+      if (offline) throw new Error(`Pinned native source unavailable offline: ${source.name}`);
+      await downloadPinnedSource(source, cached);
+    }
     const bytes = readNativeFile(cached, source.maxBytes, `upstream ${source.name}`);
     if (nativeSha256(bytes) !== source.sha256) throw new Error(`SHA-256 hash mismatch for cached ${source.name}`);
     archivePaths.set(source.name, cached);
@@ -356,7 +360,7 @@ const log = (...parts) => console.log("[stage]", ...parts);
 const inside = (dir, target) => path.resolve(target).startsWith(path.resolve(dir) + path.sep);
 function removeInStage(target) {
   if (!inside(STAGE, target)) throw new Error(`Refusing to remove outside the stage folder: ${target}`);
-  fs.rmSync(target, { recursive: true, force: true });
+  fs.rmSync(assertBuildOutput(STAGE, target), { recursive: true, force: true });
 }
 // A signed release always starts with fresh asset output. Otherwise Gradle
 // could ship a stale loose asset from an earlier stage alongside the newly
@@ -535,5 +539,10 @@ if (release) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await stageApp();
+  const unlock = acquireSharedBuildLock(ROOT);
+  try {
+    assertBuildOutput(ROOT, STAGE);
+    assertBuildOutput(ROOT, NATIVE);
+    await stageApp();
+  } finally { unlock(); }
 }

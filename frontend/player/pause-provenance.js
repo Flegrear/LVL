@@ -38,6 +38,7 @@ function stackSites() {
 }
 
 export function pauseWithReason(video, reason) {
+  video.__lvlTorrentPauseReason?.(reason);
   const trace = active.get(video);
   if (!trace) return video.pause();
   return trace.withReason(reason, () => video.pause());

@@ -1,21 +1,22 @@
 // A title's chapter list and its sources.
 import {
-  artworkFallback, badgeMarkup, buttonMarkup, emptyMarkup, escapeHtml, icon, metaMarkup,
+  badgeMarkup, buttonMarkup, chapterArtworkMarkup, emptyMarkup, escapeHtml, icon, metaMarkup,
   refreshImages,
 } from "../ui/ui.js";
 import {
   absoluteEpisodeNumber, chapterCode, chapterFileIndex, chapterPlayOrder, groupChapterSources,
   heightFromQualityLabel, meetsSourceFloor, packChapterMap,
 } from "../../shared/media/series-sources.js";
+import { videoProgressComplete, videoPartialProgress } from "../../shared/sync/video-state.js";
 import { t } from "../ui/ui-i18n.js";
-import { CHAPTER_PAGE, clientFeatures, formatBytes, TITLE_STATUS, titleView } from "../../app.js";
+import { CHAPTER_PAGE, clientFeatures, formatBytes, state, TITLE_STATUS, titleView } from "../../app.js";
 import { $, setToolStatus } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
-import { viewActive } from "../app/navigation.js";
+import { navigationRouteEpoch, viewActive } from "../app/navigation.js";
 import {
   claimPlaybackIntent, invalidatePlaybackIntentForEpisodeEdit, playbackLoadRequestId,
   observePlaybackMetadataSession, playLibraryEpisode, refinePlaybackMetadataReservation, releaseTorrentSession,
-  resolveTorrentMagnet, retirePlaybackMetadataReservation,
+  resolveTorrentMagnet, retirePlaybackMetadataReservation, watchPendingSelection,
 } from "../player/torrent-playback.js";
 import { playbackIntentOwner, playbackSessionReservationOwner } from "../player/playback-intent.js";
 import { sourceStartupFailureDetail } from "../player/stream-status.js";
@@ -104,7 +105,8 @@ export function chapterResumeMs(progress, series = null, code = "") {
   // re-arm watched completion. Replay from the beginning in that case.
   if (progress?.durationMs > 0 && progress.positionMs > progress.durationMs * 0.8
     && explicitlyUnwatchedChapter(series, String(code).toUpperCase())) return 0;
-  return progress && !progress.finished && progress.durationMs > 0 ? Math.max(0, progress.positionMs - 5000) : 0;
+  if (manuallyWatchedChapter(series, String(code).toUpperCase())) return 0;
+  return videoPartialProgress(progress) ? Math.max(0, Number(progress.positionMs) - 5000) : 0;
 }
 
 export function renderTitleChapters({ focusSelector = "" } = {}) {
@@ -117,8 +119,9 @@ export function renderTitleChapters({ focusSelector = "" } = {}) {
   const codeOf = (episode) => chapterCode(current.season, episode.episode);
   const seriesForMarks = librarySeriesForCatalog(meta) || { key: librarySeriesKeyForCatalog(meta) };
   const savedHere = current.episodes.filter((episode) => groups.has(codeOf(episode))).length;
-  const watchedHere = current.episodes.filter((episode) => groups.get(codeOf(episode))?.progress?.finished
-    || manuallyWatchedChapter(seriesForMarks, codeOf(episode))).length;
+  const watchedHere = current.episodes.filter((episode) => !explicitlyUnwatchedChapter(seriesForMarks, codeOf(episode))
+    && (videoProgressComplete(groups.get(codeOf(episode))?.progress)
+      || manuallyWatchedChapter(seriesForMarks, codeOf(episode)))).length;
   const count = Number(current.count) || current.episodes.length;
   const chapters = current.episodes.slice(0, view.shown);
   const remaining = current.episodes.length - chapters.length;
@@ -209,13 +212,12 @@ function catalogChapterMarkup(view, season, episode, saved) {
   const progress = group?.progress || null;
   const markSeries = librarySeriesForCatalog(view.meta) || { key: librarySeriesKeyForCatalog(view.meta) };
   const watched = !explicitlyUnwatchedChapter(markSeries, code)
-    && (Boolean(progress?.finished) || manuallyWatchedChapter(markSeries, code));
+    && (videoProgressComplete(progress) || manuallyWatchedChapter(markSeries, code));
   const inLibrary = Boolean(titleSubject().series);
   const ratio = progress && !watched && progress.durationMs > 0 ? Math.min(1, progress.positionMs / progress.durationMs) : 0;
   const details = group ? librarySourceDetails(group.best.entry, group.best.episode) : null;
-  const thumb = episode.thumbnail
-    ? `<img src="${escapeHtml(episode.thumbnail)}" alt="" loading="lazy" decoding="async" data-fallback="wide" data-fallback-title="${escapeHtml(seriesName)}" />`
-    : `<img src="${escapeHtml(artworkFallback(seriesName, { ratio: "wide", label: season ? `S${season} E${episode.episode}` : `Special ${episode.episode}` }))}" alt="" />`;
+  const thumb = chapterArtworkMarkup({ thumbnail: episode.thumbnail, imdbId: view.meta.id, season, episode: episode.episode,
+    title: seriesName, label: code, backdrop: view.meta.background, poster: view.meta.poster });
   const facts = metaMarkup([
     season ? `Chapter ${episode.episode}` : `Special ${episode.episode}`,
     date,
@@ -250,12 +252,13 @@ function catalogChapterPanelMarkup(view, code, sources) {
   const group = savedCatalogChapterGroups(view.meta).get(code);
   if (!group) return catalogChapterSourcesMarkup(sources);
   const repeated = repeatedLibrarySourceIndexes(group.refs);
+  const markSeries = librarySeriesForCatalog(view.meta);
   const saved = `<section class="catalog-source-group">
       <div class="catalog-sources-head catalog-sources-head--group"><h4>Saved</h4><span class="ui-chip__count">${group.refs.length}</span></div>
       <div class="title-saved-sources">${group.refs.map(({ entry, episode }, index) => {
         const item = librarySourceDetails(entry, episode);
         const origin = libraryOriginText(item);
-        const resumeAt = chapterResumeMs(episode.progress, { key: librarySeriesKeyForCatalog(view.meta) }, code);
+        const resumeAt = chapterResumeMs(episode.progress, markSeries, code);
         return `<div class="lib-source"><div><span class="lib-source-title"><strong title="${escapeHtml(item.releaseName)}">${escapeHtml(origin.release)}</strong>${repeatedLibrarySourceTag(repeated.has(index))}</span>${metaMarkup([origin.pack ? "From a pack" : "", item.providers, item.quality !== "UNKNOWN" ? item.quality : "", libraryCodecLabel(item.codec), item.peers ? `${item.peers} peers` : "", episode.length ? formatBytes(episode.length) : ""])}</div>${buttonMarkup({ label: resumeAt ? "Resume" : "Play", variant: "secondary", size: "sm", icon: "play", className: "library-play", attrs: { "data-library-id": entry.id, "data-file-index": episode.fileIndex, "data-resume-ms": resumeAt } })}</div>`;
       }).join("")}</div>
     </section>`;
@@ -512,9 +515,16 @@ export let manualCatalogPlaybackId = 0;
 // a Library entry that holds only that file (packs included). With play, starts it right away.
 export async function addCatalogChapterSource(view, chapter, stream, {
   play = false, button = null, quiet = false, stillCurrent = null,
-  onPlaybackStart = null, parentIntent = null, qualityIntent = null,
+  onPlaybackStart = null, parentIntent = null, qualityIntent = null, watchSourceClick = null,
 } = {}) {
   if (!stream?.magnet) throw new Error("This source did not provide a usable torrent hash.");
+  const watchRoot = watchSourceClick !== null;
+  const ownsWatchClick = () => Boolean(watchSourceClick?.owner && viewActive("watch")
+    && navigationRouteEpoch() === watchSourceClick.routeEpoch
+    && (watchPendingSelection || state.currentSource) === watchSourceClick.owner);
+  if (watchRoot && (!play || parentIntent !== null || stillCurrent !== null
+    || !ownsWatchClick() || playbackLoadRequestId !== watchSourceClick.loadId))
+    throw new DOMException("Playback selection changed", "AbortError");
   // A direct source click is a root. A catalog/neighbor candidate must inherit
   // its caller's token, including while the torrent metadata is still pending.
   const claimed = play ? parentIntent !== null
@@ -529,14 +539,18 @@ export async function addCatalogChapterSource(view, chapter, stream, {
     || (!play ? playbackSessionReservationOwner.begin(null, stream.magnet) : null);
   const manualIntent = play && parentIntent === null && !stillCurrent ? ++manualCatalogPlaybackId : 0;
   const originView = manualIntent ? (viewActive("watch") ? "watch" : viewActive("title") ? "title" : "") : "";
-  const routeAtStart = titleSourceRouteToken();
-  const canPaint = () => catalogSeriesView === view
+  const watchParent = play && parentIntent?.kind === "neighbor";
+  const watchRoute = watchParent ? navigationRouteEpoch() : null;
+  const routeAtStart = watchParent || watchRoot ? null : titleSourceRouteToken();
+  const canPaint = () => !watchParent && !watchRoot && catalogSeriesView === view
     && titleSourceRouteToken() === routeAtStart && viewActive("title");
   // A live player intent is not proof that the Title route still owns this
   // asynchronous source lookup. Both Add and Play must keep their originating
   // catalog view and route generation until metadata is accepted.
-  const canContinue = () => catalogSeriesView === view
-    && titleSourceRouteToken() === routeAtStart
+  const canContinue = () => (watchParent
+    ? typeof stillCurrent === "function" && viewActive("watch") && navigationRouteEpoch() === watchRoute
+    : watchRoot ? ownsWatchClick() && playbackLoadRequestId === claimed.requestId
+    : catalogSeriesView === view && titleSourceRouteToken() === routeAtStart)
     && (play ? playbackIntentOwner.canContinue(claimed.intent) : viewActive("title"))
     && (!manualIntent || (manualIntent === manualCatalogPlaybackId
     && (!originView || viewActive(originView)))) && (!stillCurrent || stillCurrent());
@@ -560,6 +574,9 @@ export async function addCatalogChapterSource(view, chapter, stream, {
     }, {
       timeoutMs: 25_000, preferredFileIndex: providerIndex, releaseOnFailure: false, signal: lookup.signal,
       onSession: (created) => observePlaybackMetadataSession(metadataReservation, created),
+    }).catch(error => {
+      if (watchRoot && !canContinue()) throw new DOMException("Playback selection changed", "AbortError");
+      throw error;
     });
     if (!canContinue()) throw new DOMException("Playback selection changed", "AbortError");
     const fileIndex = providerIndex ?? chapterFileIndex(session.files, catalogChapterTarget(view, chapter));
@@ -697,9 +714,10 @@ export async function playCatalogChapter(view, chapter, button) {
   const group = savedCatalogChapterGroups(view.meta).get(code);
   if (group) {
     // Play the copy you were watching, from where you stopped (unless you finished it).
-    const ref = group.resume && !group.progress?.finished ? group.resume : group.best;
+    const markSeries = librarySeriesForCatalog(view.meta);
+    const ref = group.resume && videoPartialProgress(group.progress) ? group.resume : group.best;
     void playLibraryEpisode(ref.entry.id, Number(ref.episode.fileIndex), { resumeAtSeconds:
-      chapterResumeMs(ref.episode.progress, { key: librarySeriesKeyForCatalog(view.meta) }, code) / 1000 });
+      chapterResumeMs(ref.episode.progress, markSeries, code) / 1000 });
     return;
   }
   // A second chapter selection must claim the newer playback intent while

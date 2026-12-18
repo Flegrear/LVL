@@ -9,7 +9,8 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import AdmZip from "adm-zip";
-import { isRetiredSetupSourceFile, isRunnerReleaseSourceFile, isRunnerTestSourceFile, isSetupSourceFile } from "./release-inputs.mjs";
+import { isRetiredSetupSourceFile, isRunnerReleaseSourceFile, isRunnerTestSourceFile, isSetupSourceFile,
+  isDeveloperSourceFile, isBinaryReleaseSource, isPrivateReleaseFile, androidTvLauncherBanner } from "./release-inputs.mjs";
 
 const DEFAULT_ROOT = path.resolve(fileURLToPath(new URL("../", import.meta.url)));
 const VERSION = /^(?:v)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -33,10 +34,8 @@ const nativeInstallerRequired = (message) => { throw new NativeInstallerRequired
 
 // An incremental payload never carries an installer, a binary runtime, native
 // modules, generated executables or unreviewed developer fixtures.
-const unsafeFile = /\.(?:exe|dll|sys|node|msi|msp|msix|appx|bat|cmd|ps1|vbs|wsf|com|scr|so|dylib|jar|zip|7z|rar|tar|tgz|gz)$/i;
 // Top-level files the installed updater (runtime/update-apply.mjs, TOP) never deletes.
 const TOP_LEVEL_FILES = new Set(["app.js", "index.html", "server.js", "package.json", "CHANGELOG.md"]);
-const developerFile = /(?:^|\/)(?:__tests__|tests?|specs?|fixtures?|devtools|docs|examples|benchmarks|coverage)(?:\/|$)|(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 // Repository, CI and release tooling that is never installed. Changing it
 // doesn't touch the installed app, so it never forces the full installer.
 const notInstalled = /^(?:README(?:\.[^/]*)?|LICENSE(?:\.[^/]*)?|\.gitignore|\.gitattributes|\.editorconfig|\.github\/.+|scripts\/.+|docs\/.+|tests\/.+|devtools\/.+|learning\/build-presets\.mjs)$/i;
@@ -44,8 +43,9 @@ const notInstalled = /^(?:README(?:\.[^/]*)?|LICENSE(?:\.[^/]*)?|\.gitignore|\.g
 // This intentionally excludes the Android local development/QA helpers and
 // arbitrary android/* files: only reviewed Android source/build paths qualify.
 // Never extend this exception to launcher/, installer/, runtime/ or dependencies.
-const androidBuildOnly = /^android\/(?:RELEASE-NOTICE\.txt|app-version\.json|build\.gradle\.kts|gradle\.properties|server-preload\.cjs|settings\.gradle\.kts|stage-app\.mjs|update-apply\.mjs|app\/(?:build\.gradle\.kts|src\/main\/(?:AndroidManifest\.xml|kotlin\/[\w./-]+\.kt|res\/[\w./-]+\.xml))|native\/(?:Dockerfile|build-(?:node|ffmpeg)\.sh|docker-build\.ps1)|tools\/(?:build-release\.ps1|native-artifact\.mjs|release-assets\.mjs|release-check\.mjs))$/;
-const windowsNotInstalled = (relative) => notInstalled.test(relative) || androidBuildOnly.test(relative) || isRunnerTestSourceFile(relative);
+const androidBuildOnly = /^android\/(?:RELEASE-NOTICE\.txt|app-version\.json|build\.gradle\.kts|gradle\.properties|server-preload\.cjs|settings\.gradle\.kts|stage-app\.mjs|update-apply\.mjs|app\/(?:build\.gradle\.kts|src\/main\/(?:AndroidManifest\.xml|kotlin\/[\w./-]+\.kt|res\/[\w./-]+\.xml))|native\/(?:Dockerfile|build-(?:node|ffmpeg)\.sh|docker-build\.ps1)|tools\/(?:build-release\.ps1|native-artifact\.mjs|release-assets\.mjs|release-check\.mjs|final-release-check\.mjs))$/;
+const windowsNotInstalled = (relative) => notInstalled.test(relative) || androidBuildOnly.test(relative) ||
+  relative === androidTvLauncherBanner || isRunnerTestSourceFile(relative);
 const windowsReserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 function versionParts(value) {
@@ -282,7 +282,7 @@ const installedNativeSource = /^(?:(?:launcher|installer|runtime|ext-runner|node
 function nativeIncompatibilityReason(relative, change) {
   if (installedNativeSource.test(relative))
     return `Full installer required: ${relative} changed (${change}). Launcher, runtime, packaging and dependencies cannot be patched.`;
-  if (unsafeFile.test(relative))
+  if (isBinaryReleaseSource(relative))
     return `Full installer required: binary/runtime file changed: ${relative}`;
   return null;
 }
@@ -295,10 +295,10 @@ function inspectChangedPath(relative, change) {
       throw new Error(`Full installer or source review required: unapproved native/build input ${relative} (${change})`);
     return "native";
   }
-  if (developerFile.test(relative)) return "ignore";
+  if (isPrivateReleaseFile(relative)) throw new Error(`Full installer or source review required: unapproved private change ${relative}`);
+  if (isDeveloperSourceFile(relative)) return "ignore";
   if (!isSetupSourceFile(relative) && !(change === "D" && isRetiredSetupSourceFile(relative)))
     throw new Error(`Full installer or source review required: unapproved change ${relative} (${change})`);
-  if (unsafeFile.test(relative)) return "native";
   return "include";
 }
 

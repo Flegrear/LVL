@@ -1,18 +1,19 @@
 // Catalog search.
 import { emptyMarkup, escapeHtml, refreshImages } from "../ui/ui.js";
-import { catalogCardItem, rankCatalogSearchResults } from "./home-feed.js";
+import { catalogCardItem, indexCatalogSeries, rankCatalogSearchResults } from "./home-feed.js";
 import { state, TITLE_STATUS } from "../../app.js";
 import { $, setToolStatus } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
 import { importCatalogStream } from "../player/torrent-playback.js";
-import { buildLibrarySeries, librarySeriesForCatalog, librarySeriesKey, normalizeLibrarySourceMeta } from "../library/library-data.js";
+import { buildLibrarySeries, librarySeriesKey, normalizeLibrarySourceMeta } from "../library/library-data.js";
 import { openHomeTitle, openTitlePage, savedTitleBadge } from "../title/title-page.js";
-import { homeTitleIndex } from "../home/home-page.js";
+import { homeTitleIndex } from "./home-title-index.js";
 import { t } from "../ui/ui-i18n.js";
 import { comicsApi, favoriteSearchFailureNotice, favoriteSearchNextPage, mergeFavoriteSourceMatches, validFavoriteSourceMatch } from "../comics/comics-api.js";
 import { comicsEnabled } from "../comics/comics-enabled.js";
 import { cachedEntries, comicKey, formatLabel } from "../comics/comics-render.js";
 import { registerComicSourcePreview } from "../comics/comics-title-subject.js";
+import { tvVideoItems } from "../tv/tv-watch-only.js";
 
 export function catalogSeriesKey(meta) {
   return librarySeriesKey(meta?.name || meta?.id || "untitled");
@@ -81,11 +82,11 @@ function renderCatalogResults(results) {
     container.innerHTML = emptyMarkup({ compact: true, icon: "search", title: "No titles found", text: "Try another title, or its original name." });
     return;
   }
-  const savedSeries = buildLibrarySeries();
+  const findSaved = indexCatalogSeries(buildLibrarySeries());
   const ranked = rankCatalogSearchResults(results, $("#catalog-search-input")?.value || "");
   container.innerHTML = ranked.map((meta) => {
     const item = catalogCardItem(meta, { category: meta.type === "movie" ? "movie" : "tv" });
-    const match = librarySeriesForCatalog(meta, savedSeries);
+    const match = findSaved(meta);
     const details = item.meta.filter(Boolean).map(escapeHtml).join(" - ");
     const saved = match ? savedTitleBadge(match)?.label : "";
     return `<button class="catalog-search-result" type="button" data-title-id="${escapeHtml(meta.id)}" aria-label="Open ${escapeHtml(item.title)} in Library">
@@ -489,7 +490,7 @@ async function performCatalogSearch(query) {
       || currentCatalogSearchKind() !== requestKind || catalogSearchKindActive !== requestKind
       || $("#catalog-search-input").value.trim() !== query) return;
     state.catalogResults = requestKind === "comics"
-      ? (Array.isArray(data.items) ? data.items : []) : (Array.isArray(data.results) ? data.results : []);
+      ? (Array.isArray(data.items) ? data.items : []) : tvVideoItems(data.results);
     catalogSearchResultsQuery = query;
     rememberCatalogSearch(requestKind, query, state.catalogResults);
     setToolStatus("#catalog-status", requestKind === "comics"

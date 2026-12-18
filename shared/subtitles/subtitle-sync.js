@@ -176,24 +176,16 @@ export function createSubtitleCueLookup(boundsForCue) {
 
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
-function percentile(values, fraction) {
-  if (!values.length) return 0;
-  const sorted = Float64Array.from(values).sort();
-  const index = clamp(Math.round((sorted.length - 1) * fraction), 0, sorted.length - 1);
-  return sorted[index];
+// The short and long loudness windows share one prefix. Refill it only
+// when the underlying signal changes (loudness -> modulation -> speech).
+function sumFrames(values, prefix) {
+  for (let i = 0; i < values.length; i += 1) prefix[i + 1] = prefix[i] + values[i];
 }
 
-function movingAverage(values, radius) {
-  const output = new Float64Array(values.length);
-  if (!values.length) return output;
-  const prefix = new Float64Array(values.length + 1);
-  for (let index = 0; index < values.length; index += 1) prefix[index + 1] = prefix[index] + values[index];
-  for (let index = 0; index < values.length; index += 1) {
-    const low = Math.max(0, index - radius);
-    const high = Math.min(values.length, index + radius + 1);
-    output[index] = (prefix[high] - prefix[low]) / (high - low);
-  }
-  return output;
+function frameAverage(prefix, index, radius) {
+  const low = Math.max(0, index - radius);
+  const high = Math.min(prefix.length - 1, index + radius + 1);
+  return (prefix[high] - prefix[low]) / (high - low);
 }
 
 /* ---------------------------------------------------------------- speech activity */
@@ -239,14 +231,26 @@ export function speechActivityFromLevels(levels, { frameMs = SPEECH_FRAME_MS } =
   const blocks = Math.ceil(frames / block);
   const floors = new Float64Array(blocks);
   const peaks = new Float64Array(blocks);
+  // Sort each overlapping neighborhood once, never the live caller's levels.
+  const scratch = new Float64Array(Math.min(frames, 3 * block));
   for (let index = 0; index < blocks; index += 1) {
-    const slice = db.subarray(Math.max(0, (index - 1) * block), Math.min(frames, (index + 2) * block));
-    floors[index] = percentile(slice, 0.15);
-    peaks[index] = percentile(slice, 0.95);
+    const from = Math.max(0, (index - 1) * block);
+    const to = Math.min(frames, (index + 2) * block);
+    const sorted = scratch.subarray(0, to - from);
+    sorted.set(db.subarray(from, to));
+    sorted.sort();
+    floors[index] = sorted[Math.round((sorted.length - 1) * 0.15)];
+    peaks[index] = sorted[Math.round((sorted.length - 1) * 0.95)];
   }
-  const fast = movingAverage(db, Math.round(30 / frameMs));
-  const slow = movingAverage(db, Math.round(400 / frameMs));
-  const modulation = movingAverage(fast.map((value, index) => Math.abs(value - slow[index])), Math.round(200 / frameMs));
+  const prefix = new Float64Array(frames + 1);
+  const modulation = new Float64Array(frames);
+  const fastRadius = Math.round(30 / frameMs), slowRadius = Math.round(400 / frameMs);
+  sumFrames(db, prefix);
+  for (let frame = 0; frame < frames; frame += 1) {
+    modulation[frame] = Math.abs(frameAverage(prefix, frame, fastRadius) - frameAverage(prefix, frame, slowRadius));
+  }
+  sumFrames(modulation, prefix);
+  const modulationRadius = Math.round(200 / frameMs);
   const soft = new Float64Array(frames);
   for (let frame = 0; frame < frames; frame += 1) {
     const blockIndex = Math.floor(frame / block);
@@ -255,11 +259,14 @@ export function speechActivityFromLevels(levels, { frameMs = SPEECH_FRAME_MS } =
     if (range < 6) continue; // silence or flat noise: no speech here
     const threshold = floor + Math.max(6, range * 0.35);
     const loud = 1 / (1 + Math.exp(-(db[frame] - threshold) / 2.5));
-    const syllabic = clamp(modulation[frame] / Math.max(1.5, range * 0.12), 0.25, 1);
+    const syllabic = clamp(frameAverage(prefix, frame, modulationRadius) / Math.max(1.5, range * 0.12), 0.25, 1);
     soft[frame] = loud * syllabic;
   }
-  const smooth = movingAverage(soft, Math.round(40 / frameMs));
-  for (let frame = 0; frame < frames; frame += 1) activity[frame] = Math.round(clamp(smooth[frame], 0, 1) * 255);
+  sumFrames(soft, prefix);
+  const smoothRadius = Math.round(40 / frameMs);
+  for (let frame = 0; frame < frames; frame += 1) {
+    activity[frame] = Math.round(clamp(frameAverage(prefix, frame, smoothRadius), 0, 1) * 255);
+  }
   return activity;
 }
 
@@ -453,6 +460,78 @@ export function estimateSpeechOffset({ activity, activityStartMs, cues, frameMs 
   result.strong = enoughSignal && result.correlation >= 0.45 && result.peakRatio >= 1.35;
   result.confident = enoughSignal && result.correlation >= 0.2;
   return result;
+}
+
+/* ---------------------------------------------------------------- cue-to-cue alignment */
+
+const OFFSET_BUCKET_MS = 250;
+const MAX_OFFSET_MS = 120_000;
+
+export function cueTrackSpan(track) {
+  const first = track.cues[0];
+  const last = track.cues.at(-1);
+  return Math.max(1, (last?.endMs || last?.startMs || 0) - (first?.startMs || 0));
+}
+
+function sampledCueStarts({ cues }, limit = 140) {
+  if (cues.length <= limit) return cues.map(cue => Number(cue.startMs) || 0);
+  return Array.from({ length: limit }, (_, i) => {
+    const index = Math.round((i / (limit - 1)) * (cues.length - 1));
+    return Number(cues[index].startMs) || 0;
+  });
+}
+
+// Common vote for player fallback and server alignment. The caller owns
+// its own search range, confidence policy and handling of sparse tracks.
+export function estimateCueOffset(reference, candidate, { searchMs = MAX_OFFSET_MS, referenceOffsetAt } = {}) {
+  const starts = sampledCueStarts(reference);
+  const left = referenceOffsetAt ? starts.map(at => at + referenceOffsetAt(at)) : starts;
+  const right = sampledCueStarts(candidate);
+  const ordered = (values) => values.every((v, i) => !i || v >= values[i - 1]);
+  const canAdvance = ordered(left) && ordered(right);
+
+  // Ordered tracks admit a sliding window. Do not sort adjusted starts:
+  // cuts may reverse them, and equal votes must follow original pair order.
+  function visitOffsets(center, radius, accept) {
+    let first = 0;
+    for (const start of left) {
+      if (canAdvance) {
+        while (first < right.length && start - right[first] - center > radius) first += 1;
+      }
+      for (let i = first; i < right.length; i += 1) {
+        const diff = start - right[i];
+        if (canAdvance && diff - center < -radius) break;
+        if (Math.abs(diff - center) > radius) continue;
+        accept(diff);
+      }
+    }
+  }
+
+  const buckets = new Map();
+  visitOffsets(0, searchMs, diff => {
+    const bucket = Math.round(diff / OFFSET_BUCKET_MS) * OFFSET_BUCKET_MS;
+    buckets.set(bucket, (buckets.get(bucket) || 0) + 1);
+  });
+  let bestBucket = 0, bestCount = 0;
+  for (const [bucket, count] of buckets) {
+    if (count > bestCount || (count === bestCount && Math.abs(bucket) < Math.abs(bestBucket))) {
+      bestBucket = bucket;
+      bestCount = count;
+    }
+  }
+  const refined = [];
+  visitOffsets(bestBucket, 500, diff => {
+    if (Number.isFinite(diff) && Number.isFinite(bestBucket)) refined.push(diff);
+  });
+  if (!refined.length) refined.push(bestBucket || 0);
+  refined.sort((a, b) => a - b);
+  const middle = Math.floor(refined.length / 2);
+  const median = refined.length % 2 ? refined[middle] : (refined[middle - 1] + refined[middle]) / 2;
+  return {
+    offsetMs: clamp(Math.round(median / 10) * 10, -MAX_OFFSET_MS, MAX_OFFSET_MS),
+    bucketConfidence: bestCount / Math.max(1, Math.min(left.length, right.length)),
+    spanRatio: cueTrackSpan(candidate) / cueTrackSpan(reference),
+  };
 }
 
 /* ---------------------------------------------------------------- sync model */

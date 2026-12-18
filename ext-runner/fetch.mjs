@@ -11,6 +11,8 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { assertUnlinkedPath, assertBuildOutput, acquireSharedBuildLock, listOrdinaryFiles } from "../scripts/release-provenance.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pin = JSON.parse(fs.readFileSync(path.join(here, "suwayomi.json"), "utf8"));
@@ -57,49 +59,119 @@ function git(args, options = {}) {
   return result.stdout.trim();
 }
 
+// The upstream tree specifies eol=crlf on Windows helper scripts. The release
+// gate authenticates raw Git blobs, not the checkout-filtered representation.
+// A newly owned vendor clone must therefore preserve bytes even when upstream
+// or the user's global attributes request transformations.
+export function configureRawVendorCheckout(directory) {
+  const info = assertUnlinkedPath(path.join(directory, '.git/info'));
+  const attributes = assertUnlinkedPath(path.join(info, 'attributes'));
+  const contents = '* -text -eol -filter -ident -working-tree-encoding\n';
+  if (fs.existsSync(attributes)) {
+    if (fs.readFileSync(attributes, 'utf8') !== contents)
+      throw new Error('Vendor raw checkout attributes differ; use a fresh isolated vendor checkout');
+  } else {
+    fs.writeFileSync(attributes, contents, { flag: 'wx' });
+  }
+}
+
 function fetchCheckout() {
+  assertUnlinkedPath(checkout);
   fs.mkdirSync(checkout, { recursive: true });
   if (!fs.existsSync(path.join(checkout, ".git"))) {
     git(["init", "-q"]);
+    git(["config", "core.autocrlf", "false"]);
+    configureRawVendorCheckout(checkout);
     git(["remote", "add", "origin", pin.repo]);
   }
   let head = "";
   try { head = git(["rev-parse", "HEAD"]); } catch { head = ""; }
   if (head === pin.commit) return false;
+  if (process.argv.includes('--offline')) throw new Error('Pinned vendor checkout unavailable for offline build');
   git(["sparse-checkout", "set", "--no-cone", ...SPARSE]);
   git(["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", pin.commit]);
   git(["checkout", "-q", "--detach", "FETCH_HEAD"]);
   return true;
 }
 
-function walk(root, relative = "", files = []) {
-  for (const entry of fs.readdirSync(path.join(root, relative), { withFileTypes: true })) {
-    const child = relative ? `${relative}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) walk(root, child, files);
-    else if (entry.isFile()) files.push(child);
+// Derive the exact selected source set from the pinned Git tree, not the
+// mutable sparse working directory (which can contain ignored source files).
+export function pinnedVendorSelection(projectRoot, { verifyBuildTools = false } = {}) {
+  const runner = path.join(projectRoot, 'ext-runner');
+  const pinned = JSON.parse(fs.readFileSync(path.join(runner, 'suwayomi.json'), 'utf8'));
+  const source = assertUnlinkedPath(path.join(runner, '.vendor', 'suwayomi'));
+  const invoke = args => {
+    const result = spawnSync('git', ['-C', source, ...args], { encoding: 'utf8', timeout: 30000,
+      maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    if (result.status !== 0) throw new Error(`Cannot read pinned extension API Git tree: ${args[0]}`);
+    return result.stdout;
+  };
+  if (!/^[a-f0-9]{40}$/.test(pinned.commit) ||
+      invoke(['rev-parse', 'HEAD^{commit}']).trim() !== pinned.commit ||
+      invoke(['status', '--porcelain', '--untracked-files=all']).trim())
+    throw new Error('Extension API vendor source differs from its pinned Git commit');
+  const tree = invoke(['ls-tree', '-r', '-z', pinned.commit, '--', ...SPARSE.map(name => name.replace(/^\//, '').replace(/\/$/, ''))]);
+  const selection = new Map();
+  const buildTools = [];
+  for (const row of tree.split('\0').filter(Boolean)) {
+    const match = /^(100644|100755) blob ([a-f0-9]{40})\t(.+)$/.exec(row);
+    if (!match) throw new Error('Linked or malformed pinned extension API tree entry');
+    const [, , oid, relative] = match;
+    const rule = COPIES.find(([from]) => relative.startsWith(from + '/'));
+    const tool = relative.startsWith('gradle/') || ['gradlew', 'gradlew.bat'].includes(relative);
+    if (!rule && !(verifyBuildTools && tool)) continue;
+    const tail = rule ? relative.slice(rule[0].length + 1) : relative;
+    if (rule && rule[2].some(pattern => pattern.test(tail))) continue;
+    const filename = assertBuildOutput(source, path.join(source, relative));
+    const stat = fs.lstatSync(filename);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Invalid pinned extension source: ${relative}`);
+    const bytes = fs.readFileSync(filename);
+    const digest = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    if (digest !== oid) throw new Error(`Extension API vendor source differs from its pinned Git commit: ${relative}`);
+    if (rule) {
+      const target = `${rule[1]}/${tail}`;
+      if (selection.has(target)) throw new Error(`Duplicate pinned source target: ${target}`);
+      selection.set(target, bytes);
+    } else buildTools.push({ path: relative, sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length });
   }
-  return files;
+  if (!selection.size) throw new Error('Pinned extension API selection is empty');
+  if (verifyBuildTools && !['gradlew', 'gradlew.bat', 'gradle/wrapper/gradle-wrapper.jar',
+    'gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml'].every(name => buildTools.some(item => item.path === name)))
+    throw new Error('Pinned Gradle wrapper/catalog inputs are incomplete');
+  return { commit: pinned.commit, selection, buildTools: buildTools.sort((a, b) => a.path.localeCompare(b.path, 'en')) };
+}
+
+export function verifyPinnedVendor(projectRoot, options = {}) {
+  const { commit, selection, buildTools } = pinnedVendorSelection(projectRoot, options);
+  const root = path.join(projectRoot, 'ext-runner', '.vendor', 'src', 'main');
+  const expected = [...selection].map(([relative, bytes]) => ({ path: relative,
+    sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length }))
+    .sort((a, b) => a.path.localeCompare(b.path, 'en'));
+  const inventory = listOrdinaryFiles(root);
+  if (JSON.stringify(inventory) !== JSON.stringify(expected))
+    throw new Error('Generated extension API differs from the pinned Git source selection');
+  return { commit, inventory, buildTools };
 }
 
 function copySelection() {
-  // .vendor/src is made by this script only; it's rebuilt each time.
-  fs.rmSync(path.join(vendor, "src"), { recursive: true, force: true });
-  let count = 0;
-  for (const [from, to, skip] of COPIES) {
-    const source = path.join(checkout, from);
-    for (const file of walk(source)) {
-      if (skip.some((pattern) => pattern.test(file))) continue;
-      const target = path.join(out, to, file);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.copyFileSync(path.join(source, file), target);
-      count += 1;
-    }
+  const projectRoot = path.dirname(here);
+  const { selection } = pinnedVendorSelection(projectRoot);
+  const owned = assertBuildOutput(vendor, path.join(vendor, "src"));
+  fs.rmSync(owned, { recursive: true, force: true });
+  for (const [relative, bytes] of selection) {
+    const target = assertBuildOutput(out, path.join(out, relative));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, bytes, { flag: 'wx' });
   }
-  return count;
+  verifyPinnedVendor(projectRoot);
+  return selection.size;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const fetched = fetchCheckout();
-  const count = copySelection();
-  console.log(`Suwayomi ${pin.commit.slice(0, 10)}${fetched ? " fetched" : " already present"}; ${count} files in .vendor/src`);
+  const release = acquireSharedBuildLock(path.dirname(here));
+  try {
+    const fetched = fetchCheckout();
+    const count = copySelection();
+    console.log(`Suwayomi ${pin.commit.slice(0, 10)}${fetched ? " fetched" : " already present"}; ${count} files in .vendor/src`);
+  } finally { release(); }
 }

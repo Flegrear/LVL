@@ -343,6 +343,10 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
 
   /** Adds or refreshes items; ids, show and season already known are kept when a new snapshot lacks them. */
   function upsertItems(items = [], fetchedAt = now()) {
+    return transaction(() => writeItems(items, fetchedAt));
+  }
+
+  function writeItems(items, fetchedAt) {
     const sql = `INSERT INTO rec_items (item_id, source, source_id, kind, franchise_id, season_number, title, title_alt, format, year, episodes,
         score, scored_by, liked_share, popularity, genres, tags, studios, relations, description, cover, banner, adult, mal_id, imdb_id, tmdb_id, fetched_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -362,8 +366,7 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
         banner = COALESCE(excluded.banner, rec_items.banner), adult = excluded.adult, mal_id = COALESCE(excluded.mal_id, rec_items.mal_id),
         imdb_id = COALESCE(excluded.imdb_id, rec_items.imdb_id), tmdb_id = COALESCE(excluded.tmdb_id, rec_items.tmdb_id),
         fetched_at = MAX(excluded.fetched_at, rec_items.fetched_at)`;
-    transaction(() => {
-      for (const item of items) {
+    for (const item of items) {
         if (!item?.itemId || !item.title) continue;
         statement(sql).run(
           item.itemId, item.source || "anilist", String(item.sourceId ?? item.itemId.split(":").pop()), item.kind || "anime",
@@ -373,8 +376,7 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
           JSON.stringify((item.relations || []).slice(0, 30)), text(item.description, 900), text(item.cover, 600), text(item.banner, 600),
           item.adult ? 1 : 0, int(item.malId), text(item.imdbId, 20), text(item.tmdbId, 30), Number(item.fetchedAt) || fetchedAt,
         );
-      }
-    });
+    }
   }
 
   /** Replaces the "fans also recommend" list of one item, and notes when it was read. */
@@ -775,7 +777,11 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
   /** Replaces everything imported from one account (AniList, Letterboxd) with a fresh copy. */
   function replaceSourceRatings(source, entries = [], { account } = {}) {
     const owner = ownerId(source, account === undefined ? settings()[source] : account);
-    transaction(() => {
+    transaction(() => writeSourceRatings(source, entries, owner));
+    markRatingsChanged();
+  }
+
+  function writeSourceRatings(source, entries, owner) {
       statement("DELETE FROM rec_ratings WHERE source = ? AND account_id = ?").run(source, owner);
       for (const entry of entries) {
         const key = `${source}:${owner}:${entry.key || entry.itemId}`;
@@ -786,8 +792,17 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
             text(entry.status, 20), int(entry.progress), int(entry.ratedAt), Number(entry.updatedAt) || now(), entry.itemId ? now() : null,
             entry.provenance ? JSON.stringify(entry.provenance) : null, owner);
       }
+  }
+
+  // The production metadata callbacks use this same SQLite handle. Publish
+  // the complete list and its account scope in one writer transaction.
+  function importAniListSnapshot(list, account) {
+    return transaction(() => {
+      writeItems(list.entries.map(entry => entry.media), now());
+      writeSourceRatings("anilist", list.entries, ownerId("anilist", account));
+      markRatingsChanged();
+      return saveSettings({ anilist: account });
     });
-    markRatingsChanged();
   }
 
   /** Adds an account's entries to what's there (the Letterboxd feed only has recent ones); a missing score or id keeps the earlier one. */
@@ -969,7 +984,7 @@ export function createRecsStore({ db, getMeta, setMeta, now = Date.now } = {}) {
 
   return {
     db, statement, transaction, settings, saveSettings, markRatingsChanged, upsertItems, setLinks, items, item, links, staleItems, setItemIds,
-    setAppRating, resolveAppRatingKey, rating, titleRatings, setRatingItem, replaceSourceRatings, mergeSourceRatings, removeSourceRatings,
+    setAppRating, resolveAppRatingKey, rating, titleRatings, setRatingItem, replaceSourceRatings, importAniListSnapshot, mergeSourceRatings, removeSourceRatings,
     ratings, ratingsForRecommendations, unmappedRatings,
     hide, unhideAll, hidden, startRun, failInterruptedRuns, finishRun, savePicks, lastRun, lastGoodRun, currentPicks, outcomes, stats, clearCache,
   };

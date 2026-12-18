@@ -21,14 +21,15 @@ function appStatePayload() {
   const recovery = appDatabase.legacyBootstrapRecovery();
   const unresolved = new Set(recovery?.resolvedIds || []);
   const legacyBootstrapClaimed = appDatabase.getMeta("legacy_bootstrap_claimed") === "1";
+  const { state, revisions } = appDatabase.readAllWithRevisions();
   return {
     schemaVersion: appDatabase.schemaVersion(),
     initialized: appDatabase.isCoreInitialized(),
     legacyBootstrapClaimed,
     legacyBootstrap: { version: 1, claimed: legacyBootstrapClaimed },
     databasePath: appDatabase.path,
-    state: appDatabase.readAll(),
-    revisions: Object.fromEntries(APP_STATE_SECTIONS.map((section) => [section, appDatabase.sectionUpdatedAt(section)])),
+    state,
+    revisions,
     legacyBootstrapRecovery: recovery ? {
       pending: [...recovery.candidates, ...(recovery.overlaps || [])]
         .filter(entry => !unresolved.has(String(entry.id))).length,

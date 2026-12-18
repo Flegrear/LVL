@@ -148,15 +148,20 @@ export function speechTapeActivity(sessionId, fileIndex, audio, startMs, duratio
   const to = from + Math.max(1, Math.round(durationMs / SPEECH_FRAME_MS));
   if (tape.coveredFraction(from, to) < minCovered) return null;
   const levels = new Float64Array(to - from);
-  const known = [];
+  let hasGap = false;
   for (let index = 0; index < levels.length; index += 1) {
     const value = tape.read(from + index);
     levels[index] = value;
-    if (Number.isFinite(value)) known.push(value);
+    if (!Number.isFinite(value)) hasGap = true;
   }
-  known.sort((a, b) => a - b);
-  const quiet = known.length ? known[Math.floor(known.length * 0.15)] : -100;
-  for (let index = 0; index < levels.length; index += 1) if (!Number.isFinite(levels[index])) levels[index] = quiet;
+  // A complete live window needs no quiet-level estimate or full-window sort.
+  if (hasGap) {
+    const known = levels.filter(Number.isFinite).sort();
+    const quiet = known.length ? known[Math.floor(known.length * 0.15)] : -100;
+    for (let index = 0; index < levels.length; index += 1) {
+      if (!Number.isFinite(levels[index])) levels[index] = quiet;
+    }
+  }
   return speechActivityFromLevels(levels, { frameMs: SPEECH_FRAME_MS });
 }
 

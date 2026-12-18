@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { cueTrackSpan, estimateCueOffset } from "../../shared/subtitles/subtitle-sync.js";
 
 export const LEARNING_SUBTITLE_SCHEMA_VERSION = 1;
 export const LEARNING_ALIGNMENT_VERSION = 2;
@@ -8,9 +9,6 @@ export const MAX_LEARNING_TOTAL_CUES = 30_000;
 
 const MAX_CUE_TEXT_CHARS = 4_000;
 const MAX_MEDIA_MS = 12 * 60 * 60 * 1000;
-const MAX_OFFSET_MS = 120_000;
-const SAMPLE_LIMIT = 140;
-const OFFSET_BUCKET_MS = 250;
 const PAIR_TOLERANCE_MS = 1_200;
 const LOCAL_ALIGNMENT_MIN_CUES = 24;
 const LOCAL_ALIGNMENT_SEGMENT_CUES = 24;
@@ -35,23 +33,6 @@ function median(values) {
   if (!sorted.length) return 0;
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-}
-
-function sampledCueStarts(track, maxSamples = SAMPLE_LIMIT) {
-  const cues = track.cues;
-  if (cues.length <= maxSamples) return cues.map((cue) => cue.startMs);
-  const values = [];
-  for (let index = 0; index < maxSamples; index += 1) {
-    const ratio = index / Math.max(1, maxSamples - 1);
-    values.push(cues[Math.min(cues.length - 1, Math.round(ratio * (cues.length - 1)))].startMs);
-  }
-  return values;
-}
-
-function trackSpan(track) {
-  const first = track.cues[0];
-  const last = track.cues.at(-1);
-  return Math.max(1, (last?.endMs || last?.startMs || 0) - (first?.startMs || 0));
 }
 
 function overlapMs(aStart, aEnd, bStart, bEnd) {
@@ -96,36 +77,8 @@ function pairTracks(reference, candidate, offsetMs) {
 }
 
 function estimateConstantOffset(reference, candidate) {
-  const referenceStarts = sampledCueStarts(reference);
-  const candidateStarts = sampledCueStarts(candidate);
-  const buckets = new Map();
-  for (const referenceStart of referenceStarts) {
-    for (const candidateStart of candidateStarts) {
-      const diff = referenceStart - candidateStart;
-      if (Math.abs(diff) > MAX_OFFSET_MS) continue;
-      const bucket = Math.round(diff / OFFSET_BUCKET_MS) * OFFSET_BUCKET_MS;
-      buckets.set(bucket, (buckets.get(bucket) || 0) + 1);
-    }
-  }
-  let bestBucket = 0;
-  let bestCount = 0;
-  for (const [bucket, count] of buckets) {
-    if (count > bestCount || (count === bestCount && Math.abs(bucket) < Math.abs(bestBucket))) {
-      bestBucket = bucket;
-      bestCount = count;
-    }
-  }
-  const refined = [];
-  for (const referenceStart of referenceStarts) {
-    for (const candidateStart of candidateStarts) {
-      const diff = referenceStart - candidateStart;
-      if (Math.abs(diff - bestBucket) <= 500) refined.push(diff);
-    }
-  }
-  const offsetMs = Math.max(-MAX_OFFSET_MS, Math.min(MAX_OFFSET_MS, Math.round(median(refined.length ? refined : [bestBucket]) / 10) * 10));
-  const spanRatio = trackSpan(candidate) / trackSpan(reference);
+  const { offsetMs, spanRatio, bucketConfidence } = estimateCueOffset(reference, candidate);
   const pairs = pairTracks(reference, candidate, offsetMs);
-  const bucketConfidence = bestCount / Math.max(1, Math.min(referenceStarts.length, candidateStarts.length));
   const pairCoverage = pairs.length / Math.max(1, Math.min(reference.cues.length, candidate.cues.length));
   const spanPenalty = spanRatio >= 0.9 && spanRatio <= 1.1 ? 1 : 0.35;
   const confidence = Math.max(0, Math.min(1, (bucketConfidence * 0.35 + pairCoverage * 0.65) * spanPenalty));
@@ -152,7 +105,7 @@ function localOffsetAnchors(reference, candidate, baselineOffsetMs) {
     if (referenceCues.length < 4) continue;
     const estimate = estimateConstantOffset({ ...reference, cues: referenceCues }, { ...candidate, cues: candidateCues });
     if (Math.abs(estimate.offsetMs - baselineOffsetMs) > LOCAL_ALIGNMENT_SEARCH_MS) continue;
-    const pairs = pairTracks({ ...reference, cues: referenceCues }, { ...candidate, cues: candidateCues }, estimate.offsetMs);
+    const { pairs } = estimate;
     const coverage = pairs.length / Math.max(1, Math.min(referenceCues.length, candidateCues.length));
     if (pairs.length < 3 || coverage < 0.1) continue;
     anchors.push({
@@ -355,7 +308,7 @@ export function alignCueArtifacts(inputTracks, { referenceTrackId = "" } = {}) {
       pairs = affine.pairs;
       pairCoverage = affine.coverage;
     }
-    const adaptiveSpanRatio = trackSpan(adjusted) / trackSpan(reference);
+    const adaptiveSpanRatio = cueTrackSpan(adjusted) / cueTrackSpan(reference);
     const anchorConfidence = median(selectedAnchors.map((anchor) => Number(anchor.confidence) || 0));
     const confidence = Math.max(0, Math.min(1, pairCoverage * 0.8 + Math.max(estimate.confidence, anchorConfidence) * 0.2));
     const rejected = confidence < 0.08 || adaptiveSpanRatio < 0.75 || adaptiveSpanRatio > 1.25;

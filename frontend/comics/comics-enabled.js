@@ -7,6 +7,7 @@
 // The last known value is kept in localStorage, so the Comics tabs don't flash at
 // start-up; the server's value wins once it arrives.
 import { comicsApi } from "./comics-api.js";
+import { tvWatchOnly } from "../tv/tv-watch-only.js";
 
 const KEY = "lvl-comics-enabled";
 const storage = () => { try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; } };
@@ -15,11 +16,11 @@ let lastCtx = null;
 let checked = null;
 
 function apply() {
-  if (typeof document !== "undefined") document.documentElement?.classList.toggle("comics-off", !enabled);
+  if (typeof document !== "undefined") document.documentElement?.classList.toggle("comics-off", !enabled || tvWatchOnly());
 }
 apply();
 
-export const comicsEnabled = () => enabled;
+export const comicsEnabled = () => enabled && !tvWatchOnly();
 
 // Returns true when the value changed.
 export function setComicsEnabled(value) {
@@ -41,6 +42,7 @@ export function refreshComicsPlaces(ctx = lastCtx) {
 
 // Asks the server once per page load. Callbacks pass their ctx so a change can redraw.
 export function checkComicsEnabled(ctx = null, load = () => comicsApi.settings()) {
+  if (tvWatchOnly()) return Promise.resolve();
   if (ctx) lastCtx = ctx;
   if (!checked) {
     checked = Promise.resolve().then(load).then((settings) => {

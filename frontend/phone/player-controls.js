@@ -49,12 +49,12 @@ export const FULLSCREEN_PRIORITY_CONTROLS = Object.freeze([
 // rowWidth is ACTUAL available DOM width, after fullscreen insets. The
 // returned layout is independently testable against the source DOM at
 // 320/360/412 and landscape widths, without inventing browser measurements.
-export function fullscreenPlayerRowBudget(rowWidth, { target = 44 } = {}) {
+export function fullscreenPlayerRowBudget(rowWidth, { target = 44, gap: cssGap } = {}) {
   const width = Number(rowWidth);
   if (!Number.isFinite(width) || width <= 0) throw new RangeError("A positive fullscreen row width is required");
   const size = Number(target);
   if (!Number.isFinite(size) || size < 40) throw new RangeError("Touch targets must be at least 40px");
-  const gap = width <= 360 ? 3 : 4;
+  const gap = Number.isFinite(cssGap) && cssGap >= 0 ? cssGap : width <= 360 ? 3 : 4;
   const capacity = Math.max(0, Math.floor((width + gap) / (size + gap)));
   return Object.freeze({ width, target: size, gap, capacity,
     occupied: (count) => count * size + Math.max(0, count - 1) * gap });
@@ -86,6 +86,67 @@ function mountPhoneVolumeRow(doc, controls, row) {
   };
 }
 
+export const NATIVE_PHONE_TRANSPORT = Object.freeze([
+  "player-seek-back", "compat-play", "player-seek-forward",
+  "player-source-switcher", "player-audio-switcher", "player-toggle-subs",
+  "player-mute", "player-fullscreen",
+]);
+
+// Keep the inactive shared widgets connected for existing lookups/listeners
+// instead of cloning them or allowing secondary actions to consume a row.
+function mountNativePhoneTransport(doc, controls, row, timeline, time) {
+  if (!row || !timeline) return null;
+  const parked = doc.createElement("div");
+  parked.hidden = true;
+  parked.setAttribute("aria-hidden", "true");
+  controls.append(parked);
+  const keep = new Set(NATIVE_PHONE_TRANSPORT);
+  const slider = doc.getElementById("player-volume");
+  const volume = slider?.parentElement;
+  const inlineVolume = volume?.parentElement === row && volume.classList.contains("player-volume");
+  const sliderAttrs = ["min", "max", "step", "aria-label", "data-i18n-aria-label"];
+  const originalAttrs = inlineVolume ? sliderAttrs.map((name) => [name, slider.getAttribute(name)]) : [];
+  const originallyDisabled = inlineVolume && slider.disabled;
+  if (inlineVolume) {
+    // The native bridge owns normal device volume. The orange right half
+    // displays boost from the hardware keys but cannot request it.
+    slider.setAttribute("min", "0");
+    slider.setAttribute("max", "100");
+    slider.setAttribute("step", "1"); // Android can report 33%, 47%, 67%, and other quantized steps.
+    slider.disabled = true;
+    slider.setAttribute("aria-label", t("Player volume"));
+    slider.setAttribute("data-i18n-aria-label", "Player volume");
+    slider.dataset.phoneAttenuation = "";
+  }
+  const hide = [...row.children].filter((node) => node !== volume || !inlineVolume)
+    .filter((node) => !keep.has(node.id));
+  const locations = [];
+  if (time?.parentElement && time.parentElement !== timeline) {
+    const anchor=doc.createComment("native-phone-clock");
+    time.before(anchor);
+    timeline.append(time);
+    locations.push({ node:time, anchor });
+  }
+  for (const node of hide) {
+    const anchor=doc.createComment("native-phone-transport");
+    node.before(anchor);
+    parked.append(node);
+    locations.push({ node, anchor });
+  }
+  return () => {
+    for (const { node, anchor } of locations) anchor.replaceWith(node);
+    if (inlineVolume) {
+      delete slider.dataset.phoneAttenuation;
+      slider.disabled = originallyDisabled;
+      for (const [name, value] of originalAttrs) {
+        if (value === null) slider.removeAttribute(name);
+        else slider.setAttribute(name, value);
+      }
+    }
+    parked.remove();
+  };
+}
+
 /**
  * Install once after the actual player DOM exists.
  *
@@ -102,6 +163,7 @@ function mountPhoneVolumeRow(doc, controls, row) {
 export function installPhonePlayerControls({
   win = globalThis.window,
   closePopovers = null,
+  onVolumeInteractionEnd = null,
   isTouch = null,
 } = {}) {
   const doc = win?.document;
@@ -114,13 +176,39 @@ export function installPhonePlayerControls({
   if (!touch()) return null; // Desktop owns its original interaction and CSS.
 
   const video = doc.getElementById("video");
+  const root = doc.documentElement;
+  const nativePhone = Boolean(win.LvlAndroid) && !root.classList.contains("lvl-tv");
   const row = controls.querySelector?.(".player-control-row");
   const timeline = controls.querySelector?.(".player-timeline-row");
   const time = doc.getElementById("compat-time");
   const timeParent = time?.parentElement;
   const timeOriginalNextSibling = time?.nextSibling ?? null;
   const timeOriginalIndex = timeParent ? [...(timeParent.childNodes || timeParent.children || [])].indexOf(time) : -1;
-  const restoreVolumeRow = mountPhoneVolumeRow(doc, controls, row);
+  const sharedVolumeRange = doc.getElementById("player-volume");
+  const restoreVolumeRow = nativePhone
+    ? mountNativePhoneTransport(doc, controls, row, timeline, time)
+    : mountPhoneVolumeRow(doc, controls, row);
+  const volumeRange = sharedVolumeRange;
+  // Native range controls do not necessarily acquire focus on a touch-down.
+  // The existing chrome deadline must not hide the slider during that press.
+  // Do not capture or cancel the native range's pointer/default input events.
+  let volumePointer = null;
+  const cancelVolumePress = () => { volumePointer = null; };
+  const onVolumeDown = (event) => {
+    if (touch() && ["touch", "pen"].includes(event.pointerType)
+      && event.isPrimary !== false && Number.isInteger(event.pointerId)
+      && (event.button === undefined || event.button === 0)) volumePointer = event.pointerId;
+  };
+  const onVolumeEnd = (event) => {
+    if (volumePointer === null || event.pointerId !== volumePointer) return;
+    cancelVolumePress();
+    onVolumeInteractionEnd?.();
+  };
+  const onVolumeVisibility = () => { if (doc.visibilityState === "hidden") cancelVolumePress(); };
+  volumeRange?.addEventListener("pointerdown", onVolumeDown, true);
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) win.addEventListener(type, onVolumeEnd, true);
+  win.addEventListener("blur", cancelVolumePress);
+  doc.addEventListener("visibilitychange", onVolumeVisibility);
   const originalRowChildren = row ? [...row.children] : [];
   let rowInFullscreen = false;
   const manager = doc.getElementById("player-subtitle-dialog");
@@ -132,10 +220,8 @@ export function installPhonePlayerControls({
   const popovers = ["player-subtitle-menu", "player-source-menu",
     "player-audio-menu", "player-speed-menu"].map((id) => doc.getElementById(id)).filter(Boolean);
   let disposed = false;
-  const root = doc.documentElement;
-  // Only the native Android bridge sets this class for app fullscreen.
-  // Web Fullscreen API and the ordinary Android inline player keep More.
-  const nativeAppFullscreen = () => Boolean(win.LvlAndroid)
+  // Generic touch-web retains its original overflow; native phone has none.
+  const nativeAppFullscreen = () => Boolean(win.LvlAndroid) && !nativePhone
     && root.classList.contains("android-fullscreen");
   const moreButton = doc.createElement("button");
   moreButton.id = "phone-player-more";
@@ -190,8 +276,8 @@ export function installPhonePlayerControls({
     morePanel.hidden = false;
     moreButton.setAttribute("aria-expanded", "true");
     const first = [...morePanel.children].find((node) =>
-      node !== moreHeading && !node.hidden && !node.disabled && (node.matches?.("button, input, select") || node.querySelector?.("button, input, select")));
-    (first?.matches?.("button, input, select") ? first : first?.querySelector?.("button, input, select"))?.focus?.();
+      node !== moreHeading && !node.hidden && !node.disabled && (node.matches?.("button, input, select") || node.querySelector?.("button:not(:disabled), input:not(:disabled), select:not(:disabled)")));
+    (first?.matches?.("button, input, select") ? first : first?.querySelector?.("button:not(:disabled), input:not(:disabled), select:not(:disabled)"))?.focus?.();
   };
   moreButton.addEventListener("click", (event) => {
     event.stopPropagation?.();
@@ -284,13 +370,16 @@ export function installPhonePlayerControls({
     // or a Back from navigating after dismissing only the panel.
     event.stopImmediatePropagation?.();
   };
-  const onNavigate = () => { if (touch()) dismiss({ reason: "navigation" }); };
+  const onNavigate = () => {
+    cancelVolumePress();
+    if (touch()) dismiss({ reason: "navigation" });
+  };
   const onControlsHidden = () => {
     // Choosing a track must not race the ordinary three-second chrome timer.
     // Keep the original audio menu and its parent controls interactive until
     // an explicit outside tap, Back or navigation closes it.
     if (touch() && frame.classList.contains("controls-hidden") &&
-        (hasPopover() || !morePanel.hidden)) {
+        (volumePointer !== null || hasPopover() || !morePanel.hidden)) {
       frame.classList.remove("controls-hidden");
       return;
     }
@@ -339,7 +428,7 @@ export function installPhonePlayerControls({
       node === focusBeforeRestore || node.contains?.(focusBeforeRestore))) focusBeforeRestore.focus?.({ preventScroll: true });
   };
   const syncFullscreenRow = () => {
-    if (!row || !touch()) return;
+    if (!row || !touch() || nativePhone) return;
     discoverRowChildren();
     if (!root.classList.contains("phone-player-fullscreen")) {
       restoreRow();
@@ -348,7 +437,8 @@ export function installPhonePlayerControls({
     const rectWidth = Number(row.getBoundingClientRect?.().width) || Number(row.clientWidth)
       || Number(frame.clientWidth) || Math.max(0, Number(win.innerWidth) - 28);
     const target = Number(win.innerWidth) <= 360 ? 40 : 44;
-    const budget = fullscreenPlayerRowBudget(rectWidth, { target });
+    const gap = Number.parseFloat(win.getComputedStyle?.(row)?.columnGap);
+    const budget = fullscreenPlayerRowBudget(rectWidth, { target, gap });
     const focusedBeforeLayout = doc.activeElement;
     const focusWasInOverflow = focusedBeforeLayout === moreButton
       || morePanel.contains?.(focusedBeforeLayout);
@@ -358,10 +448,16 @@ export function installPhonePlayerControls({
     if (nativeFullscreen && (!rowInFullscreen || moreButton.isConnected || !morePanel.hidden))
       dismiss({ includeDialogs: false, reason: "native-fullscreen" });
     const byId = new Map(originalRowChildren.filter((node) => node.id).map((node) => [node.id, node]));
-    // Preserve the existing inline allocation, including More's reserved
-    // width, when native fullscreen suppresses More. No overflow action is
-    // promoted into the space left by its missing trigger.
-    const inlineLimit = Math.max(0, budget.capacity - 1);
+    // Native fullscreen has no More trigger. Reclaim its reserved slot only
+    // when needed to keep all essential controls reachable; do not promote
+    // unrelated overflow actions or shrink touch targets on narrow displays.
+    const essentialCount = FULLSCREEN_ESSENTIAL_CONTROLS.filter(id => {
+      const node = byId.get(id);
+      return node && !node.hidden;
+    }).length;
+    const inlineLimit = nativeFullscreen
+      ? Math.min(budget.capacity, Math.max(essentialCount, budget.capacity - 1))
+      : Math.max(0, budget.capacity - 1);
     const inline = new Set();
     const orderedEssentials = ["player-seek-back", "compat-play", "player-seek-forward",
       "player-fullscreen", "player-toggle-subs", "player-audio-switcher"];
@@ -467,7 +563,10 @@ export function installPhonePlayerControls({
     syncFullscreenRow();
   };
   const onWatchChange = () => {
-    if (watch && !watch.classList.contains("is-active")) dismiss({ reason: "view-left" });
+    if (watch && !watch.classList.contains("is-active")) {
+      cancelVolumePress();
+      dismiss({ reason: "view-left" });
+    }
   };
   const onDialogOpen = () => {
     if (!appearance?.open || !touch()) return;
@@ -500,6 +599,7 @@ export function installPhonePlayerControls({
   // CSS is opt-in: imported stylesheet does not affect desktop unless this
   // actual phone lifecycle has been installed and matched a coarse pointer.
   root?.classList.add("phone-player-ui-ready");
+  if (nativePhone) root.classList.add("phone-player-native");
   syncFullscreen();
   onDialogOpen();
   onControlsHidden();
@@ -515,6 +615,11 @@ export function installPhonePlayerControls({
     dispose() {
       if (disposed) return;
       dismiss({ reason: "dispose" });
+      cancelVolumePress();
+      volumeRange?.removeEventListener("pointerdown", onVolumeDown, true);
+      for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) win.removeEventListener(type, onVolumeEnd, true);
+      win.removeEventListener("blur", cancelVolumePress);
+      doc.removeEventListener("visibilitychange", onVolumeVisibility);
       doc.removeEventListener("pointerdown", onPointerDown, true);
       doc.removeEventListener?.("fullscreenchange", syncFullscreen);
       doc.removeEventListener?.("webkitfullscreenchange", syncFullscreen);
@@ -527,6 +632,7 @@ export function installPhonePlayerControls({
       restoreVolumeRow?.();
       root?.classList.remove("phone-player-ui-ready");
       root?.classList.remove("phone-player-fullscreen");
+      if (nativePhone) root.classList.remove("phone-player-native");
       disposed = true;
     },
   });

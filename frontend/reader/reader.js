@@ -483,6 +483,9 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
       colorTemperatureFilter(comfort.temperature),
       display.grayscale ? "grayscale(1)" : "", display.inverted ? "invert(1)" : ""].filter(Boolean);
     root.style.setProperty("--reader-page-filter", imageFilters.join(" ") || "none");
+    // Match the solid reading surface to the page brightness without adding
+    // another filtered compositor layer or dimming the settings controls.
+    root.style.setProperty("--reader-brightness-percent", `${Math.round(filter.brightness * 1000) / 10}%`);
     root.dataset.theme = comfort.theme;
     for (const input of root.querySelectorAll("[data-comfort]")) {
       if (input.type === "checkbox") input.checked = comfort[input.dataset.comfort];
@@ -1690,6 +1693,11 @@ export async function openReader(host, { fileId, page = null, comic = {}, api, c
   saveSoon();
   return {
     close,
+    goToPage(target) {
+      if (closed || !Number.isSafeInteger(target)) return null;
+      go(target);
+      return current;
+    },
     // An atomic cascade handover must retain the old reader's chrome geometry
     // before measuring its scroll anchor; otherwise the new reader opens with
     // bars visible, reducing its stage height and moving the bridge seam.

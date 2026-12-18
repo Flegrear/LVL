@@ -29,13 +29,14 @@ html.android-sections-active .app-sidebar .side-nav .nav-btn:is([data-view="book
 html.android-sections-active .app-sidebar .side-nav .android-nav-soon {
   position: absolute;
   top: 2px;
-  right: 2px;
+  left: 50%;
+  transform: translateX(-50%);
   max-width: calc(100% - 4px);
   overflow: hidden;
   color: #82868b;
   font: 600 7px/1.1 var(--font-sans, sans-serif);
   letter-spacing: -.02em;
-  text-align: right;
+  text-align: center;
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
@@ -157,13 +158,6 @@ html.android-sections-active .app-topbar .android-header-action:focus-visible {
   html.android-sections-active .app-sidebar .side-nav > .nav-btn .nav-label {
     font-size: clamp(8px, 2.7vw, 10px);
     letter-spacing: 0;
-  }
-  html.android-sections-active .app-sidebar .side-nav > .nav-btn[disabled] .nav-icon {
-    height: 26px;
-    margin-top: 7px;
-  }
-  html.android-sections-active .app-sidebar .side-nav > .nav-btn[disabled] .nav-label {
-    font-size: clamp(8px, 2.45vw, 9px);
   }
   html.android-sections-active .home-topbar #home-tabs { min-width: 0; }
   html.android-sections-active .app-topbar .android-header-action {

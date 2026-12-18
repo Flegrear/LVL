@@ -590,6 +590,60 @@ html:not(.lvl-android) .watch-chapters__summary {
 .video-frame:has(.floating-player-actions.is-idle:not([hidden])), .video-frame:has(.floating-player-actions.is-idle:not([hidden])) * { cursor:none!important; }
 .player-control-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px 7px; min-width:0; overflow:visible; scrollbar-width:none; }
 .player-control-row::-webkit-scrollbar { display:none; }
+/* Adaptive controls only on surfaces whose input policy mounts the toolbar.
+   The phone keeps its existing responsive touch controls. */
+#compat-controls[data-responsive-toolbar] .player-control-row {
+  flex-flow: row nowrap;
+  gap: 5px;
+}
+#compat-controls[data-responsive-toolbar] .player-control-spacer { display: none; }
+#compat-controls[data-responsive-toolbar] .player-now-playing {
+  display: flex;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  max-inline-size: none;
+  margin-inline: 0;
+  overflow: hidden;
+}
+#compat-controls[data-responsive-toolbar] .player-playback-metrics { flex-wrap: nowrap; margin-inline: 0; gap: 6px; }
+#compat-controls[data-responsive-toolbar] .player-control-row #player-transfer-stats:not([hidden]) {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  max-inline-size: 150px;
+  overflow: clip;
+}
+#compat-controls[data-responsive-toolbar] .player-control-row > .player-volume { display: flex; width: 82px; }
+#responsive-player-more[hidden], #responsive-player-more-panel[hidden] { display: none !important; }
+#responsive-player-more[data-tooltip]::after { left:auto; right:0; transform:translateY(4px); }
+#responsive-player-more[data-tooltip]:hover::after { transform:translateY(0); }
+#responsive-player-more-panel {
+  display:grid;
+  gap: 4px;
+  inset-block-end: 62px;
+  inset-inline-end: 16px;
+  inline-size: min(230px, calc(100% - 32px));
+  max-block-size: min(250px, 42vh);
+  overflow: auto;
+  padding: 6px;
+  background: #161616;
+  border: 1px solid #444;
+  border-radius: 9px;
+}
+.responsive-player-more-item { display:flex; align-items:center; justify-content: space-between; gap:8px; padding: 1px 6px; min-inline-size: 0; }
+.responsive-player-more-item > span { color: #eee; font: 500 12px/1.25 var(--font-sans); }
+.responsive-player-more-item .player-volume { width: 82px; }
+.responsive-player-more-item .player-speed:has(.player-speed-menu:not([hidden])) {
+  display: grid;
+  justify-items: end;
+}
+.responsive-player-more-item .player-speed-menu {
+  position: static;
+  inset: auto;
+  background: #202020;
+  border: 1px solid #444;
+  transform: none;
+}
+#responsive-player-more-panel .player-speed-menu button { min-block-size: 28px; }
 .player-timeline-row { order:-1; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:14px; align-items:center; }
 .compat-play { flex:0 0 38px; width:38px; height:38px; display:grid; place-items:center; border:0; border-radius:50%; background:#f3f3f3; color:#050505; cursor:pointer; font:700 11px/1 var(--font-mono); }
 .compat-play:hover { background:#fff; transform:translateY(-1px); }
@@ -3956,4 +4010,42 @@ html,
     .subtitle-dock .embedded-subtitle-tracks, .subtitle-finder-dialog,
     .subtitle-style-controls, .video-recovery-events)::-webkit-scrollbar-thumb:hover {
   background:#696969;
+}
+
+/* The original in-player two-zone track, turned upright for Android.
+   Muted amber reserves the 100–200 range; only bright amber shows applied gain. */
+:is(html.phone-player-native, html.lvl-tv) #video-frame {
+  --android-volume-base: #fff;
+  --android-volume-base-rest: #555;
+  --android-volume-boost: #ffce70;
+  --android-volume-boost-rest: #775a31;
+}
+:is(html.phone-player-native, html.lvl-tv) #video-frame .player-volume-rail {
+  position: absolute;
+  z-index: 22;
+  right: max(13px, env(safe-area-inset-right));
+  top: 42%;
+  translate: 0 -50%;
+  width: 5px;
+  height: min(110px, 52%);
+  border-radius: 4px;
+  outline: 1px solid #151515;
+  background:
+    linear-gradient(rgba(0,0,0,.5), rgba(0,0,0,.5)) center / 100% 2px no-repeat,
+    linear-gradient(to top, var(--android-volume-base) 0 var(--rail-base, 0%),
+      var(--android-volume-base-rest) var(--rail-base, 0%) 50%,
+      var(--android-volume-boost) 50% var(--rail-boost, 50%),
+      var(--android-volume-boost-rest) var(--rail-boost, 50%) 100%);
+  pointer-events: none;
+}
+:is(html.phone-player-native, html.lvl-tv) #video-frame .player-volume-rail[hidden] { display: none !important; }
+@media (forced-colors: active) {
+  :is(html.phone-player-native, html.lvl-tv) #video-frame .player-volume-rail {
+    forced-color-adjust: none;
+    outline-color: CanvasText;
+    background:
+      linear-gradient(CanvasText, CanvasText) center / 100% 1px no-repeat,
+      linear-gradient(to top, CanvasText 0 var(--rail-base, 0%), Canvas var(--rail-base, 0%) 50%,
+        Highlight 50% var(--rail-boost, 50%), GrayText var(--rail-boost, 50%) 100%);
+  }
 }

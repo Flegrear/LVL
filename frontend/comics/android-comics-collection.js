@@ -4,7 +4,7 @@ import { buttonMarkup, confirmDialog, emptyMarkup, escapeHtml, iconButtonMarkup,
 import { registerOverlayOwner } from "../ui/overlay-host.js";
 import { t } from "../ui/ui-i18n.js";
 import { comicsApi } from "./comics-api.js";
-import { cachedEntries, comicKey, errorMarkup, libraryCard, loadLibrary, sortEntries } from "./comics-render.js";
+import { cachedEntries, comicKey, errorMarkup, libraryCard, loadLibrary, rememberEntry, sortEntries } from "./comics-render.js";
 import { WORK_ID } from "../../shared/reading/ids.js";
 
 const STORE_KEY = "lvl-android-comics-categories-v1";
@@ -425,8 +425,11 @@ export function mountAndroidComicsCollection(holder, ctx, { isCurrent = () => tr
       });
       if (!confirmed || !isActive() || selectedId !== id) return;
       const response = await comicsApi.remove(id);
-      if (!isActive() || selectedId !== id) return;
       if (response?.removed !== true) throw Error(label("The comic was not removed."));
+      // A confirmed removal belongs to the shared cache even if this view
+      // retired during the DELETE. Only the UI updates need its live owner.
+      rememberEntry(id, null);
+      if (!isActive() || selectedId !== id) return;
       // The server changes only Comics Library membership, never the on-disk CBZ
       // or an extension cache. Reload the existing cache; keep local assignments
       // for a work that may be re-added later.

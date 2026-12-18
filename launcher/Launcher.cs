@@ -921,6 +921,8 @@ namespace LanguageVideoLearner
         private readonly string updateBridge;
         private readonly ManualResetEvent stopListening = new ManualResetEvent(false);
         private Process server;
+        private Process stoppingServer;
+        private Process intentionalStop;
         private volatile bool ownServer;
         private volatile bool quitting;
         private volatile bool busy;
@@ -1037,10 +1039,12 @@ namespace LanguageVideoLearner
             process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { if (e.Data != null) log.Write("app", e.Data); };
             process.Exited += OnServerExited;
             process.Start();
+            // Record the actual process before output setup can fail.
+            server = process;
+            intentionalStop = null;
+            ownServer = true;
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
-            server = process;
-            ownServer = true;
             log.Write("launcher", "Started the app (process " + process.Id + ", " + node + ")");
         }
 
@@ -1050,6 +1054,7 @@ namespace LanguageVideoLearner
             Process started;
             lock (gate)
             {
+                if (quitting || stoppingServer != null) return;
                 if (open) openWhenReady = true;
                 if (server != null && !server.HasExited) return;
                 try
@@ -1098,6 +1103,13 @@ namespace LanguageVideoLearner
             {
                 // Stopped on purpose (Quit or Restart): nothing to do.
                 if (process == null || !ReferenceEquals(process, server)) return;
+                if (ReferenceEquals(process, stoppingServer)) return;
+                if (ReferenceEquals(process, intentionalStop))
+                {
+                    server = null;
+                    intentionalStop = null;
+                    return;
+                }
                 server = null;
             }
             log.Write("launcher", "The app stopped by itself (exit code " + code + ")");
@@ -1127,15 +1139,18 @@ namespace LanguageVideoLearner
         }
 
         /** Closes the app's stdin so it shuts down cleanly (it deletes its downloads); ends it if it hangs. */
-        private void StopServer(int waitMs)
+        private bool StopServer(int waitMs)
         {
             Process process;
             lock (gate)
             {
+                if (stoppingServer != null) return false;
                 process = server;
-                server = null;
+                if (process == null) return true;
+                stoppingServer = process;
+                intentionalStop = process;
             }
-            if (process == null) return;
+            bool exited = false;
             try
             {
                 if (!process.HasExited)
@@ -1145,14 +1160,33 @@ namespace LanguageVideoLearner
                     {
                         log.Write("launcher", "The app didn't stop in time; ending it");
                         EndTree(process.Id);
-                        process.WaitForExit(3000);
+                        if (!process.WaitForExit(3000))
+                        {
+                            log.Write("launcher", "The previous app is still running; retaining process ownership");
+                            return false;
+                        }
                     }
                 }
-                log.Write("launcher", "Stopped the app (exit code " + process.ExitCode + ")");
+                exited = process.HasExited;
+                if (exited) log.Write("launcher", "Stopped the app (exit code " + process.ExitCode + ")");
+                return exited;
             }
             catch (Exception error)
             {
                 log.Write("launcher", "Stopping the app: " + error.Message);
+                return false;
+            }
+            finally
+            {
+                lock (gate)
+                {
+                    if (exited && ReferenceEquals(server, process))
+                    {
+                        server = null;
+                        intentionalStop = null;
+                    }
+                    if (ReferenceEquals(stoppingServer, process)) stoppingServer = null;
+                }
             }
         }
 
@@ -1279,7 +1313,11 @@ namespace LanguageVideoLearner
             {
                 try
                 {
-                    StopServer(10000);
+                    if (!StopServer(10000))
+                    {
+                        Ui(delegate { SetState("Stop incomplete"); Notify("The previous LVL process has not stopped. Retry Restart after it exits."); });
+                        return;
+                    }
                     crashes = 0;
                     StartAndWait(false);
                 }
@@ -1297,7 +1335,12 @@ namespace LanguageVideoLearner
             SetState("Stopping…");
             ThreadPool.QueueUserWorkItem(delegate
             {
-                StopServer(10000);
+                if (!StopServer(10000))
+                {
+                    quitting = false;
+                    Ui(delegate { SetState("Stop incomplete"); Notify("The previous LVL process has not stopped. Retry Quit."); });
+                    return;
+                }
                 log.Write("launcher", "Launcher closed");
                 Ui(delegate { ExitThread(); });
             });
@@ -1553,13 +1596,8 @@ namespace LanguageVideoLearner
         private void EndUpdateBridge()
         {
             if (updater == null) return;
-            MethodInfo bridgeMethod = updater.GetType().GetMethod("EndBridge",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (bridgeMethod != null)
-            {
-                try { bridgeMethod.Invoke(updater, null); }
-                catch (Exception error) { log.Write("updater", "Couldn't stop update bridge: " + error.Message); }
-            }
+            try { updater.EndBridge(); }
+            catch (Exception error) { log.Write("updater", "Couldn't stop update bridge: " + error.Message); }
         }
 
         protected override void Dispose(bool disposing)

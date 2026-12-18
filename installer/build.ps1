@@ -13,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+. (Join-Path $projectRoot 'scripts\release-owner.ps1')
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'build\installer'))
 $payloadRoot = [IO.Path]::GetFullPath((Join-Path $buildRoot 'payload'))
 $cacheRoot = [IO.Path]::GetFullPath((Join-Path $buildRoot 'cache'))
@@ -24,12 +25,7 @@ $nodeUrl = "https://nodejs.org/download/release/v$nodeVersion/win-x64/node.exe"
 $nodeLicenseUrl = "https://raw.githubusercontent.com/nodejs/node/v$nodeVersion/LICENSE"
 
 function Assert-Under([string]$Candidate, [string]$Base) {
-  $full = [IO.Path]::GetFullPath($Candidate)
-  $parent = [IO.Path]::GetFullPath($Base).TrimEnd('\', '/')
-  if (-not $full.StartsWith($parent + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Unsafe output path outside $parent : $full"
-  }
-  return $full
+  return Assert-LvlBuildPath $Candidate $Base
 }
 
 function Assert-Hash([string]$File, [string]$Expected) {
@@ -105,14 +101,23 @@ if ($Development) {
   if ($LASTEXITCODE -ne 0) { throw 'Windows release source is not equal to its reviewed commit/version.' }
 }
 
+$owner = Enter-LvlReleaseOwner $projectRoot
+try {
+if (-not $Development) {
+  & $node (Join-Path $projectRoot 'ext-runner\build.mjs') --verify-release --reviewed-commit $ReviewedCommit
+  if ($LASTEXITCODE -ne 0) { throw 'Runner release provenance missing or stale; build the runner for the reviewed commit first.' }
+}
 New-Item -ItemType Directory -Path $buildRoot, $cacheRoot -Force | Out-Null
 $sourceReceipt = Join-Path $buildRoot 'source-provenance.json'
 $payloadReceipt = Join-Path $buildRoot 'release-provenance.json'
-foreach ($oldReceipt in @($sourceReceipt, $payloadReceipt)) {
+$artifactReceipt = Join-Path $buildRoot 'final-installer-receipt.json'
+foreach ($oldReceipt in @($sourceReceipt, $payloadReceipt, $artifactReceipt)) {
+  $null = Assert-Under $oldReceipt $buildRoot
   if (Test-Path -LiteralPath $oldReceipt -PathType Leaf) { Remove-Item -LiteralPath $oldReceipt -Force }
 }
 if (Test-Path -LiteralPath $payloadRoot) {
   Write-Host 'Replacing generated installer staging directory.'
+  Assert-LvlOrdinaryTree $payloadRoot
   Remove-Item -LiteralPath (Assert-Under $payloadRoot $buildRoot) -Recurse -Force
 }
 New-Item -ItemType Directory -Path $payloadRoot -Force | Out-Null
@@ -209,12 +214,17 @@ foreach ($helperName in $installedHelpers) {
 # runs it for full releases): lvl-ext-runner.jar, lib/, a Java runtime made from
 # the pinned Eclipse Temurin, and NOTICE.txt. The server finds it in {app}\ext-runner.
 $runnerDist = Join-Path $projectRoot 'ext-runner\build\dist'
+$null = Assert-Under $runnerDist $projectRoot
 foreach ($required in @('lvl-ext-runner.jar', 'lib', 'runtime\bin\java.exe', 'runtime\legal', 'NOTICE.txt')) {
   if (-not (Test-Path -LiteralPath (Join-Path $runnerDist $required))) {
     throw "The extension runner build is missing $required. Build it first: node ext-runner/build.mjs"
   }
 }
 Copy-Item -LiteralPath $runnerDist -Destination (Join-Path $payloadRoot 'ext-runner') -Recurse
+if (-not $Development) {
+  & $node (Join-Path $PSScriptRoot 'verify.mjs') --verify-runner-copy (Join-Path $payloadRoot 'ext-runner') --reviewed-commit $ReviewedCommit
+  if ($LASTEXITCODE -ne 0) { throw 'Copied extension runner differs from its release receipt.' }
+}
 
 # Source checks use the existing Windows WebView2 runtime, not a bundled
 # browser or an unrestricted process. Build the exact reviewed native sources
@@ -309,6 +319,9 @@ if ($LASTEXITCODE -ne 0) {
   throw 'Installer inputs changed after the reviewed release receipt; setup discarded.'
 }
 $setupHash = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+& $node (Join-Path $PSScriptRoot 'verify.mjs') --record-final-installer $setupExe $payloadRoot $payloadReceipt $artifactReceipt $iscc $ReviewedCommit $CandidateVersion
+if ($LASTEXITCODE -ne 0) { throw 'Final Windows installer receipt failed; checksum withheld.' }
 [IO.File]::WriteAllText((Join-Path $distRoot 'LVL-Setup.exe.sha256'),
   "$setupHash *LVL-Setup.exe`n", [Text.UTF8Encoding]::new($false))
 Write-Host "Built LVL setup v$($package.version): $setupExe"
+} finally { Exit-LvlReleaseOwner $owner }

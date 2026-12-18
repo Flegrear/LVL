@@ -160,10 +160,8 @@
   #view-library .lib-toolbar { min-width: 0; }
   #view-library .lib-toolbar__tools { min-width: 0; }
 
-  /* Anime filters: the form's own dropdowns as one scrolling row of chips below
-     the hero (not on its fade), sticky under Home's top bar while the grid
-     scrolls. Each chip opens its own list of choices; there is no filter sheet. */
-  #view-home .home-rows:has(> .anime-browser:first-child > #anime-browser-form[data-phone-filter-row]) { margin-top: 0; }
+  /* Match the movie and series hero-to-content spacing. The filter bar has
+     its own opaque backdrop; keep the shared hero overlap in this view too. */
   #view-home .anime-browser:has(> #anime-browser-form[data-phone-filter-row]) { gap: 6px; padding-top: 6px; }
   #view-home .anime-browser:has(> #anime-browser-form[data-phone-filter-row]) > .anime-browser-grid { margin-top: 0; }
   #view-home #anime-browser-form[data-phone-filter-row] {
