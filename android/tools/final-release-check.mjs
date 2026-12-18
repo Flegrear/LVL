@@ -180,17 +180,66 @@ function assertNoRepositoryExamples(entries) {
     fail('Source-only example in embedded Android app ZIP');
 }
 
-export function checkApkStageAssets(apk, stage, { abi = null, dependencies = null } = {}) {
+// Pinned AGP adds these two binary, DEX-derived startup profiles outside its
+// merged assets. Keep them in the total inventory, but require independent
+// byte evidence from the clean compileReleaseArtProfile task, not the APK.
+const ART_PROFILES = [
+  ['baseline.prof', 'binary_art_profile', '70726f0030313000'],
+  ['baseline.profm', 'binary_art_profile_metadata', '70726d0030303200'],
+];
+const artAsset = name => /^dexopt(?:\/|$)/i.test(name);
+const maxArtProfileBytes = 1024 * 1024;
+
+function artProfileRecord(name, data, expectedHeader) {
+  if (data.length <= 8 || data.length > maxArtProfileBytes ||
+      data.subarray(0, 8).toString('hex') !== expectedHeader)
+    fail('Unexpected generated ART profile format or size: ' + name);
+  return { path: 'dexopt/' + name,
+    sha256: crypto.createHash('sha256').update(data).digest('hex'), bytes: data.length };
+}
+
+export function readGradleArtProfiles(appBuildDir) {
+  return ART_PROFILES.map(([name, intermediate, header]) => {
+    const file = path.join(appBuildDir, 'intermediates', intermediate, 'release', 'compileReleaseArtProfile', name);
+    assertUnlinkedPath(file);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size > maxArtProfileBytes)
+      fail('Missing or oversized Gradle ART profile output: ' + name);
+    return artProfileRecord(name, fs.readFileSync(file), header);
+  });
+}
+
+function checkArtProfileReceipt(entries, proof) {
+  const actual = [...entries].filter(([name, entry]) => name.startsWith('assets/') &&
+    artAsset(name.slice(7)) && !entry.isDirectory);
+  if (!Array.isArray(proof) || actual.length !== proof.length ||
+      (actual.length !== 0 && actual.length !== ART_PROFILES.length))
+    fail('Signed APK ART profile pair differs from reviewed Gradle output');
+  if (actual.length === 0) return [];
+  return ART_PROFILES.map(([name, , header], i) => {
+    const entry = entries.get('assets/dexopt/' + name);
+    if (!entry || entry.isDirectory || entry.header.size > maxArtProfileBytes)
+      fail('Missing or oversized signed APK ART profile: ' + name);
+    const row = artProfileRecord(name, entry.getData(), header);
+    if (proof[i]?.path !== row.path || proof[i].bytes !== row.bytes || proof[i].sha256 !== row.sha256)
+      fail('Signed APK ART profile bytes differ from reviewed Gradle output: ' + name);
+    return row;
+  });
+}
+
+export function checkApkStageAssets(apk, stage, { abi = null, dependencies = null, artProfiles = [] } = {}) {
   const assets = path.join(stage, 'assets');
   const stagedAssets = listOrdinaryFiles(assets);
   if (stagedAssets.some(entry => entry.path.toLowerCase() === OKHTTP.asset.path.toLowerCase()))
     fail('Dependency asset must not originate from the application stage');
+  if (stagedAssets.some(entry => artAsset(entry.path))) fail('ART profiles must not originate from the application stage');
   if (dependencies !== null) verifyAndroidDependencies(dependencies);
-  const expected = (dependencies === null ? stagedAssets : [...stagedAssets, OKHTTP.asset])
+  const entries = apkEntries(apk);
+  const verifiedProfiles = checkArtProfileReceipt(entries, artProfiles);
+  const expected = [...stagedAssets, ...(dependencies === null ? [] : [OKHTTP.asset]), ...verifiedProfiles]
     .sort((a,b) => a.path.localeCompare(b.path, 'en'));
   if (!expected.some(entry => entry.path === 'lvl-stage-provenance.json') ||
       !expected.some(entry => entry.path === 'lvl-app.zip')) fail('missing reviewed APK payload inventory');
-  const entries = apkEntries(apk);
   const packagedAssets = [...entries].filter(([name, entry]) => name.startsWith('assets/') && !entry.isDirectory);
   if (packagedAssets.length !== expected.length) fail('Signed APK asset inventory differs from reviewed stage and dependencies');
   for (const entry of expected) {
@@ -235,6 +284,7 @@ export function checkApkStageAssets(apk, stage, { abi = null, dependencies = nul
   return { apk: path.basename(apk), sha256: hashFile(apk), verifiedAssetCount: expected.length,
     assetsSha256: crypto.createHash('sha256').update(JSON.stringify(expected)).digest('hex'),
     stageProvenanceSha256: hashFile(path.join(assets, 'lvl-stage-provenance.json')), abi, native,
+    ...(verifiedProfiles.length ? { artProfiles: verifiedProfiles } : {}),
     ...(dependencies === null ? {} : { dependencies }) };
 }
 
@@ -243,6 +293,7 @@ export function checkApkStageAssets(apk, stage, { abi = null, dependencies = nul
 export function verifyApkReceiptBytes(apk, receipt, { reviewedCommit, version, versionCode }) {
   const entries = apkEntries(apk);
   assertNoRepositoryExamples(entries);
+  const verifiedProfiles = new Set(checkArtProfileReceipt(entries, receipt.artProfiles ?? []).map(item => item.path));
   const row = (name, entry) => {
     const bytes = entry.getData();
     return { path: name, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length };
@@ -265,7 +316,8 @@ export function verifyApkReceiptBytes(apk, receipt, { reviewedCommit, version, v
       stage.reviewedCommit !== reviewedCommit || manifest.reviewedCommit !== reviewedCommit ||
       stage.candidateVersion !== version || manifest.version !== version || manifest.versionCode !== versionCode ||
       manifest.sha256 !== assets.find(item => item.path === 'lvl-app.zip')?.sha256 ||
-      JSON.stringify(assets.filter(item => !['lvl-app.zip','lvl-app.json','lvl-stage-provenance.json',OKHTTP.asset.path].includes(item.path))) !== JSON.stringify(stage.nativeAssets))
+      JSON.stringify(assets.filter(item => !verifiedProfiles.has(item.path) &&
+        !['lvl-app.zip','lvl-app.json','lvl-stage-provenance.json',OKHTTP.asset.path].includes(item.path))) !== JSON.stringify(stage.nativeAssets))
     fail('Final APK embedded stage identity or native asset receipt mismatch');
   const libraries = [...entries].filter(([name, entry]) => name.startsWith('lib/') && !entry.isDirectory)
     .map(([name, entry]) => {
@@ -300,13 +352,13 @@ export function verifyApkBadging(badging, { abi, version, versionCode }) {
 function argsToOptions(argv) {
   const o = {};
   for (let i = 0; i < argv.length; i += 2) {
-    if (!["--native-dir", "--stage-dir", "--version", "--reviewed-commit", "--apk", "--abi", "--badging-file", "--dependencies-file", "--dependencies-dir"].includes(argv[i]) || !argv[i + 1] || o[argv[i]]) fail("usage: --native-dir <dir> [--stage-dir <dir> --version X.Y.Z --reviewed-commit <full-id> --apk <signed.apk> --abi <abi> --badging-file <aapt-output> --dependencies-file <json> --dependencies-dir <dir>]");
+    if (!["--native-dir", "--stage-dir", "--version", "--reviewed-commit", "--apk", "--abi", "--badging-file", "--dependencies-file", "--dependencies-dir", "--gradle-app-build-dir"].includes(argv[i]) || !argv[i + 1] || o[argv[i]]) fail("usage: --native-dir <dir> [--stage-dir <dir> --version X.Y.Z --reviewed-commit <full-id> --apk <signed.apk> --abi <abi> --badging-file <aapt-output> --dependencies-file <json> --dependencies-dir <dir> --gradle-app-build-dir <dir>]");
     o[argv[i]] = argv[i + 1];
   }
   if (Boolean(o["--stage-dir"]) !== Boolean(o["--version"])) fail("--stage-dir requires --version, and vice versa");
   if (Boolean(o["--stage-dir"]) !== Boolean(o["--reviewed-commit"])) fail("staged release requires a reviewed commit");
-  if (o["--apk"] && (!o["--stage-dir"] || !o["--abi"] || !o["--badging-file"] || !o["--dependencies-file"] || !o["--dependencies-dir"])) fail('signed APK verification requires reviewed stage, ABI, dependency and manifest evidence');
-  if (!o["--apk"] && (o["--abi"] || o["--badging-file"] || o["--dependencies-file"] || o["--dependencies-dir"])) fail('APK identity options require --apk');
+  if (o["--apk"] && (!o["--stage-dir"] || !o["--abi"] || !o["--badging-file"] || !o["--dependencies-file"] || !o["--dependencies-dir"] || !o["--gradle-app-build-dir"])) fail('signed APK verification requires reviewed stage, ABI, dependency, manifest and Gradle ART profile evidence');
+  if (!o["--apk"] && (o["--abi"] || o["--badging-file"] || o["--dependencies-file"] || o["--dependencies-dir"] || o["--gradle-app-build-dir"])) fail('APK identity options require --apk');
   return o;
 }
 
@@ -321,7 +373,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       JSON.parse(fs.readFileSync(opts["--dependencies-file"], 'utf8')), path.resolve(opts["--dependencies-dir"])) : null;
     const apk = opts["--apk"] ? {
       ...checkApkStageAssets(path.resolve(opts["--apk"]), path.resolve(opts["--stage-dir"]), {
-        abi: opts["--abi"], dependencies }),
+        abi: opts["--abi"], dependencies, artProfiles: readGradleArtProfiles(path.resolve(opts["--gradle-app-build-dir"])) }),
       identity: verifyApkBadging(fs.readFileSync(opts["--badging-file"], 'utf8'), {
         abi: opts["--abi"], version: opts["--version"], versionCode: readAndroidVersion().versionCode }),
     } : null;

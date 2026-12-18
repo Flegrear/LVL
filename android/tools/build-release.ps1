@@ -108,7 +108,7 @@ try {
     $badgingFile = Assert-LvlBuildPath (Join-Path $evidenceDir "badging-$abi.txt") $root
     if (Test-Path -LiteralPath $badgingFile) { throw "Existing APK metadata evidence retained: $abi" }
     [IO.File]::WriteAllText($badgingFile, $badging, [Text.UTF8Encoding]::new($false))
-    $verified = (& node android/tools/final-release-check.mjs --stage-dir (Join-Path $root 'build\android-stage') --version $version --reviewed-commit $ReviewedCommit --apk $apk --abi $abi --badging-file $badgingFile --dependencies-file (Join-Path $root 'build\android-gradle\app\release-dependencies.json') --dependencies-dir (Join-Path $root 'build\android-gradle\app\release-dependency-inputs')) | ConvertFrom-Json
+    $verified = (& node android/tools/final-release-check.mjs --stage-dir (Join-Path $root 'build\android-stage') --version $version --reviewed-commit $ReviewedCommit --apk $apk --abi $abi --badging-file $badgingFile --dependencies-file (Join-Path $root 'build\android-gradle\app\release-dependencies.json') --dependencies-dir (Join-Path $root 'build\android-gradle\app\release-dependency-inputs') --gradle-app-build-dir (Join-Path $root 'build\android-gradle\app')) | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $verified.ok -or -not $verified.apk) { throw "Signed APK payload differs from staged reviewed release: $abi" }
     $hashes[$abi] = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($verified.apk.sha256 -cne $hashes[$abi]) { throw "APK bytes changed after verification: $abi" }
