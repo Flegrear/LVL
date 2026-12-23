@@ -287,7 +287,7 @@ function torrentFileIdentity(entry, file, collectionTitle) {
   return { episode: episodeIdentity(file?.name || ""), sourceTag: sourceTagFor(file, collectionTitle) };
 }
 
-function setCurrentTorrentSource(session, file, qualityIntent, { startAtSeconds = 0, expectedSavedPin = null } = {}) {
+function setCurrentTorrentSource(session, file, qualityIntent, { startAtSeconds = 0, expectedSavedPin = null, recoveryCaptions = null } = {}) {
   cancelPhoneTimelineScrub();
   // Theater is a temporary viewing choice, not the default for a new chapter.
   setWatchTheaterMode(false);
@@ -332,6 +332,7 @@ function setCurrentTorrentSource(session, file, qualityIntent, { startAtSeconds 
   video.__lvlSourceOwner = `torrent:${libraryId}:${file.index}`;
   rememberWatchSelection(state.currentSource.libraryId, file.index);
   changeRecoverySource(playbackLoadRequestId);
+  state.captionChoices?.adoptRecovery(state.currentSource, recoveryCaptions);
   applyLanguagePreferencesToTracks();
   resetAudioSync();
   updatePlayerIdentity(collectionTitle, episode);
@@ -554,7 +555,7 @@ function retireDetachedOutgoingTorrentLease(previousLease, incomingLease, detach
   void releaseTorrentSession(previousLease);
 }
 
-async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = null, parentIntent = null, shouldAutoPlay = () => true, expectedSavedPin = null } = {}) {
+async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = null, parentIntent = null, shouldAutoPlay = () => true, expectedSavedPin = null, recoveryCaptions = null } = {}) {
   const directRoot = requestId === null;
   const claim = directRoot ? claimPlaybackIntent("direct")
     : parentIntent && playbackIntentOwner.canContinue(parentIntent) ? { intent: parentIntent, requestId } : null;
@@ -663,7 +664,7 @@ async function playTorrentFile(session, file, { startAtSeconds = 0, requestId = 
     if (loadId !== playbackLoadRequestId || !playbackIntentOwner.canContinue(intent)) return finishPreflight(false);
     if (expectedSavedPin && !currentSavedPlaybackSelection(state.library, expectedSavedPin))
       throw new Error("The saved video changed. Choose it again in Library.");
-    setCurrentTorrentSource(session, file, qualityIntent, { startAtSeconds, expectedSavedPin });
+    setCurrentTorrentSource(session, file, qualityIntent, { startAtSeconds, expectedSavedPin, recoveryCaptions });
     selectedSource = state.currentSource;
   } finally {
     clearDirectSelection();
@@ -1476,7 +1477,7 @@ function resolveSavedPlaybackSelection(library, pin, session, acquiredLease) {
 
 export async function playLibraryEpisode(libraryId, fileIndex, {
   resumeAtSeconds = 0, onLoadRequest = null, onIntentStarted = null,
-  parentIntent = null, shouldAutoPlay = null, qualityIntent = null,
+  parentIntent = null, shouldAutoPlay = null, qualityIntent = null, recoveryCaptions = null,
 } = {}) {
   const selection = captureSavedPlaybackSelection(state.library, libraryId, fileIndex);
   if (!selection) return false;
@@ -1558,7 +1559,7 @@ export async function playLibraryEpisode(libraryId, fileIndex, {
     watchRetryOwner = makeWatchRetryOwner(updated.pin, capturedVideoQuality(intent), resumeAtSeconds, intent);
     publishNativeWatchSelection(updated.pin, capturedVideoQuality(intent), resumeAtSeconds, loadId);
     const played = await playTorrentFile(session, file, {
-      startAtSeconds: resumeAtSeconds, requestId: loadId, parentIntent: intent, expectedSavedPin: updated.pin,
+      startAtSeconds: resumeAtSeconds, requestId: loadId, parentIntent: intent, expectedSavedPin: updated.pin, recoveryCaptions,
       shouldAutoPlay: () => typeof shouldAutoPlay === "function" ? Boolean(shouldAutoPlay(loadId)) : true,
     });
     playAccepted = played !== false && loadId === playbackLoadRequestId

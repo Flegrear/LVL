@@ -1,12 +1,11 @@
 {
-  "version": "0.4.0",
-  "versionCode": 304,
-  "desktopSourceVersion": "0.5.0",
+  "version": "0.4.1",
+  "versionCode": 305,
+  "desktopSourceVersion": "0.5.1",
   "runtimeGeneration": "android-v1",
   "releaseNotes": [
-    "Keep playback controls in one row on narrow screens and keep rewind and fullscreen at the edges.",
-    "Keep the player volume indicators in sync and support hardware-key volume and limited in-player boost on eligible video.",
-    "Fix navigation after startup and tapping Library titles, and tighten the Anime catalog spacing.",
-    "Reduce repeated work in catalog matching, subtitle timing, and chapter loading."
+    "Keep the video image at its playing size when playback buffers.",
+    "Retain the selected subtitle tracks when reopening the same video or recovering playback.",
+    "Group rewind, play/pause, and forward together on the phone player."
   ]
 }

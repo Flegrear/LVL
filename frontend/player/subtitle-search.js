@@ -180,6 +180,7 @@ export function addSubtitleText(text, label, language = "", options = {}) {
     romanizationState: "idle",
   });
   const addedTrack = state.tracks.find((track) => track.id === id);
+  if (!embedded && options.activate && state.subtitlesVisible) state.captionChoices?.record(state, { track: addedTrack, show: true }, currentSourceTracks());
   if (cues.length && !timelineFit.severeMismatch && currentSourceTracks().some((track) => track.id !== id && track.cues?.length)) {
     syncTrackToBestReference(addedTrack, { initial: true });
   }

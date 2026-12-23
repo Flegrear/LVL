@@ -1,5 +1,21 @@
 # LVL Changelog
 
+## 0.5.1 - 2026-12-23
+
+- Restore the desktop window when launching LVL.
+- Keep selected subtitles available when restarting or reopening the same video.
+
+## Android 0.4.1 - 2026-12-23
+
+- Keep the video image at its playing size when playback buffers.
+- Retain the selected subtitle tracks when reopening the same video or recovering playback.
+- Group rewind, play/pause, and forward together on the phone player.
+
+## Android TV 0.1.1 - 2026-12-23
+
+- Retain the selected subtitle tracks when the same video resumes.
+- This TV distribution uses the shared Android 0.4.1 package.
+
 ## 0.5.0 - 2026-12-18
 
 - Keep player controls on one row as the window narrows. Use More to reach overflow controls by keyboard or mouse.

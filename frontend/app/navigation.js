@@ -8,6 +8,7 @@ import { $, $$ } from "./dom.js";
 import { renderSettings } from "../settings/settings-page.js";
 import { closeUpdateNotificationPopover, paintAppUpdateCard } from "../updates/app-updates.js";
 import { finishWatchSettingsDetour, startTransferStats } from "../player/player-core.js";
+import { loadMoreEmbeddedSubtitles } from "../player/embedded-subtitles.js";
 import { closePlayerPopovers } from "../player/player-menus.js";
 import { clearManualFloating, updateFloatingPlayback } from "../player/floating-player.js";
 import {
@@ -244,6 +245,8 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   // history writes: disabled future destinations have zero navigation effects.
   if (androidSections && (view === "books" || view === "learning")) return;
   const epoch = ++navigationEpoch;
+  const retainedWatchSource = view === "watch" && !viewActive("watch") && !watchPendingSelection
+    ? state.currentSource : null;
   // Old preview deep links are replaced, never added to the Back stack. This
   // also handles a browser history traversal to one of those old entries.
   if (androidSections && ["/books", "/learning"].includes(window.location.pathname.replace(/\/$/, ""))) {
@@ -478,6 +481,12 @@ export function switchView(view, { historyMode = "push", restoreScroll = false, 
   if (epoch !== navigationEpoch) return;
   if (view === "watch" && typeof restoreAdoptedNativeWatchSelection === "function")
     restoreAdoptedNativeWatchSelection();
+  // If Home retired an extraction, a paused Watch has no timeupdate to
+  // restart it. Recheck the retained file as soon as its Watch is visible,
+  // without discarding attached tracks or already completed cue windows.
+  if (epoch === navigationEpoch && retainedWatchSource?.kind === "torrent"
+    && state.currentSource === retainedWatchSource && !watchPendingSelection)
+    loadMoreEmbeddedSubtitles({ seeked: true });
 }
 
 // The phone popover state lives in the app shell, not the router. Register its

@@ -436,8 +436,8 @@ html.phone-player-ui-ready .phone-player-volume-row #player-volume::-moz-range-t
   }
 }
 
-/* The native phone exposes one action row at every width. At 300px the
-   eight cells shrink horizontally, keeping 44px tall button hit areas. */
+/* The native phone exposes one action row at every width. Buttons keep
+   their normal tap targets, shrinking horizontally only on narrow phones. */
 html.phone-player-native #video-frame #compat-controls {
   box-sizing:border-box;
   padding-inline:max(6px,env(safe-area-inset-left)) max(6px,env(safe-area-inset-right));
@@ -448,11 +448,10 @@ html.phone-player-native:not(.phone-player-fullscreen) #video-frame #compat-cont
   padding-block-start:22px;
 }
 html.phone-player-native #video-frame #compat-controls .player-control-row {
-  display:grid;
-  grid-auto-flow:column;
-  grid-auto-columns:minmax(0,1fr);
+  display:flex;
+  flex-flow:row nowrap;
+  justify-content:flex-start;
   align-items:center;
-  justify-items:center;
   gap:clamp(2px,1vw,6px);
   width:100%;
   min-width:0;
@@ -461,11 +460,14 @@ html.phone-player-native #video-frame #compat-controls .player-control-row {
   padding:0;
   overflow:visible;
 }
-html.phone-player-native #video-frame #compat-controls .player-control-row > button:not([hidden]) {
+/* Outrank the web fullscreen size lock as well as ordinary portrait styles:
+   native buttons must be allowed to shrink inside a 320px window. */
+html.phone-player-ui-ready.phone-player-native #video-frame #compat-controls .player-control-row > button:not([hidden]) {
   display:grid !important;
   place-items:center;
   box-sizing:border-box;
-  width:100%;
+  flex:0 1 44px;
+  width:44px;
   min-width:0;
   max-width:48px;
   height:44px;
@@ -493,18 +495,19 @@ html.phone-player-native #video-frame #compat-controls .player-timeline-row > #c
   font:600 11px/1.2 var(--font-sans);
 }
 
-html.phone-player-native #video-frame #compat-controls .player-control-row > #player-seek-back { justify-self:start; }
-html.phone-player-native #video-frame #compat-controls .player-control-row > #player-fullscreen { justify-self:end; }
+/* Leave all spare width after the actual transport trio, even when an
+   optional tool is hidden. No extra DOM node, focus stop or narrow-screen gap. */
+html.phone-player-native #video-frame #compat-controls .player-control-row > #player-seek-forward:not([hidden]) {
+  margin-inline-end:auto;
+}
 html.phone-player-native #video-frame #compat-controls .player-control-row > .player-volume { display:none !important; }
 /* Eight 44px controls + 7/8 gaps + one 72px slider; only player width matters. */
 @container native-phone-player (min-width:472px) {
-  html.phone-player-native #video-frame #compat-controls .player-control-row {
-    grid-template-columns:repeat(6,minmax(44px,1fr)) minmax(72px,1.9fr) repeat(2,minmax(44px,1fr));
-  }
   html.phone-player-native #video-frame #compat-controls .player-control-row > .player-volume {
     display:flex !important;
     position:relative;
-    width:100%;
+    flex:0 0 clamp(72px,15cqi,100px);
+    width:auto;
     min-width:0;
     align-items:center;
   }

@@ -396,6 +396,10 @@ export function syncSelectedTrackForSource() {
 
 export function applyLanguagePreferencesToTracks() {
   const scoped = currentSourceTracks();
+  if (state.captionChoices?.restore(state, scoped)) {
+    if (!scoped.some(track => track.id === state.selectedTrackId)) syncSelectedTrackForSource();
+    return;
+  }
   const chosenIds = [];
   preferredLanguagePair().forEach((language) => {
     const match = scoped.find((track) => String(track.language || "").toUpperCase() === language && !chosenIds.includes(track.id));

@@ -88,6 +88,7 @@ import {
 } from "./frontend/player/floating-player.js";
 import { openMagnetDialog, playbackLoadRequestId, resolveMagnet, wireLocalVideoInput } from "./frontend/player/torrent-playback.js";
 import { createTimelineScrubController } from "./frontend/player/phone-seek-input.js";
+import { createCaptionChoices } from "./frontend/player/caption-choice.js";
 import { createOverlayEscapeCoordinator } from "./frontend/player/overlay-escape.js";
 import { registerPhonePlayerLifecycle, releaseAndroidTransportTouchFocus } from "./frontend/player/phone-seek-lifecycle.js";
 import { installPhonePlayerControls } from "./frontend/phone/player-controls.js";
@@ -248,6 +249,7 @@ const initialSubtitleStyle = (() => {
 
 export const state = {
   tracks: [],
+  captionChoices: createCaptionChoices(localStorage),
   currentMs: 0,
   known: new Set(readStorageArray("blackline-known")),
   cards: readStorageArray("blackline-cards"),
@@ -1741,13 +1743,13 @@ $("#player-subtitle-menu")?.addEventListener("click", (event) => {
   if (owner.action === "customize") { openPlayerSubtitleManager(); return; }
   const scoped = currentSourceTracks();
   const setVisible = (track) => {
-    noteSubtitleVisibilityIntent();
+    noteSubtitleVisibilityIntent({ track, meta: owner.meta, show: owner.show });
     if (owner.show && !state.subtitlesVisible) scoped.forEach((item) => { item.visible = false; });
     track.visible = owner.show;
     if (owner.show) state.subtitlesVisible = true;
   };
   if (owner.action === "off") {
-    noteSubtitleVisibilityIntent();
+    noteSubtitleVisibilityIntent({ off: true });
     state.subtitlesVisible = false;
   } else if (owner.action === "track") {
     const rows = scoped.filter((track) => track.id === owner.trackId);

@@ -53,7 +53,10 @@ function startupSubtitleProbeLimit(probe) {
 // Async imports can finish after a later Hide/Show or track switch. Only the
 // most recent explicit caption choice is allowed to activate a loading track.
 let subtitleVisibilityRevision = 0;
-export function noteSubtitleVisibilityIntent() { subtitleVisibilityRevision += 1; }
+export function noteSubtitleVisibilityIntent(action = null) {
+  subtitleVisibilityRevision += 1;
+  if (action) state.captionChoices?.record(state, action, currentSourceTracks());
+}
 function validEmbeddedStreamIndex(value) {
   return (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value)))
     && Number.isSafeInteger(Number(value)) && Number(value) >= 0;
@@ -74,7 +77,7 @@ export function embeddedSubtitleImportKey(source, streamIndex) {
   return `unverified-object:${ephemeral}:stream:${index}`;
 }
 
-export async function importEmbeddedSubtitleTrack(track, button = null, { startSeconds = null, automatic = false, activate = false, urgent = false, focused = false, initial = false } = {}) {
+export async function importEmbeddedSubtitleTrack(track, button = null, { startSeconds = null, automatic = false, activate = false, urgent = false, focused = false, initial = false, playheadSeconds = null } = {}) {
   const source = state.currentSource || {};
   if (!source.sessionId || source.fileIndex === null || source.fileIndex === undefined || !validEmbeddedStreamIndex(track?.streamIndex)) return false;
   const streamIndex = Number(track.streamIndex);
@@ -96,7 +99,7 @@ export async function importEmbeddedSubtitleTrack(track, button = null, { startS
     && (!validEmbeddedStreamIndex(matches[0].embeddedStreamIndex)
       || Number(matches[0].embeddedStreamIndex) !== streamIndex || !matchesReference(matches[0])))) return false;
   const existing = matches[0];
-  if (!automatic) noteSubtitleVisibilityIntent();
+  if (!automatic) noteSubtitleVisibilityIntent({ meta: track, show: true });
   const key = embeddedSubtitleImportKey(source, streamIndex);
   const startupProbe = startupSubtitleProbeFor(source, initial, automatic, activate);
   const startupProbeMaxRecords = startupProbe ? startupSubtitleProbeLimit(startupProbe) : 0;
@@ -162,7 +165,9 @@ export async function importEmbeddedSubtitleTrack(track, button = null, { startS
     // playhead, even when its start is not on a 180s boundary. A genuinely
     // different explicit seek may replace it to avoid waiting for earlier
     // packets within that same window.
-    const playback = absolutePlaybackSeconds();
+    // The old decoder may not have presented the explicit seek yet (including
+    // a rewind to 0). Don't let its pre-seek clock keep the wrong window alive.
+    const playback = Number.isFinite(playheadSeconds) && playheadSeconds >= 0 ? playheadSeconds : absolutePlaybackSeconds();
     const coversPlayback = playback >= inFlight.windowStart
       && playback < inFlight.windowStart + EMBEDDED_WINDOW_SECONDS;
     const nearOriginalSeek = Math.abs(playback - inFlight.seekPosition) < 12;
@@ -256,11 +261,13 @@ export async function importEmbeddedSubtitleTrack(track, button = null, { startS
       imported = added.track;
       // addSubtitleText defaults preferred languages to visible and selected.
       // A newer explicit choice owns those fields even on the first chunk.
-      if (controller.visibilityRevision !== subtitleVisibilityRevision && added.added) {
+      const allowed = state.captionChoices?.allowed(source, state.currentMediaProbe, track);
+      if (allowed === false || controller.visibilityRevision !== subtitleVisibilityRevision && allowed !== true) {
         imported.visible = false;
         state.selectedTrackId = selectedBeforeImport;
       }
       imported.embeddedStreamIndex = streamIndex;
+      imported.implicitCaptionDefault = automatic && activate && !controller.manualSelection && allowed === undefined;
     }
     // Additive, verified v2 stream provenance for future exact cue/card
     // migration. Keep existing IDs and any unresolved saved cards intact.
@@ -286,7 +293,11 @@ export async function importEmbeddedSubtitleTrack(track, button = null, { startS
     imported.syncAnchors = [];
     imported.syncSource = "embedded";
     imported.timelineMismatch = false; // A fetched window isn't a different cut of the video.
-    if (controller.manualSelection && controller.visibilityRevision === subtitleVisibilityRevision) {
+    const allowedNow = state.captionChoices?.allowed(source, state.currentMediaProbe, track);
+    if (allowedNow !== undefined) {
+      imported.visible = allowedNow;
+      if (allowedNow) imported.implicitCaptionDefault = false;
+    } else if (controller.manualSelection && controller.visibilityRevision === subtitleVisibilityRevision) {
       state.subtitlesVisible = true;
       imported.visible = true;
       syncSelectedTrackForSource();
@@ -400,7 +411,7 @@ export async function importEmbeddedSubtitleTrack(track, button = null, { startS
     // entire track as partial (which makes auto-loading retry it forever).
     // A track picked by hand is added even when this part of the episode has
     // no lines in it (an opening, a quiet scene); later parts load as it plays.
-    if (!windowCueCount && !partial && /NOTE LVL-EXTRACT-COMPLETE/.test(received) && (imported || controller.manualSelection)) {
+    if (!windowCueCount && !partial && /NOTE LVL-EXTRACT-COMPLETE/.test(received) && (imported || controller.manualSelection || state.captionChoices?.allowed(source, state.currentMediaProbe, track))) {
       if (!imported) {
         const selectedBeforeImport = state.selectedTrackId;
         const added = addSubtitleText("", label, normalizeTrackLanguage(track.language), {
@@ -409,7 +420,8 @@ export async function importEmbeddedSubtitleTrack(track, button = null, { startS
         });
         if (!added.added) throw new Error("Embedded subtitle stream was not created");
         imported = added.track;
-        if (controller.visibilityRevision !== subtitleVisibilityRevision && added.added) {
+        const allowed = state.captionChoices?.allowed(source, state.currentMediaProbe, track);
+        if (allowed === false || controller.visibilityRevision !== subtitleVisibilityRevision && allowed !== true) {
           imported.visible = false;
           state.selectedTrackId = selectedBeforeImport;
         }
@@ -420,7 +432,7 @@ export async function importEmbeddedSubtitleTrack(track, button = null, { startS
         imported.syncAnchors = [];
         imported.syncSource = "embedded";
         imported.timelineMismatch = false;
-        if (controller.visibilityRevision === subtitleVisibilityRevision) {
+        if ((allowed === true && state.subtitlesVisible) || (allowed === undefined && controller.visibilityRevision === subtitleVisibilityRevision)) {
           state.subtitlesVisible = true;
           imported.visible = true;
           syncSelectedTrackForSource();
@@ -499,6 +511,24 @@ export function retireEmbeddedSubtitleImports(reason = "playback left Watch") {
 export function enableDefaultEmbeddedSubtitles(media, playbackSeconds = 0, { urgent = false } = {}) {
   const source = state.currentSource;
   if (source?.kind !== "torrent") return;
+  const choice = state.captionChoices?.get(source);
+  if (choice) {
+    // An empty window, interrupted extraction or a later probe is not a new
+    // user selection. Never fall back to the learning language here. Existing
+    // rows get their later windows from loadMoreEmbeddedSubtitles below.
+    if (!choice.off && state.subtitlesVisible) {
+      const attached = currentSourceTracks();
+      for (const meta of state.captionChoices.targets(choice, media)) {
+        const rows = attached.filter(t => t.origin === "embedded" && t.embeddedStreamIndex === Number(meta.streamIndex));
+        if (rows.length) {
+          if (rows.length === 1 && state.captionChoices.rowMatches(source, rows[0], Number(meta.streamIndex))) rows[0].visible = true;
+          continue;
+        }
+        void importEmbeddedSubtitleTrack(meta, null, { automatic: true, activate: true, startSeconds: playbackSeconds, urgent, focused: urgent });
+      }
+    }
+    return;
+  }
   const candidate = defaultEmbeddedSubtitleTrack({ media, attached: currentSourceTracks(),
     captionsEnabled: state.subtitlesVisible, languages: preferredLanguagePair(), normalizeLanguage: normalizeTrackLanguage });
   if (!candidate) return;
@@ -549,9 +579,9 @@ function shouldDeferSpeculativeEmbeddedLookahead({ seeked = false, coverageEnd, 
   return false;
 }
 
-export function loadMoreEmbeddedSubtitles({ seeked = false } = {}) {
-  if (!frame.classList.contains("has-video") || !state.currentMediaProbe?.subtitleTracks?.length) return;
-  const seconds = absolutePlaybackSeconds();
+export function loadMoreEmbeddedSubtitles({ seeked = false, atSeconds = null } = {}) {
+  if (state.subtitlesVisible === false || !frame.classList.contains("has-video") || !state.currentMediaProbe?.subtitleTracks?.length) return;
+  const seconds = Number.isFinite(atSeconds) && atSeconds >= 0 ? atSeconds : absolutePlaybackSeconds();
   // Retry the preferred embedded track after a failed initial extraction;
   // importEmbeddedSubtitleTrack already rate-limits attempts per window.
   enableDefaultEmbeddedSubtitles(state.currentMediaProbe, seconds, { urgent: seeked });
@@ -569,8 +599,9 @@ export function loadMoreEmbeddedSubtitles({ seeked = false } = {}) {
       const focused = (seeked && !coveredNow)
         || Boolean(track.embeddedCompletedRanges?.length);
       const meta = state.currentMediaProbe.subtitleTracks.find((item) => Number(item.streamIndex) === track.embeddedStreamIndex);
-      if (meta) {
-        void importEmbeddedSubtitleTrack(meta, null, { startSeconds: start, automatic: true, urgent: seeked, focused });
+      if (meta && state.captionChoices?.allowed(state.currentSource, state.currentMediaProbe, meta) !== false) {
+        void importEmbeddedSubtitleTrack(meta, null, { startSeconds: start, playheadSeconds: seconds,
+          automatic: true, urgent: seeked && !coveredNow, focused });
       }
     });
 }

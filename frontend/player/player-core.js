@@ -729,6 +729,17 @@ function preserveCurrentFrameForTranscodeSeek() {
     || (state.pendingSeek?.priming && state.pendingSeek.streamInstalled
       && video.dataset?.mode === "transcode" && !video.src?.startsWith("blob:"))) return;
   try {
+    // Phone playback fills a viewport whose shape can be wider (or much
+    // taller) than 16:9. Don't letterbox into a fixed 16:9 bitmap and then
+    // letterbox that bitmap again with CSS. Keep a small, source-shaped
+    // bitmap so its picture and the live <video> use the same contain fit.
+    if (document.documentElement?.classList?.contains("phone-player-native")) {
+      const ratio = Math.min(1, 640 / video.videoWidth, 360 / video.videoHeight);
+      const width = Math.max(1, Math.round(video.videoWidth * ratio));
+      const height = Math.max(1, Math.round(video.videoHeight * ratio));
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+    }
     const drawing = canvas.getContext("2d", { alpha: false });
     if (!drawing) return;
     drawing.fillStyle = "#000";
@@ -1610,6 +1621,7 @@ export async function recoverPlayback(reason = "error") {
       setPlayerLoading(10, "Switching source", "The current video stopped responding");
       const switched = await playLibraryEpisode(alternate.entry.id, Number(alternate.episode.fileIndex), {
         resumeAtSeconds: at, qualityIntent: sourceVideoQuality(state.currentSource),
+        recoveryCaptions: state.captionChoices?.captureRecovery(state.currentSource),
         onLoadRequest: (loadId) => { recoverySwitchLoadId = loadId; alternateIntent.loadId = loadId; },
         shouldAutoPlay: () => recoveryAlternateIntent === alternateIntent
           && playbackLoadRequestId === alternateIntent.loadId && alternateIntent.wantsPlay,
@@ -4393,9 +4405,13 @@ export function seekPlayerTo(seconds) {
   // clamp an actual movie seek to it when the episode's total is unknown.
   const durationSeconds = playerDurationMs() / 1000;
   const target = Math.max(0, durationSeconds ? Math.min(seconds, durationSeconds) : seconds);
+  // Bind captions to the requested movie clock, not the old decoder clock:
+  // an indexed or warm seek can take time to display its first new frame.
+  const refreshSeekCaptions = () => loadMoreEmbeddedSubtitles({ seeked: true, atSeconds: target });
   if (video.dataset.indexed === "1" && !remuxMseCacheAllowed) {
     delete video.dataset.indexed;
     void restartTranscodeAt(target, { wasPlaying: playerIsPlaying(), forceNative: true });
+    refreshSeekCaptions();
     return true;
   }
   if (video.dataset.indexed === "1" && Math.abs(target - absolutePlaybackSeconds()) > 0.2) {
@@ -4405,7 +4421,7 @@ export function seekPlayerTo(seconds) {
       video.currentTime = target;
       state.currentMs = target * 1000;
       rememberPlayerDisplaySeconds(target);
-      loadMoreEmbeddedSubtitles({ seeked: true });
+      refreshSeekCaptions();
       renderSubtitles();
       updateCompatControls();
       return true;
@@ -4417,7 +4433,7 @@ export function seekPlayerTo(seconds) {
     video.currentTime = target;
     state.currentMs = target * 1000;
     rememberPlayerDisplaySeconds(target);
-    loadMoreEmbeddedSubtitles({ seeked: true });
+    refreshSeekCaptions();
     renderSubtitles();
     updateCompatControls();
     return true;
@@ -4430,23 +4446,29 @@ export function seekPlayerTo(seconds) {
     // native fallback with a fresh explicit movie-clock seek.
     const wasPlaying = playerIsPlaying();
     if (readyIndexedVideo() && openIndexedSeekAt(target, { wasPlaying })) {
-      loadMoreEmbeddedSubtitles({ seeked: true });
+      refreshSeekCaptions();
       return true;
     }
-    if (openProgressiveSeekAt(target, { wasPlaying })) return true;
+    if (openProgressiveSeekAt(target, { wasPlaying })) {
+      refreshSeekCaptions();
+      return true;
+    }
     if (!seekGapViaVerifiedIndexedOrNative(target, { wasPlaying }))
       scheduleTranscodeSeek(target, { forceNative: true });
-    loadMoreEmbeddedSubtitles({ seeked: true });
+    refreshSeekCaptions();
     return true;
   }
   if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2
     && typeof readyIndexedVideo === "function" && readyIndexedVideo()
     && openIndexedSeekAt(target, { wasPlaying: playerIsPlaying() })) {
-    loadMoreEmbeddedSubtitles({ seeked: true });
+    refreshSeekCaptions();
     return true;
   }
   if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2
-    && openProgressiveSeekAt(target, { wasPlaying: playerIsPlaying() })) return true;
+    && openProgressiveSeekAt(target, { wasPlaying: playerIsPlaying() })) {
+    refreshSeekCaptions();
+    return true;
+  }
   const warm = remuxMseWarmSeek;
   const pendingWarm = Boolean(warm && state.pendingSeek === warm.pending
     && remuxMseSession === warm.session && video.src === warm.src
@@ -4456,12 +4478,12 @@ export function seekPlayerTo(seconds) {
     && warmSeekOwnsTarget(warm) && video.currentSrc === warm.src && !video.error) return true;
   if (video.dataset.mode === "transcode" && (pendingWarm || Math.abs(target - absolutePlaybackSeconds()) > 0.2)
     && typeof seekInsideRemuxMse === "function" && seekInsideRemuxMse(target)) {
-    loadMoreEmbeddedSubtitles({ seeked: true });
+    refreshSeekCaptions();
     return true;
   }
   if (video.dataset.mode === "transcode" && Math.abs(target - absolutePlaybackSeconds()) > 0.2
     && seekGapViaVerifiedIndexedOrNative(target, { wasPlaying: playerIsPlaying() })) {
-    loadMoreEmbeddedSubtitles({ seeked: true });
+    refreshSeekCaptions();
     return true;
   }
   // Fragmented transcodes are intentionally treated as timestamped windows,
@@ -4488,7 +4510,7 @@ export function seekPlayerTo(seconds) {
     // A transcode seek replaces the URL rather than dispatching native
     // seeking/timeupdate on the old video. Request the new subtitle window
     // immediately, including when the user seeks while paused.
-    loadMoreEmbeddedSubtitles({ seeked: true });
+    refreshSeekCaptions();
     return true;
   }
   if (Math.abs(target - absolutePlaybackSeconds()) > 0.2 && frame.classList.contains("has-video")) {
@@ -4502,6 +4524,7 @@ export function seekPlayerTo(seconds) {
   video.currentTime = video.dataset.mode === "transcode" ? Math.max(0, target - state.transcodeBaseOffsetSeconds) : target;
   state.currentMs = target * 1000;
   rememberPlayerDisplaySeconds(target);
+  refreshSeekCaptions();
   renderSubtitles();
   updateCompatControls();
   return true;

@@ -58,6 +58,7 @@ for (const file of [
   "frontend/features/feature-host.js",
   "frontend/features/registry.js",
   "frontend/player/audio-file-preference.js",
+  "frontend/player/caption-choice.js",
   "frontend/player/embedded-subtitle-default.js",
   "frontend/player/media-startup.js",
   "frontend/player/overlay-escape.js",

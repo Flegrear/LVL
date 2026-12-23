@@ -298,7 +298,7 @@ export function renderTracks() {
       && currentSourceTracks().includes(track);
     card.querySelector(".track-visible").addEventListener("change", (event) => {
       if (!stillOwned()) return;
-      noteSubtitleVisibilityIntent();
+      noteSubtitleVisibilityIntent({ track, show: event.target.checked });
       refreshSubtitleClockForInteraction();
       track.visible = event.target.checked;
       if (track.visible && !state.subtitlesVisible) {

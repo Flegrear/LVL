@@ -825,6 +825,33 @@ namespace LanguageVideoLearner
         public string Path;
     }
 
+    // Chromium app-mode windows can reuse a saved show state and geometry.
+    // Do not request browser fullscreen as part of starting LVL: a user may
+    // still use the player's fullscreen control after the window is visible.
+    internal static class AppWindowStartup
+    {
+        public static Rectangle BoundsFor(Rectangle workArea)
+        {
+            int width = Math.Min(1440, workArea.Width - workArea.Width / 12);
+            int height = Math.Min(960, workArea.Height - workArea.Height / 12);
+            return new Rectangle(workArea.X + (workArea.Width - width) / 2,
+                workArea.Y + (workArea.Height - height) / 2, width, height);
+        }
+
+        public static string AppArguments(string url, string profile, Rectangle workArea)
+        {
+            string arguments = "--app=" + url;
+            if (!string.IsNullOrWhiteSpace(profile))
+            {
+                Rectangle bounds = BoundsFor(workArea);
+                arguments = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "--user-data-dir=\"{0}\" --window-position={1},{2} --window-size={3},{4} {5}",
+                    profile.Replace("\"", ""), bounds.X, bounds.Y, bounds.Width, bounds.Height, arguments);
+            }
+            return arguments;
+        }
+    }
+
     /** The browser for the app window: your default one if it's Chromium-based (app mode), else Edge or Chrome. */
     internal static class Browsers
     {
@@ -1267,12 +1294,10 @@ namespace LanguageVideoLearner
                 string isolatedProfile = File.Exists(Path.Combine(root, "installed-app.json"))
                     ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LVL", "browser-profile")
                     : Environment.GetEnvironmentVariable("LANGUAGE_VIDEO_LEARNER_BROWSER_PROFILE_DIR");
-                string appArguments = "--start-fullscreen --app=" + url;
                 if (browser != null && !string.IsNullOrWhiteSpace(isolatedProfile))
-                {
                     Directory.CreateDirectory(isolatedProfile);
-                    appArguments = "--user-data-dir=\"" + isolatedProfile.Replace("\"", "") + "\" " + appArguments;
-                }
+                string appArguments = browser == null ? null : AppWindowStartup.AppArguments(url, isolatedProfile,
+                    Screen.FromPoint(Cursor.Position).WorkingArea);
                 // The packaged alpha uses its own Brave profile. A local theme
                 // colors Brave's *native window frame*, which CSS/theme-color
                 // cannot color in a --app window on Windows 10. Never load it
@@ -1289,7 +1314,8 @@ namespace LanguageVideoLearner
                 }
                 ProcessStartInfo info = browser != null ? new ProcessStartInfo(browser.Path, appArguments) : new ProcessStartInfo(url);
                 info.UseShellExecute = true;
-                Process.Start(info);
+                if (browser != null) info.WindowStyle = ProcessWindowStyle.Normal;
+                using (Process started = Process.Start(info)) { }
                 log.Write("launcher", browser != null ? "Opened the app window in " + browser.Name : "Opened the app in a browser tab");
             }
             catch (Exception error)
