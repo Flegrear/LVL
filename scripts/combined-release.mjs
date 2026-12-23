@@ -104,7 +104,7 @@ export function releaseNotes(manifest, installerUrl = `${PREFIX}v0.2.0/LVL-Setup
 export function changelogSection(text, value) {
   version(value);
   const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
-  const start = lines.findIndex((line) => new RegExp(`^## ${value.replaceAll(".", "\\.")} — \\d{4}-\\d{2}-\\d{2}$`).test(line));
+  const start = lines.findIndex((line) => new RegExp(`^## ${value.replaceAll(".", "\\.")} (?:-|—) \\d{4}-\\d{2}-\\d{2}$`).test(line));
   if (start < 0) fail("review artifact lacks its version's release notes");
   const next = lines.findIndex((line, index) => index > start && line.startsWith("## "));
   const section = lines.slice(start + 1, next < 0 ? undefined : next).join("\n").trim();
