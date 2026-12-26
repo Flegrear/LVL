@@ -44,8 +44,31 @@ const notInstalled = /^(?:README(?:\.[^/]*)?|LICENSE(?:\.[^/]*)?|\.gitignore|\.g
 // arbitrary android/* files: only reviewed Android source/build paths qualify.
 // Never extend this exception to launcher/, installer/, runtime/ or dependencies.
 const androidBuildOnly = /^android\/(?:RELEASE-NOTICE\.txt|app-version\.json|build\.gradle\.kts|gradle\.properties|server-preload\.cjs|settings\.gradle\.kts|stage-app\.mjs|update-apply\.mjs|app\/(?:build\.gradle\.kts|src\/main\/(?:AndroidManifest\.xml|kotlin\/[\w./-]+\.kt|res\/[\w./-]+\.xml))|native\/(?:Dockerfile|build-(?:node|ffmpeg)\.sh|docker-build\.ps1)|tools\/(?:build-release\.ps1|native-artifact\.mjs|release-assets\.mjs|release-check\.mjs|final-release-check\.mjs))$/;
+// The reviewed troubleshooting collector, contracts and docs are repository-only.
+// Use exact paths, not a support/ prefix: private config, unknown inputs and
+// any path crossing into an installed location must still fail normal review.
+const reportSupportBuildOnly = new Set([
+  "support/README.txt",
+  "support/cloudflare-reports/.gitignore",
+  "support/cloudflare-reports/README.txt",
+  "support/cloudflare-reports/migrations/0001_reports.sql",
+  "support/cloudflare-reports/migrations/0002_detailed_report.sql",
+  "support/cloudflare-reports/migrations/0003_report_description.sql",
+  "support/cloudflare-reports/package-lock.json",
+  "support/cloudflare-reports/package.json",
+  "support/cloudflare-reports/retention-30d.sql",
+  "support/cloudflare-reports/retention-preview.sql",
+  "support/cloudflare-reports/src/ingest.js",
+  "support/cloudflare-reports/test/ingest.test.mjs",
+  "support/cloudflare-reports/test/local-worker.mjs",
+  "support/cloudflare-reports/wrangler.jsonc",
+  "support/cloudflare-reports/wrangler.production.jsonc.example",
+  "support/problem-report-v1.schema.json",
+  "support/problem-report-v2.schema.json",
+  "support/problem-report-v3.schema.json",
+]);
 const windowsNotInstalled = (relative) => notInstalled.test(relative) || androidBuildOnly.test(relative) ||
-  relative === androidTvLauncherBanner || isRunnerTestSourceFile(relative);
+  relative === androidTvLauncherBanner || isRunnerTestSourceFile(relative) || reportSupportBuildOnly.has(relative);
 const windowsReserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 function versionParts(value) {
