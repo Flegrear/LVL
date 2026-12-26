@@ -1,0 +1,15 @@
+{
+  "name": "lvl-cloudflare-reports",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:worker": "node test/local-worker.mjs",
+    "dev": "wrangler dev --local",
+    "build:check": "wrangler deploy --dry-run --outdir .wrangler/build"
+  },
+  "devDependencies": {
+    "wrangler": "4.140.0"
+  }
+}

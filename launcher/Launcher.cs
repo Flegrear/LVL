@@ -980,10 +980,11 @@ namespace LanguageVideoLearner
             restartItem = new ToolStripMenuItem("Restart the app", null, delegate { Restart(); });
             ToolStripMenuItem dataItem = new ToolStripMenuItem("Open the data folder", null, delegate { OpenFolder(dataRoot); });
             ToolStripMenuItem logItem = new ToolStripMenuItem("Show the log", null, delegate { OpenLog(); });
+            ToolStripMenuItem reportItem = new ToolStripMenuItem("Save problem report...", null, delegate { SaveProblemReport(); });
             startupItem = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleStartup(); });
             quitItem = new ToolStripMenuItem("Quit", null, delegate { Quit(); });
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.AddRange(new ToolStripItem[] { statusItem, new ToolStripSeparator(), openItem, tabItem, new ToolStripSeparator(), restartItem, dataItem, logItem });
+            menu.Items.AddRange(new ToolStripItem[] { statusItem, new ToolStripSeparator(), openItem, tabItem, new ToolStripSeparator(), restartItem, dataItem, logItem, reportItem });
             if (PackagedUpdater.IsInstalled(root))
             {
                 // Restart acknowledgement must check the actual server port
@@ -1458,6 +1459,43 @@ namespace LanguageVideoLearner
             thread.IsBackground = true;
             thread.Name = "Launcher requests";
             thread.Start();
+        }
+
+        // Available even when the browser or local API is unavailable. Never
+        // read launcher.log, library state, user details or process arguments.
+        internal static string ProblemReport(string version, string processState)
+        {
+            var report = new Dictionary<string, object> {
+                { "schema", "lvl.problem.v1" }, { "surface", "launcher" }, { "code", "user-request" },
+                { "stage", "health" }, { "os", "windows" }, { "backend", "unchecked" },
+                { "process", processState == "running" || processState == "stopped" ? processState : "unknown" }
+            };
+            if (version != null && Regex.IsMatch(version, @"\A[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\z"))
+                report.Add("version", version);
+            return new JavaScriptSerializer().Serialize(report);
+        }
+
+        private void SaveProblemReport()
+        {
+            string version = null, observed = "unknown";
+            try {
+                var package = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(root, "package.json")));
+                version = GetValue(package, "version");
+            } catch { }
+            try { var owned = server; if (ownServer && owned != null) observed = owned.HasExited ? "stopped" : "running"; }
+            catch (InvalidOperationException) { }
+            var report = ProblemReport(version, observed);
+            if (MessageBox.Show(report + "\n\nSave a local copy? Nothing is sent.", "LVL problem report",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            using (var save = new SaveFileDialog { FileName = "lvl-problem-report.json", Filter = "JSON (*.json)|*.json",
+                    DefaultExt = "json", AddExtension = true, OverwritePrompt = true, RestoreDirectory = true }) {
+                if (save.ShowDialog() != DialogResult.OK) return;
+                try { File.WriteAllText(save.FileName, report, new UTF8Encoding(false)); }
+                catch (Exception error) {
+                    if (!(error is IOException) && !(error is UnauthorizedAccessException)) throw;
+                    MessageBox.Show("Couldn't save the file. Choose a different location.", Program.Title);
+                }
+            }
         }
 
         private bool IsAppRunning()

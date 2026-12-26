@@ -8,6 +8,7 @@ import { empty, renderSubtitleWorkspace, state, uiLanguage } from "../../app.js"
 import { persistPreferences } from "../app/saved-state.js";
 import { $, $$, setToolStatus } from "../app/dom.js";
 import { postJson } from "../app/http.js";
+import { noteProblem, requestCode, durationBucket } from "../support/problem-report.js";
 import { renderSettings } from "../settings/settings-page.js";
 import {
   applyLanguagePreferencesToTracks, currentSourceTracks, episodeIdentity, languageName,
@@ -285,7 +286,7 @@ function populateSubtitleSourceFilter() {
   const select = $("#subtitle-source-filter");
   if (!select) return;
   const options = [["all", "All sources"], ["opensubtitles", "OpenSubtitles"]];
-  for (const [id, label, key] of [["subdl", "SubDL", state.subdlKey], ["wyzie", "Wyzie", state.wyzieKey], ["subsource", "SubSource", state.subsourceKey], ["subdivx", "Subdivx", state.subxKey]]) {
+  for (const [id, label, key] of [["subdl", "SubDL", state.subdlKey], ["wyzie", "Wyzie", state.wyzieKey], ["subsource", "SubSource", state.subsourceKey], ["subdivx", "Subdivx (ES)", state.subxKey]]) {
     if (String(key || "").trim()) options.push([id, label]);
   }
   select.innerHTML = options.map(([id, label]) => `<option value="${id}">${label}</option>`).join("");
@@ -362,7 +363,15 @@ function bestSubtitleIndexesByLanguage(results, languageList) {
   }).filter((index) => Number.isInteger(index));
 }
 
+function subtitleReport(problem = null) {
+  const button = $("#subtitle-report-issue");
+  if (button) button.hidden = !problem;
+  if (problem) noteProblem({surface:"subtitles", ...problem});
+}
+
 async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {}) {
+  subtitleReport();
+  const started = performance.now();
   const sourceAtSearch = state.currentSource;
   const searchRevision = ++webSubtitleSearchRevision;
   retireWebSubtitleImports();
@@ -391,8 +400,8 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
   if (provider === "subdivx" && !selected.includes("ES")) {
     state.webSubtitleResults = [];
     $("#subtitle-web-results").innerHTML = "";
-    setToolStatus("#subtitle-web-provider-status", "Subdivx provides Spanish subtitles. Select Español to search.");
-    setToolStatus("#subtitle-web-status", "");
+    setToolStatus("#subtitle-web-provider-status", "");
+    setToolStatus("#subtitle-web-status", "Select ES to search.", true);
     return;
   }
   if (!auto) {
@@ -429,13 +438,21 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
     if (!currentSearch()) { discardStaleSearch(); return; }
     const subxFailure = data.providerFailures?.find?.(failure => failure.provider === "Subdivx");
     if (subxFailure) setToolStatus("#subtitle-web-provider-status", [401, 403].includes(subxFailure.status) ? "Subdivx: check the API key in Settings." : "Subdivx temporarily unavailable.", true);
-    else if (["all", "subdivx"].includes(provider) && selected.includes("ES") && Array.isArray(data.providers) && !data.providers.includes("Subdivx")) {
-      setToolStatus("#subtitle-web-provider-status", "Add a Subdivx API key in Settings to include its Spanish subtitles.");
+    else if (provider === "subdivx" && Array.isArray(data.providers) && !data.providers.includes("Subdivx")) {
+      setToolStatus("#subtitle-web-provider-status", "Subdivx: check the API key in Settings.", true);
     }
     const sourceName = state.currentSource?.fileName || state.currentSource?.title || "";
     state.webSubtitleResults = (data.results || []).slice().sort((a, b) => subtitleReleaseScore(b, sourceName) - subtitleReleaseScore(a, sourceName));
     webSubtitleResultsSource = sourceAtSearch;
     const count = state.webSubtitleResults.length;
+    const failed = subxFailure || data.providerFailures?.[0];
+    const notConfigured = provider === "subdivx" && Array.isArray(data.providers) && !data.providers.includes("Subdivx");
+    if (failed || notConfigured || !count) {
+      const status = failed?.status;
+      subtitleReport({stage:"search",code:failed ? requestCode(null,status) : notConfigured ? "provider-not-configured" : "no-matches",
+        provider: typeof failed?.provider === "string" ? failed.provider.toLowerCase() : provider,
+        providerStatus:status, hasCatalogId:Boolean(catalogId), elapsed:durationBucket(performance.now()-started)});
+    }
     setToolStatus("#subtitle-web-status", count ? "" : "No subtitles found");
     renderWebSubtitleResults(state.webSubtitleResults);
     if (auto && !state.webSubtitleResults.length) setToolStatus("#subtitle-web-status", `No ${languageName(language)} subtitles found for this video`, true);
@@ -461,6 +478,9 @@ async function performWebSubtitleSearch({ auto = false, forceBroad = false } = {
     if (currentSearch()) {
       setToolStatus("#subtitle-web-status", error.message, true);
       const subxFailure = error.data?.providerFailures?.find?.(failure => failure.provider === "Subdivx");
+      const failed = subxFailure || error.data?.providerFailures?.[0];
+      subtitleReport({stage:"search",code:requestCode(error,failed?.status),provider:typeof failed?.provider === "string" ? failed.provider.toLowerCase() : provider,
+        providerStatus:failed?.status,routeStatus:error?.status,hasCatalogId:Boolean(catalogId),elapsed:durationBucket(performance.now()-started)});
       if (subxFailure) setToolStatus("#subtitle-web-provider-status", [401, 403].includes(subxFailure.status) ? "Subdivx: check the API key in Settings." : "Subdivx temporarily unavailable.", true);
     }
     else discardStaleSearch();
@@ -473,6 +493,7 @@ export async function searchWebSubtitles(event) {
 }
 
 export async function changeSubtitleSourceFilter() {
+  subtitleReport();
   // Retire results and imports before a different provider is selected, even
   // if the form is temporarily invalid. Changing source never auto-imports.
   webSubtitleSearchRevision += 1;
@@ -486,6 +507,7 @@ export async function changeSubtitleSourceFilter() {
 }
 
 export async function openSubtitleSearch({ auto = false } = {}) {
+  subtitleReport();
   // Reopening the same dialog/source after a previous close is a new search
   // ownership epoch. A late old search must never populate this new session.
   webSubtitleSearchRevision += 1;
@@ -495,6 +517,7 @@ export async function openSubtitleSearch({ auto = false } = {}) {
   if (!dialog.open) dialog.showModal();
   if (!auto) {
     setToolStatus("#subtitle-web-status", "");
+    setToolStatus("#subtitle-web-provider-status", "");
     return;
   }
   if (!state.subdlKey && !defaults.query) return;
@@ -591,8 +614,10 @@ async function importWebSubtitle(index, button = null, { quiet = false } = {}) {
     // Auto-search also needs to disclose a broken/changed ZIP contract; it
     // must not silently discard ZIP results while treating the provider as
     // though it returned no selectable subtitle.
-    if (current() && (!quiet || /ZIP|archive|member/i.test(String(error?.message || ""))))
+    if (current() && (!quiet || /ZIP|archive|member/i.test(String(error?.message || "")))) {
       setToolStatus("#subtitle-web-status", error.message, true);
+      subtitleReport({stage:"import",code:requestCode(error),routeStatus:error?.status,provider:typeof result.provider === "string" ? result.provider.toLowerCase() : undefined});
+    }
     return false;
   } finally {
     activeWebSubtitleImports.delete(job);

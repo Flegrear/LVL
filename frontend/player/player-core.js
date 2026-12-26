@@ -1,4 +1,6 @@
 // The player: sources (direct, progressive, indexed, remux, transcode), loading, controls, recovery and transfer status.
+import { noteProblem, requestCode, durationBucket } from "../support/problem-report.js";
+import { playbackReportDetails } from "../support/report-media.js";
 import { formatTime } from "../../shared/subtitles/subtitle-text.js";
 import { toast } from "../ui/ui.js";
 import { logoUrl } from "../catalog/home-feed.js";
@@ -14,7 +16,7 @@ import { normalizeAudioMode } from "../../shared/media/audio-policy.js";
 import {
   changePlaybackRecoverySource, createPlaybackRecoveryState, failPlaybackRecoverySwitch,
   isPlaybackStallExpired, playbackRecoverySourceKey, playbackRetryStrategy, recordPlaybackProgress,
-  requestPlaybackRecovery, rebindPlaybackRecoveryGeneration,
+  requestPlaybackRecovery, rebindPlaybackRecoveryGeneration, directStartupReadEvidence,
 } from "./playback-recovery.js";
 import { addRecoveryEvent, recoveryEpisodeCode } from "./playback-diagnostics.js";
 import { armTvSeekAdvisory } from "../tv/tv-seek-advisory.js";
@@ -622,8 +624,10 @@ function ownsSourceRecovery(ticket) {
   return ticket && sourceRecoveryTicket === ticket && ticket.loadId === playbackLoadRequestId
     && ticket.owner === state.currentSource && viewActive("watch");
 }
-export function showPlayerSourceRecovery(retry, detail) {
-  sourceRecoveryTicket = { loadId: playbackLoadRequestId, owner: state.currentSource, retry, busy: false };
+export function showPlayerSourceRecovery(retry, detail, error = null) {
+  // Only bounded telemetry survives here, not the exception or its payload.
+  sourceRecoveryTicket = { loadId: playbackLoadRequestId, owner: state.currentSource, retry, busy: false,
+    reportCode: error?.code === "metadata_timeout" ? "timeout" : error ? requestCode(error) : "playback-error", routeStatus:error?.status ?? error?.httpStatus };
   setPlayerLoading(100, "Couldn't open this source", detail, { error: true, sourceRecovery: true });
 }
 export function showPlayerStorageRecovery(retry, { failedOwner = null, requiredFileBytes = null } = {}) {
@@ -685,6 +689,28 @@ export function setPlayerLoading(percent, title = "Loading", detail = "", { erro
   if (storageAction) { storageAction.hidden = !storageRecovery; storageAction.disabled = Boolean(storageRecoveryTicket?.busy); }
   overlay.style.setProperty("--progress", String(value));
   if ($("#video-loading-title")) $("#video-loading-title").textContent = storageRecovery ? title : recovering ? "Restoring playback" : failed && recoveryDisplayPhase === "failed" ? "Playback unavailable" : title;
+  const report = $("#player-report-issue");
+  if (report) {
+    report.hidden = !failed;
+    if (failed) {
+      // The previous decoder can still exist during source acquisition.
+      const acquiring = Boolean(sourceRecovery || storageRecovery);
+      const mediaError = acquiring ? undefined : video.error?.code;
+      const diagnosis = acquiring ? null : recoveryStallDiagnosis || currentStreamDiagnosis();
+      const firstFrameFailure = recoveryDisplayPhase === "failed" && Boolean(recoveryFailureMessage);
+      noteProblem({surface:"playback",stage:acquiring || firstFrameFailure ? "startup" : state.pendingSeek ? "seek" : "playback",
+        code:storageRecovery ? "storage-limited" : sourceRecovery ? sourceRecoveryTicket?.reportCode : diagnosis?.networkStarvation ? diagnosis.code :
+          firstFrameFailure ? "recovery-exhausted" : mediaError===3 ? "decoder-error" : recoveryDisplayPhase === "failed" ? "recovery-exhausted" : "playback-error",
+        routeStatus:sourceRecovery ? sourceRecoveryTicket?.routeStatus : undefined, mediaError,
+        codec:acquiring ? undefined : state.currentMediaProbe?.video?.codec,
+        plan:acquiring ? undefined : video.dataset.mode === "torrent-direct" ? "direct" : video.dataset.mode === "transcode" ? (state.transcodeContext?.copyVideo ? "remux" : "transcode") : undefined,
+        retries:acquiring ? undefined : recoveryDisplayEvents.filter(e=>e.label==="Retrying current source").length,
+        sourcesTried:acquiring ? undefined : playbackRecovery.attemptedSourceKeys.length,
+        switches:acquiring ? undefined : playbackRecovery.sourceSwitches,
+        elapsed:!acquiring && recoveryDisplayEvents.length ? durationBucket(Date.now()-recoveryDisplayEvents[0].at) : undefined},
+          playbackReportDetails({video,session:remuxMseSession,acquiring}));
+    }
+  }
   renderRecoveryOverlay();
   updatePlayerLoadingAnimation({ reset, error: failed });
 }
@@ -773,6 +799,7 @@ function expectNewVideoFrame() {
   frame.classList.add("source-transition");
   sourceFrameGate = { src: video.src, source: state.currentSource, context: state.transcodeContext,
     loadId: playbackLoadRequestId, generation: video.__lvlLoadGeneration };
+  return sourceFrameGate;
 }
 function sourceFrameGateOwnsDecoder(gate) {
   return Boolean(gate?.src && !gate.retired && state.currentSource === gate.source
@@ -809,6 +836,7 @@ export function beginSourceTransition() {
   stopTransferStats();
   // A user-selected new episode is a new incident; recovery-selected sources
   // retain the same bounded history across their asynchronous transition.
+  if (typeof cancelDirectReadWait === "function") cancelDirectReadWait();
   if (!recoveryBusy) resetRecoveryDisplay();
   // The episode being left keeps where it stopped.
   if (frame.classList.contains("has-video") && video.src) recordWatchProgress({ force: true });
@@ -990,6 +1018,8 @@ let recoveryPauseSerial = 0;
 let recoveryAlternateIntent = null;
 let recoveryWatchTimer = null;
 let recoveryDisplayPhase = "";
+let recoveryFailureMessage = "";
+let directReadWait = null;
 let recoveryDisplayEvents = [];
 let recoveryDisplayEpisode = "";
 let recoveryStallDiagnosis = null;
@@ -1172,7 +1202,19 @@ function updateStartupProbeAvailability(attempt, observation = null) {
     renderRecoveryOverlay();
 }
 
+function cancelDirectReadWait() {
+  if (!directReadWait) return;
+  window.clearTimeout(directReadWait.timer);
+  directReadWait = null;
+}
+
+function recoveryRetryCount() {
+  return recoveryDisplayEvents.filter(event => event.label === "Retrying current source").length;
+}
+
 export function resetRecoveryDisplay() {
+  cancelDirectReadWait();
+  recoveryFailureMessage = "";
   storageRecoveryTicket = null;
   recoveryDisplayPhase = "";
   recoveryDisplayEvents = [];
@@ -1185,7 +1227,7 @@ function recordRecoveryDisplay(type, reason = "") {
   if (!recoveryDisplayEpisode) recoveryDisplayEpisode = recoveryEpisodeCode(state.currentSource?.sourceTag || watchPendingSelection?.episode?.code);
   const plan = video.dataset.mode === "torrent-direct" ? "direct"
     : video.dataset.mode === "transcode" ? (state.transcodeContext?.copyVideo ? "remux" : "transcode") : "other";
-  const attempt = type === "retry" ? playbackRecovery.retryCount
+  const attempt = type === "retry" ? recoveryRetryCount() + 1
     : type === "switch" ? playbackRecovery.sourceSwitches : 0;
   recoveryDisplayEvents = addRecoveryEvent(recoveryDisplayEvents, {
     type, reason, plan, attempt, seconds: absolutePlaybackSeconds(),
@@ -1208,15 +1250,16 @@ function renderRecoveryOverlay() {
     const storageDetail = storageRecoveryTicket ? String(state.loadingDetail || "").slice(0, 240) : "";
     message.hidden = !storageDetail && !shown && !(recoveryDisplayPhase === "recovering" && diagnosis) && !terminalDetail && !startupMessage;
     message.textContent = storageDetail || (shown
-      ? (diagnosis?.networkStarvation ? "Torrent data did not become available. Retry or choose another source." : diagnosis?.message)
-        || "Couldn't resume this episode. Recovery attempts were unsuccessful."
+      ? recoveryFailureMessage || (diagnosis?.networkStarvation ? "Torrent data did not become available. Retry or choose another source." : diagnosis?.message)
+        || "Playback stopped. Retry or choose another source."
       : terminalDetail || diagnosis?.message || startupMessage || "");
   }
   if (meta) {
     meta.hidden = !shown;
     const latestRetry = [...recoveryDisplayEvents].reverse().find((event) => event.label === "Retrying current source")?.attempt || 0;
+    const retries = recoveryRetryCount();
     const count = recoveryDisplayPhase === "failed"
-      ? `${playbackRecovery.attemptedSourceKeys.length} source${playbackRecovery.attemptedSourceKeys.length === 1 ? "" : "s"} attempted`
+      ? `${playbackRecovery.attemptedSourceKeys.length} source${playbackRecovery.attemptedSourceKeys.length === 1 ? "" : "s"} attempted, ${retries} ${retries === 1 ? "retry" : "retries"}`
       : playbackRecovery.pendingSourceKey ? `Source switch ${playbackRecovery.sourceSwitches}`
         : `Retry ${Math.max(playbackRecovery.retryCount, latestRetry)}`;
     meta.textContent = `${recoveryDisplayEpisode || "Current video"} - ${formatTime(absolutePlaybackSeconds() * 1000)} - ${count}`;
@@ -1245,6 +1288,7 @@ function currentRecoveryKey() {
 
 // A new source starts its own recovery history (sourceGeneration: the load it belongs to).
 export function changeRecoverySource(sourceGeneration) {
+  if (typeof cancelDirectReadWait === "function") cancelDirectReadWait();
   playbackRecovery = changePlaybackRecoverySource(playbackRecovery, currentRecoveryKey(), { sourceGeneration });
   recoveryLastPosition = -1;
   recoveryLastMotionAt = Date.now();
@@ -1260,6 +1304,7 @@ export function rebindRecoveryAfterNavigation(previousGeneration, nextGeneration
     previousGeneration, nextGeneration);
   if (rebound === playbackRecovery) return;
   playbackRecovery = rebound;
+  if (typeof cancelDirectReadWait === "function") cancelDirectReadWait();
   recoveryAttemptOwner = null;
   recoveryBusy = false;
   recoveryAlternateIntent = null;
@@ -1412,6 +1457,7 @@ function waitOutTorrentBuffering(now = Date.now()) {
 }
 
 export function stopRecoveryWatch() {
+  if (typeof cancelDirectReadWait === "function") cancelDirectReadWait();
   if (recoveryWatchTimer !== null) window.clearInterval(recoveryWatchTimer);
   recoveryWatchTimer = null;
   recoveryWaitingSince = null;
@@ -1487,10 +1533,12 @@ function reloadDirectTorrentAt(seconds) {
   video.__lvlResumeMetadataHandler = null;
   const directBoundary = typeof directAssignmentBoundary === "function"
     ? directAssignmentBoundary(baseUrl, "torrent-direct", loadGeneration) : null;
+  const assignedAt = globalThis.performance?.now?.();
   video.src = baseUrl;
   video.__lvlDirectAssignment = directBoundary;
   video.__lvlCaptureTorrentPauseAttachment?.();
-  expectNewVideoFrame();
+  const directGate = expectNewVideoFrame();
+  if (directGate) directGate.assignedAt = assignedAt;
   const expectedSrc = video.src;
   const ownsDirect = () => video.__lvlLoadGeneration === loadGeneration
     && state.currentSource === source && playbackLoadRequestId === loadId
@@ -1534,19 +1582,31 @@ export async function recoverPlayback(reason = "error") {
   if (video.paused && state.loadingProgress >= 100 && !recoveryPlaybackRequested && reason !== "early-eof") return;
   // Media events can arrive after Home cancelled an unfinished load. Recovery
   // must not silently restart audio when there is no playback surface.
-  if (!viewActive("watch") && !$("#view-watch")?.classList.contains("is-floating")
-    && !floatingDesktopWindow && !floatingDesktopPending
-    && document.pictureInPictureElement !== video && !window.documentPictureInPicture?.window) return;
+  const hasSurface = () => viewActive("watch") || $("#view-watch")?.classList.contains("is-floating")
+    || floatingDesktopWindow || floatingDesktopPending
+    || document.pictureInPictureElement === video || window.documentPictureInPicture?.window;
+  if (!hasSurface()) return;
+  const gate = typeof sourceFrameGate !== "undefined" && sourceFrameGate;
+  if (typeof directReadWait !== "undefined" && directReadWait) {
+    if (directReadWait.gate === gate) return; // Error event and play rejection for the same read.
+    cancelDirectReadWait();
+  }
+  let startupRead;
+  if (reason === "error" && video.dataset.mode === "torrent-direct" && [3, 4].includes(video.error?.code)
+    && gate && sourceFrameGateOwnsDecoder(gate) && playbackRecovery.lastProgressSeconds == null) {
+    try { startupRead = directStartupReadEvidence(performance.getEntriesByName(video.src, "resource"), video.src, gate.assignedAt, video.error.message); }
+    catch { startupRead = "unknown"; } // Some WebViews do not expose resource timing.
+  }
   const key = currentRecoveryKey();
   const alternatives = automaticRecoverySources(recoverySource, currentChapterSources()).map(({ entry, episode }) => ({
     key: playbackRecoverySourceKey(entry.id, episode.fileIndex), entry, episode,
   }));
   const next = requestPlaybackRecovery(playbackRecovery, {
-    sourceKey: key, alternateSourceKeys: alternatives.map((item) => item.key), reason,
+    sourceKey: key, alternateSourceKeys: alternatives.map((item) => item.key), reason, startupRead,
     sourceGeneration: playbackLoadRequestId,
   });
-  playbackRecovery = next.state;
   const action = next.action;
+  if (!action.startupRead) playbackRecovery = next.state;
   if (action.type === "none") return;
   // The Library target may advance playbackLoadRequestId before becoming an
   // active source. Only that observed attempt may carry the existing recovery
@@ -1567,10 +1627,30 @@ export async function recoverPlayback(reason = "error") {
   if (recoveryDisplayPhase !== "recovering") {
     recoveryDisplayEvents = [];
     recoveryDisplayEpisode = "";
-    recordRecoveryDisplay("problem", reason === "error" && !recoveryStallDiagnosis && [3, 4].includes(video.error?.code) ? "decode" : reason);
+    if (typeof recoveryFailureMessage !== "undefined") recoveryFailureMessage = "";
+    recordRecoveryDisplay("problem", startupRead === "unavailable" ? "first-read" : startupRead === "unknown" ? "first-frame"
+      : reason === "error" && !recoveryStallDiagnosis && [3, 4].includes(video.error?.code) ? "decode" : reason);
+  }
+  if (action.startupRead) {
+    // Reserve no budget or server slot until a retry actually starts.
+    const ticket = { gate, timer: 0 };
+    directReadWait = ticket;
+    recoveryDisplayPhase = "recovering";
+    setPlayerLoading(18, "Reconnecting playback");
+    ticket.timer = window.setTimeout(() => {
+      if (directReadWait !== ticket) return;
+      directReadWait = null;
+      if (!ownsRetryLoad() || !hasSurface() || state.pendingSeek
+        || sourceFrameGate !== gate || !sourceFrameGateOwnsDecoder(gate)) return;
+      playbackRecovery = next.state;
+      recordRecoveryDisplay("retry", startupRead === "unavailable" ? "first-read" : "first-frame");
+      if (!reloadDirectTorrentAt(absolutePlaybackSeconds())) void recoverPlayback("error");
+    }, action.attempt === 1 ? 700 : 1400);
+    return;
   }
   if (action.type === "give-up") {
-    recordRecoveryDisplay("stopped", reason);
+    if (startupRead === "unavailable") recoveryFailureMessage = "The video stream did not deliver the first frame. Retry or choose another source.";
+    recordRecoveryDisplay("stopped", startupRead === "unavailable" ? "first-read" : reason);
     recoveryDisplayPhase = "failed";
     stopRecoveryWatch();
     $("#media-status").textContent = "Playback stopped: sources did not recover";
@@ -2026,11 +2106,15 @@ export function setMediaSource({ src, title, status, objectUrl = null, mode = "l
   $("#compat-controls").hidden = !src;
   const directBoundary = typeof directAssignmentBoundary === "function"
     ? directAssignmentBoundary(src, mode, loadGeneration) : null;
+  const assignedAt = mode === "torrent-direct" ? globalThis.performance?.now?.() : undefined;
   if (src) video.src = src;
   else video.removeAttribute("src");
   video.__lvlDirectAssignment = directBoundary;
   video.__lvlCaptureTorrentPauseAttachment?.();
-  if (src && typeof expectNewVideoFrame === "function") expectNewVideoFrame();
+  if (src && typeof expectNewVideoFrame === "function") {
+    const gate = expectNewVideoFrame();
+    if (gate && mode === "torrent-direct") gate.assignedAt = assignedAt;
+  }
   // Arm trace ownership only after HTMLMediaElement.src has normalized the
   // installed URL; an outgoing decoded frame cannot claim this generation.
   if (src) playbackMetrics?.newSource({
@@ -3408,6 +3492,8 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
   // probe. Retrying a *current* window here is safer than surfacing a terminal
   // error that vanishes after one manual Retry. Keep the branded loader and
   // requested playback intent, but never loop or revive an obsolete seek.
+  const openingConversion = target === 0 && !explicitSeek && !onPreflightFailure
+    && (Boolean(initialize) || (context.forceH264 && typeof recoveryDisplayPhase !== "undefined" && recoveryDisplayPhase === "recovering"));
   const retryTransient = (reason, { onlyWhenBusy = false } = {}) => {
     if (!current()) return false;
     // The audio menu must not treat a merely scheduled retry as an installed
@@ -3427,6 +3513,7 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
     const delay = attempt.seekRetry ? 1400 : 700;
     attempt.retryTimer = window.setTimeout(() => {
       if (!current() || (!pending.streamInstalled && !preflightCurrent())) return;
+      if (openingConversion && typeof recordRecoveryDisplay === "function") recordRecoveryDisplay("retry", "conversion-start");
       void openTranscodeAt(target, {
         wasPlaying: pending.wasPlaying, initialize, seekRetry: attempt.seekRetry + 1,
         forceNative, fallbackH264, explicitSeek: explicitSeek && !pending.streamInstalled,
@@ -3822,6 +3909,12 @@ export async function openTranscodeAt(seconds, { wasPlaying = !video.paused, ini
       if (retryTransient(new Error("Video is still preparing"))) return;
       cancelTranscodeStart();
       pauseWithReason(video, "exact-start-watchdog");
+      if (openingConversion && typeof recordRecoveryDisplay === "function") {
+        recoveryFailureMessage = "The converted stream did not produce a first frame before the deadline. Retry or choose another source.";
+        recordRecoveryDisplay("stopped", "conversion-timeout");
+        recoveryDisplayPhase = "failed";
+        stopRecoveryWatch();
+      }
       setPlayerLoading(100, "Video synchronization unavailable",
         "The new video stream did not become ready.", { error: true });
     }, 45_000); };
@@ -4119,6 +4212,7 @@ function scheduleTranscodeSeek(target, { forceNative = false } = {}) {
 
 // While a seek is waiting, the player counts as playing if it will play once the seek lands.
 export function playerIsPlaying() {
+  if (typeof directReadWait !== "undefined" && directReadWait) return true;
   return state.pendingSeek ? Boolean(state.pendingSeek.wasPlaying) : !video.paused;
 }
 
@@ -4346,6 +4440,21 @@ export function resumePlayback() {
 }
 
 export function togglePlayback() {
+  // The browser already paused its failed decoder; Pause cancels the logical
+  // play request, not an unrelated future source or its decoder.
+  if (typeof directReadWait !== "undefined" && directReadWait
+    && sourceFrameGateOwnsDecoder(directReadWait.gate)) {
+    cancelDirectReadWait();
+    recoveryPlaybackRequested = false;
+    recoveryPauseSerial += 1;
+    stopRecoveryWatch();
+    recoveryDisplayPhase = "";
+    pauseWithReason(video, "startup-retry-pause");
+    $("#video-loading").hidden = true;
+    stopPlayerLoadingAnimation();
+    updateCompatControls();
+    return;
+  }
   const alternate = recoveryAlternateIntent;
   if (alternate && alternate.loadId === playbackLoadRequestId
     && recoveryDisplayPhase === "recovering") {
@@ -4572,6 +4681,7 @@ export function armPauseProvenance() {
 export function takePauseProvenance() { return takePauseTrace(video); }
 
 export function suspendPlayerForPopup() {
+  if (typeof cancelDirectReadWait === "function") cancelDirectReadWait();
   cancelTranscodeStart();
   recoveryPlaybackRequested = false;
   recoveryPauseSerial += 1;

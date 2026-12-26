@@ -74,6 +74,8 @@ for (const file of [
   "frontend/updates/update-view.js",
   "shared/html.js",
   "shared/media/source-video-evidence.js",
+  "shared/support/report-hardware.js",
+  "shared/support/report-description.js",
   "shared/subtitles/subtitle-identity.js",
   "shared/sync/clock.js",
   "shared/sync/video-state.js",
@@ -85,6 +87,10 @@ for (const name of ["favicon.ico", "icon.svg", "apple-touch-icon.png", "site.web
 // app.js's area modules (it and they import each other by these paths).
 export function addBuiltInAssets() {
   for (const file of [
+    "frontend/support/problem-report.js",
+    "frontend/support/report-ui.js",
+    "frontend/support/report-media.js",
+    "frontend/support/report-send.js",
     "frontend/app/legacy-preferences.js",
     "frontend/anilist/anilist-sync.js",
     "frontend/app/dom.js",

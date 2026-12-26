@@ -3,6 +3,7 @@ import { toast } from "../ui/ui.js";
 import { ANDROID_APK_HANDOFF, androidApkInstall, updateCardPresentation, updateIsActive, updateView } from "./update-view.js";
 import { settingsView } from "../../app.js";
 import { $, setToolStatus } from "../app/dom.js";
+import { rememberReportVersion } from "../support/problem-report.js";
 import { fetchJson, postJson } from "../app/http.js";
 import { switchView } from "../app/navigation.js";
 import { renderSettingsTabs } from "../settings/settings-page.js";
@@ -23,6 +24,7 @@ export async function reloadAfterAppUpdate() {
     setServerVideoConversionAvailable(health?.videoConversion);
     const version = String(health?.version || "");
     if (!version) return;
+    if (health?.app === "language-video-learner") rememberReportVersion(version);
     if (loadedServerVersion === null) loadedServerVersion = version;
     else if (version !== loadedServerVersion) {
       const pending = readUpdatePending();

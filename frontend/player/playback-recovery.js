@@ -1,9 +1,9 @@
 /**
  * @typedef {number | string | null} SourceGeneration
  * @typedef {{sameSourceRetries: number, maxSourceSwitches: number, progressResetSeconds: number, stallAfterMs: number}} RecoveryPolicy
- * @typedef {{sourceKey: string, sourceGeneration: SourceGeneration, pendingSourceKey: string, retryCount: number, sourceSwitches: number, attemptedSourceKeys: string[], progressAnchorSeconds: number | null, lastProgressSeconds: number | null, cancelled: boolean, exhausted: boolean}} RecoveryState
+ * @typedef {{sourceKey: string, sourceGeneration: SourceGeneration, pendingSourceKey: string, startupReadRetries: number, retryCount: number, sourceSwitches: number, attemptedSourceKeys: string[], progressAnchorSeconds: number | null, lastProgressSeconds: number | null, cancelled: boolean, exhausted: boolean}} RecoveryState
  * @typedef {{sourceGeneration?: SourceGeneration}} GenerationOptions
- * @typedef {{type: "none" | "give-up", reason: string, sourceKey: string} | {type: "retry-source", reason: string, sourceKey: string, attempt: number} | {type: "switch-source", reason: string, sourceKey: string, fromSourceKey: string, switchAttempt: number}} RecoveryAction
+ * @typedef {{type: "none" | "give-up", reason: string, sourceKey: string} | {type: "retry-source", reason: string, sourceKey: string, attempt: number, startupRead?: boolean} | {type: "switch-source", reason: string, sourceKey: string, fromSourceKey: string, switchAttempt: number}} RecoveryAction
  * @typedef {{state: RecoveryState, action: RecoveryAction}} RecoveryDecision
  */
 export const DEFAULT_PLAYBACK_RECOVERY_POLICY = Object.freeze({
@@ -24,6 +24,25 @@ export function playbackRetryStrategy(mode, reason, mediaErrorCode = null, { can
       ? "compatibility" : "restart-direct";
   }
   return "restart-transcode";
+}
+
+// Only completed requests made by this media element for this attachment
+// count. A cache hit may deliver a full body with transferSize=0. Mixed
+// ranges, missing timings and redacted fields are never proof of a codec.
+export function directStartupReadEvidence(entries, url, assignedAt, mediaMessage = "") {
+  // Chromium can give an explicit demuxer result before Resource Timing is
+  // published. "Format error" by itself is NOT such a result.
+  const fallback = /\bDEMUXER_ERROR_NO_SUPPORTED_STREAMS\b/.test(mediaMessage) ? "unsupported" : "unknown";
+  if (!Number.isFinite(assignedAt) || !Array.isArray(entries)) return fallback;
+  const reads = entries.filter(e => e.name === url && e.initiatorType === "video"
+    && Number.isFinite(e.startTime) && e.startTime >= assignedAt
+    && Number.isFinite(e.responseEnd) && e.responseEnd >= e.startTime);
+  const success = e => e.responseStatus === 200 || e.responseStatus === 206;
+  const unavailable = e => (success(e) && e.encodedBodySize === 0 && e.transferSize > 0)
+    || e.responseStatus >= 500 && e.responseStatus <= 599;
+  // A partial 206 followed by a reset also has a positive body size.
+  if (reads.length && reads.every(unavailable)) return "unavailable";
+  return fallback;
 }
 
 /** @param {unknown} value */
@@ -95,6 +114,7 @@ export function createPlaybackRecoveryState(currentSourceKey = "", currentSource
     sourceGeneration: sourceGeneration(currentSourceGeneration),
     pendingSourceKey: "",
     retryCount: 0,
+    startupReadRetries: 0,
     sourceSwitches: 0,
     attemptedSourceKeys: key ? [key] : [],
     progressAnchorSeconds: null,
@@ -139,6 +159,7 @@ export function changePlaybackRecoverySource(state, currentSourceKey, options = 
       sourceGeneration: generation,
       pendingSourceKey: "",
       retryCount: 0,
+      startupReadRetries: 0,
       progressAnchorSeconds: null,
       lastProgressSeconds: null,
       cancelled: false,
@@ -209,11 +230,12 @@ export function recordPlaybackProgress(state, {
   return { ...current, lastProgressSeconds: Math.max(previous || 0, seconds) };
 }
 
-/** @param {RecoveryState | null | undefined} state @param {GenerationOptions & {sourceKey?: string, alternateSourceKeys?: readonly string[], reason?: string, policy?: Partial<RecoveryPolicy>}} [options] @returns {RecoveryDecision} */
+/** @param {RecoveryState | null | undefined} state @param {GenerationOptions & {sourceKey?: string, alternateSourceKeys?: readonly string[], startupRead?: string, reason?: string, policy?: Partial<RecoveryPolicy>}} [options] @returns {RecoveryDecision} */
 export function requestPlaybackRecovery(state, {
   sourceKey: currentSourceKey = state?.sourceKey || "",
   sourceGeneration: currentSourceGeneration,
   alternateSourceKeys = [],
+  startupRead,
   reason = "error",
   policy,
 } = {}) {
@@ -229,7 +251,16 @@ export function requestPlaybackRecovery(state, {
   if (current.pendingSourceKey) return { state: current, action: { type: "none", reason: "source-switch-pending", sourceKey: key } };
 
   const normalized = normalizePolicy(policy);
-  if (current.retryCount < normalized.sameSourceRetries) {
+  // A pre-frame error cannot distinguish an unsupported file from a short
+  // response. Two fresh reads for observed transport failure, one if unknown.
+  // Neither spends the ordinary decoder/compatibility recovery budget.
+  const readBudget = startupRead === "unavailable" ? 2 : startupRead === "unknown" ? 1 : 0;
+  if (current.startupReadRetries < readBudget) {
+    const attempt = current.startupReadRetries + 1;
+    return { state: { ...current, startupReadRetries: attempt },
+      action: { type: "retry-source", reason, sourceKey: key, attempt, startupRead: true } };
+  }
+  if (startupRead !== "unavailable" && current.retryCount < normalized.sameSourceRetries) {
     const next = { ...current, retryCount: current.retryCount + 1 };
     return {
       state: next,

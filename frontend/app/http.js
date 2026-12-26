@@ -24,8 +24,19 @@ async function readJsonResponse(response) {
   return data;
 }
 
+// Preserve the original error for callers. Mark only a transport rejection,
+// not a later TypeError thrown while rendering results or parsing a response.
+async function localFetch(url, options) {
+  try { return await fetch(url, options); }
+  catch (error) {
+    if (!options.signal?.aborted && (error?.name === "TypeError" || error?.name === "NetworkError") && Object.isExtensible(error))
+      Object.defineProperty(error, "lvlTransportNoResponse", { value: true, configurable: true });
+    throw error;
+  }
+}
+
 export async function postJson(url, payload, { signal } = {}) {
-  const response = await fetch(url, {
+  const response = await localFetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -35,6 +46,6 @@ export async function postJson(url, payload, { signal } = {}) {
 }
 
 export async function fetchJson(url, { signal } = {}) {
-  const response = await fetch(url, { headers: { Accept: "application/json" }, signal });
+  const response = await localFetch(url, { headers: { Accept: "application/json" }, signal });
   return readJsonResponse(response);
 }

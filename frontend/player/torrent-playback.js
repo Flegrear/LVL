@@ -1570,7 +1570,7 @@ export async function playLibraryEpisode(libraryId, fileIndex, {
     $("#media-status").textContent = "Couldn't open this source";
     const retrySelection = currentWatchRetry(resumeAtSeconds);
     if (isDeviceOutOfStorage(error)) showPlayerStorageRecovery(retrySelection, { requiredFileBytes: pin.length });
-    else showPlayerSourceRecovery(retrySelection, sourceStartupFailureDetail(error));
+    else showPlayerSourceRecovery(retrySelection, sourceStartupFailureDetail(error), error);
     console.error(error);
     return false;
   } finally {

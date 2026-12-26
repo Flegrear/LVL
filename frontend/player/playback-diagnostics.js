@@ -13,6 +13,10 @@ const REASONS = Object.freeze({
   stall: "Playback stalled",
   error: "Stream error",
   decode: "Decoder error",
+  "first-read": "Stream unavailable before first frame",
+  "first-frame": "Error before first frame",
+  "conversion-start": "Starting converted stream",
+  "conversion-timeout": "No first frame before deadline",
   "early-eof": "Stream ended early",
   "alternate-failed": "Alternate source unavailable",
 });

@@ -1,5 +1,22 @@
 # LVL Changelog
 
+## 0.5.2 - 2026-12-26
+
+- Retry interrupted first-frame reads before changing playback modes.
+- Report startup failures and distinguish sources attempted from retries.
+- Label Subdivx as Spanish-only and simplify subtitle finder notices.
+- Review, copy, save, or explicitly send an issue report with selected diagnostic details. Save a report from the Windows tray if the app cannot respond.
+
+## Android 0.4.2 - 2026-12-26
+
+- Retry interrupted first-frame reads before changing playback modes.
+- Clarify Spanish subtitle searches and make failure messages easier to read.
+- Review and send an issue report with selected diagnostic details.
+
+## Android TV 0.1.2 - 2026-12-26
+
+- This TV distribution uses the shared Android 0.4.2 package with the playback startup improvements.
+
 ## 0.5.1 - 2026-12-23
 
 - Restore the desktop window when launching LVL.

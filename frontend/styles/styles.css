@@ -2979,6 +2979,7 @@ input[type="checkbox"] { accent-color: #fff; }
 .subtitle-finder-dialog .settings-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:0; }
 .subtitle-finder-dialog .settings-actions .ui-btn { min-height:39px; }
 .subtitle-finder-dialog .tool-status { margin:11px 0; color:var(--ui-muted); font:500 12px/1.4 var(--font-sans); letter-spacing:0; }
+.subtitle-finder-dialog .tool-status.is-error { border-left:0; padding-left:0; }
 .subtitle-finder-dialog .tool-status:empty { display:none; }
 .subtitle-finder-dialog .tool-results { gap:8px; border:0; }
 .subtitle-finder-dialog .tool-result { min-width:0; padding:13px; border:1px solid var(--ui-line); border-radius:var(--ui-radius-md); background:var(--ui-bg); }
@@ -3277,6 +3278,7 @@ html:not(.lvl-android) :is(#view-comics,#view-settings,#view-home,#view-title,#v
 .app-dialog__sub { margin:-8px 0 0; color:var(--ui-muted); font:500 14px/1.45 var(--font-sans); }
 .app-dialog__sub:empty { display:none; }
 .app-dialog__actions { display:flex; justify-content:flex-end; gap:8px; }
+#problem-report-panel .app-dialog__actions { flex-wrap:wrap; }
 .detail-dialog.app-dialog.ui-confirm-dialog { width:min(460px,calc(100vw - 24px)); }
 .ui-confirm-dialog .app-dialog__title { font-size:22px; }
 .ui-confirm-dialog .app-dialog__sub { margin:-6px 0 4px; }
@@ -3760,6 +3762,8 @@ textarea.ui-input.magnet-input { min-height:84px; font:500 12px/1.5 var(--font-m
 .title-note { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; margin:0 0 14px; color:var(--ui-text-3); font:500 14px/1.45 var(--font-sans); }
 .title-note.is-error { color:#ffb4b4; }
 .title-source-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:14px; }
+#title-sources .catalog-chapter-sources-status.is-error { border:0; padding:0; }
+#title-sources .catalog-stream-list > .ui-empty { border:0; }
 .title-saved-list { display:grid; gap:14px; }
 .title-related-movies__grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(126px,172px)); gap:16px; }
 .title-related-movie { display:grid; align-content:start; gap:7px; min-width:0; padding:0; border:0; background:transparent; color:var(--ui-text); text-align:left; cursor:pointer; }

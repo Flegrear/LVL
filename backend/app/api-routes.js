@@ -31,6 +31,7 @@ import { alignSubtitleTracks, processSubtitleTrack } from "../subtitles/subtitle
 import { handleStorageApi } from "../persistence/storage-api.js";
 import { handleRecsApi } from "../recommendations/recs-api.js";
 import { attachAndroidHealthProof } from "./server-identity.js";
+import { hostReportContext } from "./report-host-context.js";
 
 const startsWith = (prefix) => (pathname) => pathname.startsWith(prefix);
 
@@ -64,7 +65,7 @@ async function playbackDiagnosticsEndpoint(req, res, url) {
 }
 
 // The Windows launcher checks this before starting the app, so it never starts a second copy.
-function healthEndpoint(req, res) {
+function healthEndpoint(req, res, url) {
   if (req.method !== "GET") return methodNotAllowed(res, ["GET"]);
   // Desktop and legacy callers still receive the same JSON. Only a child with
   // the private per-spawn environment key can sign an explicit Android probe.
@@ -74,6 +75,7 @@ function healthEndpoint(req, res) {
     appId: fs.existsSync(path.join(root, "installed-app.json")) ? "lvl-public" : null,
     version: APP_VERSION, pid: process.pid, launcher: STARTED_BY_LAUNCHER,
     videoConversion: isVideoConversionAvailable(),
+    ...(url?.searchParams.get("report")==="detailed" ? {reportContext:hostReportContext()} : {}),
   });
   return true;
 }

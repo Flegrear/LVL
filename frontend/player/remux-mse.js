@@ -1,4 +1,5 @@
 import { verifiedCopiedAvcOrigin } from './copied-mse-preroll-jump.js';
+import { observedEncoder } from "../support/report-media.js";
 
 // Injected into remux-mse.js by exact-anchor overlay generator.
 // Volatile one-shot debug arm; no persistent preference or prototype hooks.
@@ -765,6 +766,7 @@ export function createRemuxMseSession({video, url, windowUrl, onFailure, isCurre
   let hevcInitTimer = null;
   let operations = Promise.resolve();
   let copiedH264 = false, copiedAppendFault = false;
+  let reportEncoder = null;
   let copiedAvcOriginVerified = false;
   let originalHevcOriginVerified = false;
   const isActive = () => !signal.aborted && isCurrent();
@@ -1264,6 +1266,7 @@ export function createRemuxMseSession({video, url, windowUrl, onFailure, isCurre
       if (!isActive()) return;
       buffer = mediaSource.addSourceBuffer(mime);
       buffer.mode = 'segments';
+      reportEncoder = observedEncoder(response.headers);
       liveInit = new Uint8Array(init);
       liveTracker = createLiveAtomTracker();
       await serialize(() => appendForSession(init, "init"));
@@ -1334,6 +1337,7 @@ export function createRemuxMseSession({video, url, windowUrl, onFailure, isCurre
   }
   void feed();
   return {objectUrl, close, restoreWindow,
+    get reportEncoder() { return reportEncoder; },
     async takeAppendDiagnostic() {
       if (!diag) return null;
       const capture = diag.take();

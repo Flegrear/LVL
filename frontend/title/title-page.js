@@ -25,6 +25,7 @@ import {
 } from "../../app.js";
 import { $, $$, setToolStatus } from "../app/dom.js";
 import { fetchJson } from "../app/http.js";
+import { noteProblem, requestCode, durationBucket } from "../support/problem-report.js";
 import {
   captureMoviePlaybackOrigin, lastViewKey, navigationRouteEpoch, rememberFailedAndroidMoviePlayback, rememberFailedMoviePlayback, switchView, viewActive,
 } from "../app/navigation.js";
@@ -869,12 +870,23 @@ export function titleSourceMagnet(row) {
   return hash && (!stream.infoHash || String(stream.infoHash).toLowerCase() === hash) ? magnet : null;
 }
 
+// The user chose to flag this row; do not copy its identity or its release label.
+function movieRowReport(row) {
+  const view=titleMovieView, n=Number(row?.dataset.streamIndex);
+  if (!row?.isConnected || !row.matches(".catalog-stream-row[data-stream-index]") || !$("#title-sources")?.contains(row)
+    || !viewActive("title") || titleView.type !== "movie" || view?.id !== titleView.id || view?.status !== "ready"
+    || row.dataset.sourceRequest !== String(view.requestSerial) || !Number.isInteger(n) || n<0 || !view.paintedRows?.[n]) return null;
+  const stream=view.paintedRows[n], providers=Array.isArray(stream.providers)?stream.providers:[stream.provider];
+  return {surface:"sources",stage:"lookup",code:"result-flagged",sourceRank:n+1,
+    provider:providers.some(v=>typeof v==="string" && v.toLowerCase()==="torrentio") ? "torrentio" : undefined};
+}
+
 export function openTitleSourceContextMenu(event, { keyboard = false } = {}) {
   if (isNativeTextMenuTarget(event) || window.LvlAndroid
     || window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches) return false;
   const row = event.target.closest(".catalog-stream-row, .lib-source, .lib-chapter-row");
-  const magnet = titleSourceMagnet(row);
-  if (!magnet) return false;
+  const magnet = titleSourceMagnet(row), rowReport=movieRowReport(row);
+  if (!magnet && !rowReport) return false;
   event.preventDefault();
   const doc = row.ownerDocument;
   let menu = doc.getElementById("title-source-context-menu");
@@ -888,11 +900,12 @@ export function openTitleSourceContextMenu(event, { keyboard = false } = {}) {
     item.type = "button";
     item.className = "ui-menu__item";
     item.setAttribute("role", "menuitem");
-    menu.append(item);
+    menu.append(item,item.cloneNode(false));
     wirePopupMenu(menu);
   }
   const item = menu.firstElementChild;
-  item.textContent = t("Copy magnet link");
+  item.textContent = t("Copy magnet link"); item.hidden=!magnet;
+  const reportItem=menu.lastElementChild; reportItem.textContent=t("Report this result"); reportItem.hidden=!rowReport;
   const routeKey = titleView.routeKey;
   item.onclick = async () => {
     if (openMenuState?.menu !== menu) return;
@@ -910,6 +923,11 @@ export function openTitleSourceContextMenu(event, { keyboard = false } = {}) {
   };
   const press = contextMenuPosition(event, { anchor: row, keyboard });
   const anchor = event.target.closest("button:not([disabled])") || row.querySelector("button:not([disabled])") || row;
+  reportItem.onclick=async () => {
+    if(openMenuState?.menu!==menu || titleView.routeKey!==routeKey || !movieRowReport(row)) return;
+    closePopupMenu(); noteProblem(rowReport);
+    const {showReport}=await import("../support/report-ui.js"); await showReport(anchor,"sources");
+  };
   openPopupMenu(menu, { anchor, x: press?.x ?? null, y: press?.y ?? null, focusFirst: !press });
   return true;
 }
@@ -925,7 +943,7 @@ function titleMovieSourcesMarkup(info) {
   if (view.status === "loading") return `${head("Sources")}<p class="catalog-chapter-sources-status" role="status">Finding sources…</p>`;
   if (view.status === "error") {
     return `${head("Sources")}<p class="catalog-chapter-sources-status is-error" role="alert">${escapeHtml(view.error)}</p>
-      <div class="title-source-actions">${buttonMarkup({ label: "Try again", variant: "secondary", size: "sm", icon: "refresh", attrs: { "data-title-action": "movie-sources" } })}</div>`;
+      <div class="title-source-actions">${buttonMarkup({ label: "Try again", variant: "secondary", size: "sm", icon: "refresh", attrs: { "data-title-action": "movie-sources" } })}${buttonMarkup({ label: "Report issue", variant: "ghost", size: "sm", attrs: { "data-report-open": "sources" } })}</div>`;
   }
   const height = (stream) => Number(stream.height) || heightFromQualityLabel(stream.quality) || 0;
   view.visible = view.floorOnly
@@ -938,7 +956,7 @@ function titleMovieSourcesMarkup(info) {
     : buttonMarkup({ label: "Fetch all magnets", variant: "ghost", size: "sm", className: "catalog-fetch-all-movie" });
   const retry = !view.streams.length ? buttonMarkup({ label: "Try again", variant: "secondary", size: "sm", icon: "refresh", attrs: { "data-title-action": "movie-sources" } }) : "";
   return `${head(title, view.floorOnly ? '<span class="catalog-sources-note">720p or better, 2+ peers</span>' : "")}
-    <div class="title-source-actions">${best}${toggle}${retry}</div>
+    <div class="title-source-actions">${best}${toggle}${retry}${!view.streams.length ? buttonMarkup({ label: "Report issue", variant: "ghost", size: "sm", attrs: { "data-report-open": "sources" } }) : ""}</div>
     <div class="catalog-stream-list">${view.visible.length
       // Desktop: Play next to Add. Android: Play replaces Add (playOnly).
       ? view.visible.map((stream, index) => catalogStreamRowMarkup(stream, index, { contentType: "movie", requestSerial: view.requestSerial,
@@ -973,6 +991,7 @@ async function loadTitleMovieSources({ scroll = false, force = false, paint = tr
   const ownsCache = () => titleMovieView === request && titleView.id === id
     && titleView.type === "movie" && catalogSeriesToken === routeToken;
   const mayPaint = () => ownsCache() && viewActive("title");
+  const started = performance.now();
   titleMovieView = request;
   if (paint && mayPaint()) renderTitleMovieSources();
   if (scroll) $("#title-sources")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -981,10 +1000,12 @@ async function loadTitleMovieSources({ scroll = false, force = false, paint = tr
     if (!ownsCache()) return;
     request.status = "ready";
     request.streams = data.streams || [];
+    if (!request.streams.length) noteProblem({surface:"sources",stage:"lookup",code:"no-matches",elapsed:durationBucket(performance.now()-started)});
   } catch (error) {
     if (!ownsCache()) return;
     request.status = "error";
     request.error = error.message || "The source lookup failed";
+    noteProblem({surface:"sources",stage:"lookup",code:requestCode(error),routeStatus:error?.status,elapsed:durationBucket(performance.now()-started)});
   }
   if (mayPaint()) renderTitleMovieSources();
 }

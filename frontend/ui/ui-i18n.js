@@ -2,6 +2,19 @@
 import { resolveInterfaceLanguage } from "../../shared/settings/language-settings.js";
 
 const SPANISH = {
+  "Report issue": "Informar de un problema", "Problem report": "Informe del problema", "Last problem report": "Informe del último problema", "Copied": "Copiado",
+  "Report this result": "Informar sobre este resultado", "Report JSON": "Informe en JSON", "Checking LVL.": "Comprobando LVL.", "Copy report": "Copiar informe",
+  "Save JSON": "Guardar JSON", "Copy the selected report.": "Copia el informe seleccionado.",
+  "Detailed report": "Informe detallado", "Send report": "Enviar informe",
+  "Add details (optional)": "Agregar detalles (opcional)",
+  "Shorten the description (500 characters maximum).": "Acorta la descripcion (maximo 500 caracteres).",
+  "Remove links, private details, keys or logs from the description.": "Elimina enlaces, datos privados, claves o registros de la descripcion.",
+  "Report is too large. Shorten your description.": "El informe es demasiado grande. Acorta la descripcion.",
+  "Online sending unavailable. Copy or save the report.": "Envio no disponible. Copia o guarda el informe.",
+  "Sending report.": "Enviando informe.", "Report sent. ID: {id}": "Informe enviado. ID: {id}",
+  "Report limit reached. Try later or save a copy.": "Limite alcanzado. Intenta mas tarde o guarda una copia.",
+  "Delivery not confirmed. You can save a copy or retry.": "Entrega no confirmada. Guarda una copia o reintenta.",
+  "Could not send report. Try again or save a copy.": "No se pudo enviar el informe. Reintenta o guarda una copia.",
   "Replay clip": "Repetir fragmento", "Preparing video clip…": "Preparando fragmento de vídeo…",
   "Open this chapter once to save this line’s timing.": "Abre este capítulo una vez para guardar los tiempos de esta frase.",
   "Saved: {count} subtitle sources": "Guardado: {count} fuentes de subtítulos",
